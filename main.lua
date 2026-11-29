@@ -75,9 +75,19 @@ local function has_credentials()
   return cfg_login() ~= "" and cfg_password() ~= ""
 end
 
+local function update_auth_status()
+  if effective_token() then
+    jarvis.status("VKpyMusic: токен сохранён, не проверен")
+  elseif has_credentials() then
+    jarvis.status("VKpyMusic: логин и пароль заданы, вход не выполнен")
+  else
+    jarvis.status("VKpyMusic: настройте вход")
+  end
+end
+
 -- ---------- VK API (с токеном) ----------
 
-local function vk_request(method, params)
+local function vk_request(method, params, timeout_ms)
   local token = effective_token()
   if not token then
     return nil, "Нет токена. Укажите логин и пароль в настройках (или готовый токен) и проверьте токен командой «проверь вк токен»."
@@ -89,12 +99,16 @@ local function vk_request(method, params)
   end
   table.insert(q, "access_token=" .. jarvis.urlencode(token))
 
-  local data, err = http_get("https://api.vk.com/method/" .. method .. "?" .. table.concat(q, "&"))
+  local data, err = http_get(
+    "https://api.vk.com/method/" .. method .. "?" .. table.concat(q, "&"),
+    timeout_ms
+  )
   if err then return nil, err end
   if data.error then
     local code = tostring(data.error.error_code or data.error.code or "?")
     return nil, "VK ошибка " .. code .. ": " .. tostring(data.error.error_msg or "неизвестно")
   end
+  jarvis.status("VKpyMusic: авторизация подтверждена")
   return data.response, nil
 end
 
@@ -115,12 +129,20 @@ local function auth_request(code, captcha)
   if code and code ~= "" then params.code = code end
   if captcha and captcha ~= "" then params.success_token = captcha end
 
-  return http_get("https://oauth.vk.com/token?" .. build_query(params), 20000)
+  return http_get("https://oauth.vk.com/token?" .. build_query(params), 10000)
 end
 
 local function request_sms(sid)
   local params = { sid = tostring(sid), v = VK_API_VERSION }
-  return http_get("https://api.vk.com/method/auth.validatePhone?" .. build_query(params), 15000)
+  local data, err = http_get(
+    "https://api.vk.com/method/auth.validatePhone?" .. build_query(params),
+    5000
+  )
+  if err then return nil, err end
+  if data.error then
+    return nil, "VK не смог отправить SMS-код: " .. tostring(data.error.error_msg or "неизвестно")
+  end
+  return data, nil
 end
 
 -- Возвращает (token, nil) или (nil, err).
@@ -136,7 +158,8 @@ local function obtain_token()
   end
   -- Код уже отправлен (2FA): в поле code в ответе VK присылает валидацию.
   if data.validation_sid and data.validation_sid ~= "" then
-    request_sms(data.validation_sid)
+    local _, sms_err = request_sms(data.validation_sid)
+    if sms_err then return nil, sms_err end
     return nil, "SMS_SENT"
   end
   local errmsg = data.error or "неизвестно"
@@ -146,10 +169,14 @@ end
 -- Отправляет СМС-код на телефон (для flow 2FA). Возвращает (token, nil) или (nil, err).
 local function submit_code(code)
   local data, err = auth_request(code, nil)
-  if err then return nil, err end
+  if err then
+    jarvis.status("VKpyMusic: ошибка авторизации")
+    return nil, err
+  end
   if data.access_token and data.access_token ~= "" then
     return data.access_token, nil
   end
+  jarvis.status("VKpyMusic: ошибка авторизации")
   return nil, "Неверный код или авторизация не удалась: " .. tostring(data.error or "неизвестно")
 end
 
@@ -237,14 +264,20 @@ end
 local function ensure_auth()
   if effective_token() then return "Токен уже есть.", nil end
   if not has_credentials() then
+    update_auth_status()
     return nil, "Нет токена. Укажите логин и пароль в настройках плагина."
   end
   local token, err = obtain_token()
   if err == "SMS_SENT" then
+    jarvis.status("VKpyMusic: ожидается SMS-код")
     return nil, "Вам отправлен СМС-код. Введите его командой «вк код <число>»."
   end
-  if err then return nil, err end
+  if err then
+    jarvis.status("VKpyMusic: ошибка авторизации")
+    return nil, err
+  end
   set_saved_token(token)
+  jarvis.status("VKpyMusic: токен получен, проверяю")
   return "Токен получен и сохранён.", nil
 end
 
@@ -254,8 +287,11 @@ local function tool_check_token()
     if err then return err end
     if msg then jarvis.log("VKpyMusic: " .. msg) end
   end
-  local data, err = vk_request("account.getProfileInfo", {})
-  if err then return err end
+  local data, err = vk_request("account.getProfileInfo", {}, 8000)
+  if err then
+    jarvis.status("VKpyMusic: токен не подтверждён")
+    return err
+  end
   local name = data and (data.first_name or "") .. " " .. (data.last_name or "")
   if name and name:match("%S") then
     return "Токен действителен. Профиль: " .. name .. "."
@@ -267,21 +303,11 @@ end
 
 return {
   init = function()
-    if effective_token() then
-      jarvis.status("VKpyMusic: токен есть")
-    elseif has_credentials() then
-      jarvis.status("VKpyMusic: логин и пароль заданы")
-    else
-      jarvis.status("VKpyMusic: настройте вход")
-    end
+    update_auth_status()
   end,
 
-  configure = function(settings)
-    if settings and (settings.token or (settings.login and settings.password)) then
-      jarvis.status("VKpyMusic: настройки применены")
-    else
-      jarvis.status("VKpyMusic: настройте вход")
-    end
+  configure = function()
+    tool_check_token()
   end,
 
   -- Быстрые голосовые команды. Возвращаем nil на чужие фразы.
@@ -295,7 +321,7 @@ return {
       local token, err = submit_code(code)
       if err then return err end
       set_saved_token(token)
-      return "Токен получен и сохранён."
+      return tool_check_token()
     end
     return nil
   end,
@@ -367,7 +393,7 @@ return {
         local token, err = submit_code(code)
         if err then return err end
         set_saved_token(token)
-        return "Токен получен и сохранён."
+        return tool_check_token()
       end,
     },
   },
