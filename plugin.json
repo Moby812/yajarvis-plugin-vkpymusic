@@ -1,0 +1,44 @@
+{
+  "id": "vkpymusic",
+  "name": "VKpyMusic",
+  "version": "1.0.1",
+  "description": "Поиск музыки и получение треков из VK: поиск по названию, музыка пользователя и прямые ссылки на mp3. Поддержка автовхода по логину и паролю.",
+  "author": "Moby812",
+  "homepage": "https://github.com/Moby812/yajarvis-plugin-vkpymusic",
+  "kind": "lua",
+  "main": "main.lua",
+  "api": 1,
+  "category": "media",
+  "icon": "music",
+  "provides": ["tools", "commands"],
+  "permissions": ["tools", "commands", "network", "storage"],
+  "network_allow": ["api.vk.com", "oauth.vk.com"],
+  "min_core": "0.10.5",
+  "reboot_on_update": false,
+  "settings": [
+    {
+      "key": "login",
+      "label": "Логин (телефон или email)",
+      "type": "text",
+      "hint": "Логин VK для автоматического получения токена.",
+      "default": "",
+      "required": false
+    },
+    {
+      "key": "password",
+      "label": "Пароль VK",
+      "type": "password",
+      "hint": "Пароль VK. Токен будет получен автоматически.",
+      "default": "",
+      "required": false
+    },
+    {
+      "key": "token",
+      "label": "Готовый VK токен для аудио",
+      "type": "password",
+      "hint": "Альтернатива логину и паролю. Вставьте готовый токен (например, из vkpymusic TokenReceiver), если не хотите вводить пароль.",
+      "default": "",
+      "required": false
+    }
+  ]
+}

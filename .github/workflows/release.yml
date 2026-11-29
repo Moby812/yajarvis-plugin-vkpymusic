@@ -1,0 +1,22 @@
+name: Release plugin
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate manifest and pack jarvis-plugin.zip
+        run: |
+          jq -e '.kind == "lua" and .api == 1 and (.id | test("^[a-z0-9][a-z0-9-]{1,31}$"))' plugin.json >/dev/null
+          test -f "$(jq -r .main plugin.json)"
+          rm -f jarvis-plugin.zip
+          zip -j jarvis-plugin.zip plugin.json "$(jq -r .main plugin.json)"
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" jarvis-plugin.zip --title "${GITHUB_REF_NAME}" --generate-notes

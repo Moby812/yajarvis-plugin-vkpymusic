@@ -1,121 +1,65 @@
-![Лицензия](https://img.shields.io/badge/Лицензия-MIT-blue) ![Совместимость с Python](https://img.shields.io/badge/Python-3.13-blue) ![Версия библиотеки](https://img.shields.io/badge/pip-4.0.2-blue) [![PyPi downloads](https://img.shields.io/pypi/dm/vkpymusic.svg)](https://pypi.org/project/vkpymusic/) 
-<!--- [![PyPi status](https://img.shields.io/pypi/status/vkpymusic.svg?style=flat-square)](https://pypi.python.org/pypi/vkpymusic) --->
+# yajarvis-plugin-vkpymusic
 
-# <p align="center"> VKpyMusic 
-Click [here](README_EN.md) to switch to **English** version
+Плагин **YaJarvis** (архитектура `kind: "lua"`, `api: 1`), который предоставляет доступ к музыке **ВКонтакте**: поиск треков по названию, музыка пользователя и прямые mp3-ссылки. Он повторяет вызовы VK API, которые делает Python-библиотека [vkpymusic](https://github.com/Moby812/yajarvis-plugin-vkpymusic).
 
-**VKpyMusic** - это библиотека Python, которая предоставляет простой интерфейс для взаимодействия с API музыкального сервиса **ВКонтакте (VK)**. Библиотека позволяет разработчикам легко выполнять операции, связанные с музыкой и другими функциональными возможностями, доступными через **VK API**. 
+## Установка
 
-# Установка
-Библиотека протестирована с Python 3.13. 
-* Установка через pip (менеджер пакетов Python):
+В веб-панели YaJarvis откройте **Подключения → Плагины → Неофициальные (сообщество)**, найдите плагин `vkpymusic` и установите его, либо загрузите `jarvis-plugin.zip` вручную.
 
-	```bash
-	$ pip install vkpymusic
-	```
-* Установка из исходников (требуется `git`):
+## Вход в VK
 
-	```bash
-	$ pip install git+https://github.com/issamansur/vkpymusic.git
-	```
+У плагина **два способа авторизации** (укажите любой из них в настройках):
 
-**Рекомендуется** использование первого варианта.
+1. **Логин и пароль (рекомендуется).** В настройках заполните поля **Логин** и **Пароль VK**. Токен будет получен автоматически при первом обращении к музыке (или по команде «проверь вк токен») и сохранён в `jarvis.store`, так что повторно входить не придётся. Если у аккаунта включён двухфакторный вход, VK пришлёт СМС-код — введите его командой **«вк код <число>»** (или инструментом `vk_submit_code`).
+2. **Готовый токен.** В поле **Готовый VK токен для аудио** вставьте токен, полученный через библиотеку vkpymusic (класс `TokenReceiver`). Этот способ нужен, когда автовход по логину/паролю не сработал (например, запрошена captcha, которую на колонке решить нельзя):
+   ```bash
+   pip install vkpymusic
+   ```
+   ```python
+   from vkpymusic import TokenReceiver
 
-# Использование
+   tr = TokenReceiver(login, password)
+   if tr.auth():
+       print(tr.get_token())  # скопируйте этот токен
+   ```
 
-Чтобы начать работу с **VKpyMusic**, вам понадобится действительный токен доступа к **VK** и пользовательский агент, который предоставляет доступ к **API** музыкального сервиса **VK**. Но если у вас их нет, ничего страшного - у нас есть свой собственный класс для их получения.
+> **Почему нельзя просто взять токен из браузера.** VK открывает музыкальный API только токенам от мобильных клиентов (которые и выдают `TokenReceiver`). Обычный токен, полученный в браузере на vk.com, к методам `audio.*` доступа не даёт — запросы вернут ошибку. Поэтому «вытащить access_token из браузера» не подойдёт, готовый токен нужно брать именно из `TokenReceiver`.
+>
+> **Важно про captcha.** Библиотека vkpymusic решает VK-captcha через открытие браузера (Selenium). На колонке браузера нет, поэтому если VK запросит captcha (обычно после подозрительного входа или частых попыток), автовход не сработает — потребуется вставить готовый токен, полученный на компьютере через `TokenReceiver`. Это редкий сценарий, не блокирующий обычное использование.
 
-## <br> Использование класса `TokenReceiver` для получения токена и юзер-агента
-Для получения токена **VKpyMusic** задействует класс `TokenReceiver`, который отвечает за выполнение авторизации с использованием доступных логина и пароля. Он предоставляет методы для обработки **captcha**, двухфакторной аутентификации и различных сценариев ошибок. Подробнее о работе класса [здесь](https://issamansur.github.io/vkpymusic/vkpymusic/#vkpymusic.TokenReceiver).
+## Возможности
 
-```python
-from vkpymusic import TokenReceiver
+Плагин предоставляет пять инструментов для модели и быстрые голосовые команды.
 
-login = input("   Enter login: ")
-password = input("Enter password: ")
+### Инструменты (для LLM)
+- `vk_search_music` — поиск музыки в VK по названию или исполнителю.
+- `vk_user_music` — список открытых аудиозаписей пользователя по числовому id.
+- `vk_music_links` — прямые mp3-ссылки на найденные треки.
+- `vk_check_token` — проверка/получение токена и имя профиля.
+- `vk_submit_code` — ввод СМС-кода при двухфакторном входе.
 
-tokenReceiver = TokenReceiver(login, password)
+### Быстрые голосовые команды
+- «проверь вк токен» / «статус вк музыки» — проверяет токен и возвращает имя профиля.
+- «вк код <число>» — ввод СМС-кода подтверждения.
 
-if tokenReceiver.auth():
-    print(tokenReceiver.get_token())
-    tokenReceiver.save_to_config()
-```
-### Результат:
-```
-   Enter login: +...........
-Enter password: .........
-SMS with a confirmation code has been sent to your phone! The code is valid for a few minutes!
-Code: 277765
-Token was received!
-Token was saved!
-```
+## Настройка `plugin.json`
 
-## <br> Использование класса `Service`
-* Для начала работы с аудио вы можете воспользоваться токеном, сгенерированным в прошлом пункте с помощью класса `TokenReceiver`:
+- `network_allow`: разрешены `api.vk.com` и `oauth.vk.com`.
+- `permissions`: `tools`, `commands`, `network`, `storage` (токен сохраняется в `jarvis.store`).
+- `category`: `media`, `icon`: `music`.
+- Настройки: `login` (text), `password` (password), `token` (password, опционально).
 
-	```python
-	from vkpymusic import Service
-	
-	service = Service.parse_config()
-	```
+## Публикация
 
-* Или указать свой токен и юзер-агент:
-	```python
-	service = Service("<your_client>", "<your_token>")
-	```
-Подробнее о работе класса [здесь](https://issamansur.github.io/vkpymusic/vkpymusic/#vkpymusic.Service)
-### Получить информацию о песнях текущего пользователя
-Следующий код пытается получить 10 треков пользователя. **Обратите внимание, что в качестве первого аргумента принимается только ID пользователя (не username)!** Если аудиозаписи пользователя закрыты, вызывается исключение `VkApiException: VK API Error 201: Access denied`. 
-```python
-user_songs = service.get_songs_by_userid(123456789, 10)
-```
+Репозиторий уже содержит готовый workflow `.github/workflows/release.yml`. При пуше тега `v1.0.0` GitHub сам соберёт `jarvis-plugin.zip` и опубликует его в Release.
 
-### Поиск треков по запросу
-```python
-songs = service.search_songs_by_text("Radiohead no surprises", 5)
-```
+Перед публикацией в каталог сообщества убедитесь, что:
 
-### Получить популярные треки
-```python
-songs = service.get_popular(count=50, offset=0)
-```
-### Сохранить трек локально
-```python
-songs = service.search_songs_by_text("Radiohead no surprises", 5)
-Service.save_music(songs[0])
-# или
-service.save_music(songs[0])
-```
-## <br> Полный пример
-```python
-from vkpymusic import Service, TokenReceiver
-
-login = input("   Enter login: ")
-password = input("Enter password: ")
-
-tokenReceiver = TokenReceiver(login, password)
-
-if tokenReceiver.auth():
-    print(tokenReceiver.get_token())
-    tokenReceiver.save_to_config()
-
-service = Service.parse_config()
-tracks = service.search_songs_by_text('Radiohead no surprises')
-Service.save_music(tracks[0])
-```
-
-# Документация
-Детальная документация и примеры использования для **VKpyMusic** находится на официальной странице **GitHub**: 
-### https://github.com/issamansur/vkpymusic
-### https://issamansur.github.io/vkpymusic/
-
-
-# Вклад и поддержка
-Если у вас есть какие-либо предложения по улучшению **VKpyMusic** или вы обнаружите какие-либо проблемы, пожалуйста, создайте новую проблему на [странице](https://github.com/issamansur/vkpymusic) проекта GitHub. Мы приветствуем ваши запросы на исправления и готовы помочь вам с любыми проблемами, с которыми вы столкнетесь.
-
+- [ ] Репозиторий **публичный**, **не архивный** и **не форк**.
+- [ ] Имя репозитория — `yajarvis-vkpymusic` (совпадает с `id` в `plugin.json`).
+- [ ] В **About → Topics** добавлены темы `yajarvis-plugin` и `yajarvis-media`.
+- [ ] Опубликован обычный (не Draft / не Pre-release) **GitHub Release** с ассетом `jarvis-plugin.zip`.
 
 ## Лицензия
-**VKpyMusic** распространяется под лицензией MIT. За более детальной информацией о лицензии обратитесь к файлу LICENSE.
 
-## Авторы
-**VKpyMusic** разрабатывается **@issamansur** или/и командой 'EDEXADE, inc.'
+MIT (исходная библиотека vkpymusic распространяется под MIT, см. [LICENSE](LICENSE)).

@@ -2,6 +2,8 @@
 .idea/
 __pycache__
 
+.nessy/
+
 .venv/
 
 vkpymusic.egg-info/
