@@ -67,7 +67,7 @@ impl Player {
             .name("vk-play".into())
             .stack_size(512 * 1024)
             .spawn(move || {
-                if let Err(e) = me.stream(&track.url) {
+                if let Err(e) = Arc::clone(&me).stream(&track.url) {
                     eprintln!("vkpymusic: воспроизведение: {e}");
                     *me.now.lock().unwrap() = Now::default();
                 }
@@ -241,8 +241,8 @@ fn spawn_aplay() -> Result<(Child, ChildStdin), String> {
             Ok(())
         });
     }
-    let child = cmd.spawn().map_err(|e| format!("не удалось запустить aplay: {e}"))?;
-    let stdin = child.stdin.ok_or("нет потока ввода aplay")?;
+    let mut child = cmd.spawn().map_err(|e| format!("не удалось запустить aplay: {e}"))?;
+    let stdin = child.stdin.take().ok_or("нет потока ввода aplay")?;
     Ok((child, stdin))
 }
 

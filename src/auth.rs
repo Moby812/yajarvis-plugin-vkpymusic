@@ -99,7 +99,7 @@ pub fn submit_code(creds: &Creds, code: &str) -> Result<String, AuthErr> {
 
 /// Разобрать ответ oauth и либо вернуть токен, либо запросить SMS, либо отдать ошибку.
 fn finish_auth(params: &[(&str, String)]) -> Result<String, AuthErr> {
-    let data = get_json(OAUTH, params)?;
+    let data = get_json(OAUTH, params).map_err(AuthErr::Message)?;
 
     if let Some(tok) = data.get("access_token").and_then(Value::as_str) {
         if !tok.is_empty() {
