@@ -1,26 +1,25 @@
 {
   "id": "vkpymusic",
   "name": "VKpyMusic",
-  "version": "1.0.1",
-  "description": "Поиск музыки и получение треков из VK: поиск по названию, музыка пользователя и прямые ссылки на mp3. Поддержка автовхода по логину и паролю.",
+  "version": "1.1.0",
+  "description": "Проигрывание музыки ВКонтакте прямо на колонке: поиск треков, запуск, пауза, стоп, громкость. Требуется VK-токен для аудио.",
   "author": "Moby812",
   "homepage": "https://github.com/Moby812/yajarvis-plugin-vkpymusic",
-  "kind": "lua",
-  "main": "main.lua",
+  "kind": "rust",
+  "arch": "arm64",
   "api": 1,
   "category": "media",
   "icon": "music",
   "provides": ["tools", "commands"],
-  "permissions": ["tools", "commands", "network", "storage"],
-  "network_allow": ["api.vk.com", "oauth.vk.com"],
-  "min_core": "0.10.5",
+  "min_core": "0.10.18",
   "reboot_on_update": false,
+  "main": "vkpymusic",
   "settings": [
     {
       "key": "login",
-      "label": "Логин (телефон или email)",
+      "label": "Логин VK (телефон или email)",
       "type": "text",
-      "hint": "Логин VK для автоматического получения токена.",
+      "hint": "Для автовхода. Можно не заполнять, если указан готовый токен.",
       "default": "",
       "required": false
     },
@@ -28,7 +27,7 @@
       "key": "password",
       "label": "Пароль VK",
       "type": "password",
-      "hint": "Пароль VK. Токен будет получен автоматически.",
+      "hint": "Пароль VK для автовхода. Токен получится автоматически.",
       "default": "",
       "required": false
     },
@@ -36,9 +35,16 @@
       "key": "token",
       "label": "Готовый VK токен для аудио",
       "type": "password",
-      "hint": "Альтернатива логину и паролю. Вставьте готовый токен (например, из vkpymusic TokenReceiver), если не хотите вводить пароль.",
+      "hint": "Альтернатива логину и паролю. Вставьте токен, полученный через vkpymusic (TokenReceiver), если не хотите вводить пароль.",
       "default": "",
       "required": false
+    },
+    {
+      "key": "pause_on_talk",
+      "label": "Ставить музыку на паузу, пока Джарвис говорит",
+      "type": "bool",
+      "default": true,
+      "hint": "Без паузы ответ Джарвиса не слышно поверх музыки."
     }
   ]
 }

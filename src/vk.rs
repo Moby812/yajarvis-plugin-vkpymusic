@@ -1,0 +1,155 @@
+//! VK Audio API: поиск треков, музыка пользователя, проверка токена.
+//! Повторяет вызовы Python-библиотеки vkpymusic (VkMobileClient-параметры).
+
+use serde_json::{Map, Value};
+use std::time::Duration;
+
+const BASE: &str = "https://api.vk.com/method/";
+const V: &str = "5.131";
+
+#[derive(Clone, Debug)]
+pub struct Track {
+    pub title: String,
+    pub artist: String,
+    pub url: String,
+    pub duration: u64,
+}
+
+/// Ошибка VK API, чтобы вернуть понятный ответ модели.
+#[derive(Debug)]
+pub struct VkError(pub String);
+
+impl std::fmt::Display for VkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+fn query(params: &[(&str, String)]) -> String {
+    let mut parts: Vec<String> = params
+        .iter()
+        .map(|(k, v)| format!("{}={}", k, urlencode(v)))
+        .collect();
+    parts.push(format!("v={}", V));
+    parts.join("&")
+}
+
+pub(crate) fn urlencode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
+/// Выполнить GET-запрос к методу VK и вернуть тело `response`.
+fn api_get(token: &str, method: &str, params: &[(&str, String)]) -> Result<Value, VkError> {
+    let mut q = query(params);
+    q.push_str(&format!("&access_token={}", urlencode(token)));
+    let url = format!("{}{}?{}", BASE, method, q);
+
+    let resp = ureq::get(&url)
+        .timeout(Duration::from_secs(15))
+        .call()
+        .map_err(|e| VkError(format!("Сеть VK: {e}")))?;
+    let body = resp
+        .into_string()
+        .map_err(|e| VkError(format!("Чтение ответа: {e}")))?;
+    let data: Value = serde_json::from_str(&body).map_err(|e| VkError(format!("JSON: {e}")))?;
+
+    if let Some(err) = data.get("error") {
+        let code = err
+            .get("error_code")
+            .and_then(Value::as_i64)
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "?".into());
+        let msg = err
+            .get("error_msg")
+            .and_then(Value::as_str)
+            .unwrap_or("неизвестно");
+        return Err(VkError(format!("VK ошибка {}: {}", code, msg)));
+    }
+    Ok(data.get("response").cloned().unwrap_or(Value::Null))
+}
+
+/// Поиск треков по тексту запроса.
+pub fn search(token: &str, query: &str, count: u32) -> Result<Vec<Track>, VkError> {
+    let resp = api_get(
+        token,
+        "audio.search",
+        &[
+            ("q", query.to_string()),
+            ("count", count.to_string()),
+            ("offset", "0".into()),
+            ("sort", "0".into()),
+            ("autocomplete", "1".into()),
+        ],
+    )?;
+    let items = resp.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
+    Ok(items.iter().filter_map(track_from).collect())
+}
+
+/// Треки пользователя по его числовому id.
+pub fn user_music(token: &str, user_id: &str, count: u32) -> Result<Vec<Track>, VkError> {
+    let resp = api_get(
+        token,
+        "audio.get",
+        &[
+            ("owner_id", user_id.to_string()),
+            ("count", count.to_string()),
+            ("offset", "0".into()),
+        ],
+    )?;
+    let items = resp.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
+    Ok(items.iter().filter_map(track_from).collect())
+}
+
+/// Проверка токена: имя и фамилия профиля.
+pub fn check_token(token: &str) -> Result<String, VkError> {
+    let resp = api_get(token, "account.getProfileInfo", &[])?;
+    let first = resp.get("first_name").and_then(Value::as_str).unwrap_or("");
+    let last = resp.get("last_name").and_then(Value::as_str).unwrap_or("");
+    let name = format!("{} {}", first, last).trim().to_string();
+    Ok(if name.is_empty() { "токен действителен".into() } else { name })
+}
+
+fn track_from(v: &Value) -> Option<Track> {
+    let title = v.get("title").and_then(Value::as_str).unwrap_or("").to_string();
+    let artist = v.get("artist").and_then(Value::as_str).unwrap_or("").to_string();
+    let url = v.get("url").and_then(Value::as_str).unwrap_or("").to_string();
+    if title.is_empty() || url.is_empty() {
+        return None;
+    }
+    Some(Track {
+        title,
+        artist,
+        url,
+        duration: v.get("duration").and_then(Value::as_u64).unwrap_or(0),
+    })
+}
+
+/// Отформатированный список треков для голосового ответа.
+pub fn format_tracks(tracks: &[Track], limit: usize) -> String {
+    if tracks.is_empty() {
+        return "Ничего не найдено.".to_string();
+    }
+    let mut out = Vec::new();
+    for (i, t) in tracks.iter().take(limit).enumerate() {
+        out.push(format!("{}. {} - {}", i + 1, t.artist, t.title));
+    }
+    out.join("; ")
+}
+
+/// Собрать настройки токена из мапы настроек.
+pub fn token_from(settings: &Map<String, Value>) -> Option<String> {
+    settings
+        .get("token")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
