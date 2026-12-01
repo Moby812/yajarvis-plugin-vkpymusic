@@ -49,7 +49,8 @@ fn classify(line: &str) -> Option<Mark> {
     }
     if let Some(rest) = m.strip_prefix("Джарвис: «") {
         let tail = rest.split_once('»')?.1;
-        if tail.starts_with(" — разговор закрыт") || tail.starts_with(" — стоп") {
+        if tail.starts_with(" — разговор закрыт") || tail.starts_with(" — стоп")
+        {
             return Some(Mark::End);
         }
         if tail.starts_with(" → плагин") || tail.starts_with(" → Алисе") {

@@ -32,7 +32,10 @@ impl VkPlugin {
             token: Arc::new(Mutex::new(resolve_initial_token(settings))),
             creds: Arc::new(Mutex::new(Creds::from_settings(settings))),
             talk_enabled: Arc::new(AtomicBool::new(
-                settings.get("pause_on_talk").and_then(Value::as_bool).unwrap_or(true),
+                settings
+                    .get("pause_on_talk")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
             )),
         }
     }
@@ -46,7 +49,10 @@ impl VkPlugin {
     fn settings_changed(&self, settings: &Map<String, Value>) {
         *self.token.lock().unwrap() = resolve_initial_token(settings);
         *self.creds.lock().unwrap() = Creds::from_settings(settings);
-        let on = settings.get("pause_on_talk").and_then(Value::as_bool).unwrap_or(true);
+        let on = settings
+            .get("pause_on_talk")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
         self.talk_enabled.store(on, Ordering::SeqCst);
     }
 
@@ -111,11 +117,11 @@ fn tools() -> Vec<Value> {
         json!({
             "type": "function",
             "name": "vk_submit_code",
-            "description": "Вводит СМС-код подтверждения входа ВКонтакте, если после логина и пароля запрошен двухфакторный код.",
+            "description": "Вводит код подтверждения входа ВКонтакте: СМС, приложение-аутентификатор или последние цифры входящего звонка.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "code": {"type": "string", "description": "Цифровой код из СМС"}
+                    "code": {"type": "string", "description": "Цифровой код подтверждения VK"}
                 },
                 "required": ["code"]
             }
@@ -144,16 +150,14 @@ impl Plugin for VkPlugin {
             match method.as_str() {
                 "command" => {
                     let text = params.as_str().unwrap_or("");
-                    // «вк код <число>» — ввод СМС-кода для 2FA.
+                    // «вк код <число>» — ввод кода двухфакторного подтверждения VK.
                     if let Some(code) = text.strip_prefix("вк код ") {
                         let code = code.trim();
                         if !code.is_empty() && code.chars().all(|c| c.is_ascii_digit()) {
                             return match submit_code(&creds, &token, &data_dir, code) {
                                 Ok(msg) => Ok(json!(msg)),
                                 Err(AuthErr::Message(m)) => Ok(json!(m)),
-                                Err(AuthErr::SmsRequested) => {
-                                    Ok(json!("Код уже отправлен. Введите его снова."))
-                                }
+                                Err(AuthErr::CodeRequested(m)) => Ok(json!(m)),
                             };
                         }
                     }
@@ -176,7 +180,9 @@ impl Plugin for VkPlugin {
                                 Ok(Value::Null)
                             }
                         }
-                        "что играет" | "какая музыка" => Ok(json!(status(&player))),
+                        "что играет" | "какая музыка" => {
+                            Ok(json!(status(&player)))
+                        }
                         "проверь вк токен" | "статус вк музыки" => {
                             let msg = ensure_token(&creds, &token, &data_dir);
                             if !msg.is_empty() {
@@ -184,7 +190,9 @@ impl Plugin for VkPlugin {
                             }
                             let t = current_token(&token, &data_dir);
                             match vk::check_token(&t) {
-                                Ok(name) => Ok(json!(format!("Токен действителен. Профиль: {}", name))),
+                                Ok(name) => {
+                                    Ok(json!(format!("Токен действителен. Профиль: {}", name)))
+                                }
                                 Err(e) => Ok(json!(e.to_string())),
                             }
                         }
@@ -239,9 +247,7 @@ impl Plugin for VkPlugin {
                                 match submit_code(&creds, &token, &data_dir, code) {
                                     Ok(msg) => msg,
                                     Err(AuthErr::Message(m)) => m,
-                                    Err(AuthErr::SmsRequested) => {
-                                        "Код уже отправлен. Введите его снова.".to_string()
-                                    }
+                                    Err(AuthErr::CodeRequested(m)) => m,
                                 }
                             }
                         }
@@ -302,7 +308,11 @@ fn current_token(token: &Arc<Mutex<String>>, data_dir: &std::path::Path) -> Stri
 
 /// Если токена нет — попытка автовхода по логину/паролю. Возвращает непустое сообщение
 /// об ошибке, либо пустую строку, если токен теперь есть.
-fn ensure_token(creds: &Arc<Mutex<Creds>>, token: &Arc<Mutex<String>>, data_dir: &std::path::Path) -> String {
+fn ensure_token(
+    creds: &Arc<Mutex<Creds>>,
+    token: &Arc<Mutex<String>>,
+    data_dir: &std::path::Path,
+) -> String {
     if !current_token(token, data_dir).is_empty() {
         return String::new();
     }
@@ -317,9 +327,7 @@ fn ensure_token(creds: &Arc<Mutex<Creds>>, token: &Arc<Mutex<String>>, data_dir:
             String::new()
         }
         Err(AuthErr::Message(m)) => m,
-        Err(AuthErr::SmsRequested) => {
-            "Вам отправлен СМС-код. Введите его командой «вк код <число>».".to_string()
-        }
+        Err(AuthErr::CodeRequested(m)) => m,
     }
 }
 

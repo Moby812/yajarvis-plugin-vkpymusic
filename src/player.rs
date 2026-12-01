@@ -220,13 +220,27 @@ fn signal(pid: i32, sig: libc::c_int) {
 fn signal(_pid: i32, _sig: libc::c_int) {}
 
 fn spawn_aplay() -> Result<(Child, ChildStdin), String> {
-    let mut cmd = Command::new(
-        if Path::new("/usr/bin/aplay").exists() { "/usr/bin/aplay" } else { "aplay" },
-    );
-    cmd.args(["-q", "-D", "default", "-t", "raw", "-f", "S16_LE", "-r", &OUT_RATE.to_string(), "-c", "1"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    let mut cmd = Command::new(if Path::new("/usr/bin/aplay").exists() {
+        "/usr/bin/aplay"
+    } else {
+        "aplay"
+    });
+    cmd.args([
+        "-q",
+        "-D",
+        "default",
+        "-t",
+        "raw",
+        "-f",
+        "S16_LE",
+        "-r",
+        &OUT_RATE.to_string(),
+        "-c",
+        "1",
+    ])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
     #[cfg(unix)]
     unsafe {
         use std::os::unix::process::CommandExt;
@@ -241,7 +255,9 @@ fn spawn_aplay() -> Result<(Child, ChildStdin), String> {
             Ok(())
         });
     }
-    let mut child = cmd.spawn().map_err(|e| format!("не удалось запустить aplay: {e}"))?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("не удалось запустить aplay: {e}"))?;
     let stdin = child.stdin.take().ok_or("нет потока ввода aplay")?;
     Ok((child, stdin))
 }

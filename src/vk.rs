@@ -90,7 +90,11 @@ pub fn search(token: &str, query: &str, count: u32) -> Result<Vec<Track>, VkErro
             ("autocomplete", "1".into()),
         ],
     )?;
-    let items = resp.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
+    let items = resp
+        .get("items")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
     Ok(items.iter().filter_map(track_from).collect())
 }
 
@@ -105,7 +109,11 @@ pub fn user_music(token: &str, user_id: &str, count: u32) -> Result<Vec<Track>, 
             ("offset", "0".into()),
         ],
     )?;
-    let items = resp.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
+    let items = resp
+        .get("items")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
     Ok(items.iter().filter_map(track_from).collect())
 }
 
@@ -115,13 +123,29 @@ pub fn check_token(token: &str) -> Result<String, VkError> {
     let first = resp.get("first_name").and_then(Value::as_str).unwrap_or("");
     let last = resp.get("last_name").and_then(Value::as_str).unwrap_or("");
     let name = format!("{} {}", first, last).trim().to_string();
-    Ok(if name.is_empty() { "токен действителен".into() } else { name })
+    Ok(if name.is_empty() {
+        "токен действителен".into()
+    } else {
+        name
+    })
 }
 
 fn track_from(v: &Value) -> Option<Track> {
-    let title = v.get("title").and_then(Value::as_str).unwrap_or("").to_string();
-    let artist = v.get("artist").and_then(Value::as_str).unwrap_or("").to_string();
-    let url = v.get("url").and_then(Value::as_str).unwrap_or("").to_string();
+    let title = v
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let artist = v
+        .get("artist")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let url = v
+        .get("url")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
     if title.is_empty() || url.is_empty() {
         return None;
     }

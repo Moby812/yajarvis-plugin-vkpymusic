@@ -25,19 +25,22 @@ fn query(params: &[(&str, String)]) -> String {
         .join("&")
 }
 
-/// Выполнить GET-запрос и вернуть тело как JSON.
-/// vkpymusic отправляет auth как POST-метод, но фактически выполняет
-/// `curl_requests.get(url, params=...)` — то есть GET с query-параметрами.
+/// Выполнить GET-запрос и вернуть JSON.
+/// Важно: VK возвращает полезное тело ответа даже при HTTP 401.
 fn get_json(url: &str, params: &[(&str, String)]) -> Result<Value, String> {
     let full = format!("{}?{}", url, query(params));
-    let resp = ureq::get(&full)
-        .timeout(Duration::from_secs(20))
-        .call()
-        .map_err(|e| format!("Сеть VK: {e}"))?;
-    let text = resp
+
+    let response = match ureq::get(&full).timeout(Duration::from_secs(20)).call() {
+        Ok(response) => response,
+        Err(ureq::Error::Status(_, response)) => response,
+        Err(_) => return Err("Ошибка соединения с VK.".into()),
+    };
+
+    let text = response
         .into_string()
-        .map_err(|e| format!("Чтение ответа: {e}"))?;
-    serde_json::from_str(&text).map_err(|e| format!("JSON: {e}"))
+        .map_err(|_| "Не удалось прочитать ответ VK.".to_string())?;
+
+    serde_json::from_str(&text).map_err(|_| "VK вернул некорректный JSON.".to_string())
 }
 
 /// Данные для авторизации из настроек.
@@ -50,7 +53,12 @@ pub struct Creds {
 impl Creds {
     pub fn from_settings(settings: &Map<String, Value>) -> Creds {
         Creds {
-            login: settings.get("login").and_then(Value::as_str).unwrap_or("").trim().to_string(),
+            login: settings
+                .get("login")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string(),
             password: settings
                 .get("password")
                 .and_then(Value::as_str)
@@ -97,7 +105,7 @@ pub fn submit_code(creds: &Creds, code: &str) -> Result<String, AuthErr> {
     finish_auth(&params)
 }
 
-/// Разобрать ответ oauth и либо вернуть токен, либо запросить SMS, либо отдать ошибку.
+/// Разобрать ответ OAuth: токен, двухфакторное подтверждение или ошибку.
 fn finish_auth(params: &[(&str, String)]) -> Result<String, AuthErr> {
     let data = get_json(OAUTH, params).map_err(AuthErr::Message)?;
 
@@ -108,42 +116,137 @@ fn finish_auth(params: &[(&str, String)]) -> Result<String, AuthErr> {
     }
 
     let error = data.get("error").and_then(Value::as_str).unwrap_or("");
-    if error == "need_validation" {
-        if let Some(sid) = data.get("validation_sid").and_then(Value::as_str) {
-            // Запрашиваем SMS.
-            let _ = request_sms(sid);
-            return Err(AuthErr::SmsRequested);
-        }
-        return Err(AuthErr::Message("Требуется подтверждение, но код не получен.".into()));
-    }
-    if error == "need_captcha" {
+
+    let error_type = data.get("error_type").and_then(Value::as_str).unwrap_or("");
+
+    if error == "invalid_client" {
         return Err(AuthErr::Message(
-            "VK запросил captcha, которую на колонке решить нельзя. Вставьте готовый токен из vkpymusic (TokenReceiver).".into(),
+            "Неверный логин или пароль VK. Проверьте настройки авторизации.".into(),
         ));
     }
-    let msg = data.get("error_description").and_then(Value::as_str).unwrap_or(error);
-    if msg.is_empty() {
-        return Err(AuthErr::Message("Не удалось войти: неизвестная ошибка VK.".into()));
+
+    if error == "9;Flood control" || error_type == "password_bruteforce_attempt" {
+        return Err(AuthErr::Message(
+            "VK временно ограничил попытки входа из-за слишком большого числа запросов. Не повторяйте авторизацию некоторое время.".into(),
+        ));
     }
+
+    if error == "need_validation" {
+        let sid = data
+            .get("validation_sid")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| {
+                data.get("validation_sid")
+                    .and_then(Value::as_i64)
+                    .map(|v| v.to_string())
+            });
+
+        let Some(sid) = sid else {
+            return Err(AuthErr::Message(
+                "VK запросил подтверждение, но не вернул идентификатор проверки.".into(),
+            ));
+        };
+
+        // Аналог Python TokenReceiver.__request_code().
+        let validation = request_sms(&sid).map_err(AuthErr::Message)?;
+
+        if let Some(api_error) = validation.get("error") {
+            let description = api_error
+                .get("error_msg")
+                .and_then(Value::as_str)
+                .or_else(|| api_error.as_str())
+                .unwrap_or("неизвестная ошибка");
+
+            return Err(AuthErr::Message(format!(
+                "VK не смог запросить подтверждение: {}",
+                description
+            )));
+        }
+
+        let validation_type = data
+            .get("validation_type")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+
+        let description = data
+            .get("error_description")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+
+        let message = match validation_type {
+            "2fa_callreset" => {
+                "VK ожидает последние 4 цифры номера входящего звонка. Введите их командой «вк код <число>».".to_string()
+            }
+            "2fa_app" => {
+                "VK ожидает код из приложения двухфакторной аутентификации. Введите его командой «вк код <число>».".to_string()
+            }
+            "sms" | "2fa_sms" => {
+                "VK запросил СМС-код. Введите его командой «вк код <число>».".to_string()
+            }
+            _ if !description.is_empty() => {
+                format!(
+                    "VK запросил дополнительное подтверждение ({}). {} Введите код командой «вк код <число>».",
+                    validation_type,
+                    description
+                )
+            }
+            _ => {
+                format!(
+                    "VK запросил дополнительное подтверждение ({}). Введите код командой «вк код <число>».",
+                    validation_type
+                )
+            }
+        };
+
+        return Err(AuthErr::CodeRequested(message));
+    }
+
+    if error == "invalid_request" {
+        return Err(AuthErr::CodeRequested(
+            "Код подтверждения неверный или устарел. Попробуйте ввести новый код командой «вк код <число>».".into()
+        ));
+    }
+
+    if error == "need_captcha" {
+        return Err(AuthErr::Message(
+            "VK запросил captcha, которую на колонке решить нельзя. Вставьте готовый токен из vkpymusic (TokenReceiver).".into()
+        ));
+    }
+
+    let msg = data
+        .get("error_description")
+        .and_then(Value::as_str)
+        .unwrap_or(error);
+
+    if msg.is_empty() {
+        return Err(AuthErr::Message(
+            "Не удалось войти: неизвестная ошибка VK.".into(),
+        ));
+    }
+
     Err(AuthErr::Message(format!("Не удалось войти: {}", msg)))
 }
 
-/// Запрос SMS-кода по sid (auth.validatePhone).
+/// Запрос подтверждения через auth.validatePhone.
 fn request_sms(sid: &str) -> Result<Value, String> {
-    get_json(&format!("{}auth.validatePhone", API), &[("sid", sid.to_string()), ("v", V.into())])
+    get_json(
+        &format!("{}auth.validatePhone", API),
+        &[("sid", sid.to_string()), ("v", V.into())],
+    )
 }
 
-/// Ошибка авторизации: либо просто сообщение, либо «жду код».
+/// Ошибка авторизации.
 pub enum AuthErr {
     Message(String),
-    SmsRequested,
+    CodeRequested(String),
 }
 
 impl std::fmt::Display for AuthErr {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            AuthErr::Message(m) => write!(f, "{}", m),
-            AuthErr::SmsRequested => write!(f, "Вам отправлен СМС-код. Введите его командой «вк код <число>»."),
+            AuthErr::Message(message) => write!(f, "{}", message),
+            AuthErr::CodeRequested(message) => write!(f, "{}", message),
         }
     }
 }
