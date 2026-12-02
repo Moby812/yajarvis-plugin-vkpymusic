@@ -12,6 +12,8 @@ const OAUTH: &str = "https://oauth.vk.com/token";
 const API: &str = "https://api.vk.com/method/";
 const CLIENT_ID: &str = "2274003"; // VkMobileClient
 const CLIENT_SECRET: &str = "hHbZxrka2uZ6jB1inYsH";
+const USER_AGENT: &str =
+    "VKAndroidApp/4.13.1-1206 (Android 4.4.3; SDK 19; armeabi; ; ru)";
 const V: &str = "5.131";
 
 /// Имя файла, куда сохраняется полученный токен (в рабочей папке плагина).
@@ -30,7 +32,11 @@ fn query(params: &[(&str, String)]) -> String {
 fn get_json(url: &str, params: &[(&str, String)]) -> Result<Value, String> {
     let full = format!("{}?{}", url, query(params));
 
-    let response = match ureq::get(&full).timeout(Duration::from_secs(20)).call() {
+    let response = match ureq::get(&full)
+        .set("User-Agent", USER_AGENT)
+        .timeout(Duration::from_secs(20))
+        .call()
+    {
         Ok(response) => response,
         Err(ureq::Error::Status(_, response)) => response,
         Err(_) => return Err("Ошибка соединения с VK.".into()),
