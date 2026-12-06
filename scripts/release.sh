@@ -42,6 +42,20 @@ pack() {
     cp "curl-impersonate-$arch/curl_chrome110" "$out/curl_chrome110"
     cp "curl-impersonate-$arch/curl-impersonate" "$out/curl-impersonate"
     chmod +x "$out/curl_chrome110" "$out/curl-impersonate"
+    # Обрезаем отладочную информацию из бинаря. Делаем это на этапе упаковки, а не
+    # только при скачивании: иначе уже скачанный ранее полный бинарь (~32 МБ) не
+    # будет сжат. zig objcopy есть у всех, кто собирает через cargo-zigbuild.
+    if command -v zig >/dev/null 2>&1; then
+      if zig objcopy --strip-all "$out/curl-impersonate" "$out/curl-impersonate.stripped" 2>/dev/null \
+         && [ -f "$out/curl-impersonate.stripped" ]; then
+        mv -f "$out/curl-impersonate.stripped" "$out/curl-impersonate"
+        echo "Сжато бинарём: zig objcopy"
+      else
+        echo "WARN: zig objcopy не смог обрезать бинарь — останется полным" >&2
+      fi
+    else
+      echo "WARN: zig не найден — бинарь curl-impersonate останется полным (~32 МБ)" >&2
+    fi
   else
     echo "WARN: нет curl-impersonate-$arch/ (нужны curl_chrome110 и curl-impersonate) — архив без авторизации по логину/паролю"
   fi
