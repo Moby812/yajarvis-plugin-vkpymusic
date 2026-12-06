@@ -10,6 +10,7 @@ use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use crate::vk::Track;
 
@@ -20,6 +21,7 @@ const MAX_BODY: u64 = 50 * 1024 * 1024;
 /// Состояние плеера, видимое из обработчика запросов.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Now {
+    pub id: String,
     pub artist: String,
     pub title: String,
     pub playing: bool,
@@ -33,6 +35,8 @@ pub struct Player {
     /// PID процесса aplay (для SIGSTOP/SIGCONT).
     aplay_pid: AtomicU32,
     paused: AtomicBool,
+    /// Момент старта текущего трека для подсчёта позиции (op "state").
+    started_at: Mutex<Option<Instant>>,
 }
 
 impl Player {
@@ -42,6 +46,7 @@ impl Player {
             stopped: Arc::new(AtomicBool::new(true)),
             aplay_pid: AtomicU32::new(0),
             paused: AtomicBool::new(false),
+            started_at: Mutex::new(None),
         })
     }
 
@@ -53,11 +58,13 @@ impl Player {
     pub fn play(self: &Arc<Self>, track: Track) {
         self.stop();
         *self.now.lock().unwrap() = Now {
+            id: track.id.clone(),
             artist: track.artist.clone(),
             title: track.title.clone(),
             playing: true,
             paused: false,
         };
+        *self.started_at.lock().unwrap() = Some(Instant::now());
         self.stopped.store(false, Ordering::SeqCst);
         self.paused.store(false, Ordering::SeqCst);
 
@@ -74,16 +81,32 @@ impl Player {
             .expect("поток воспроизведения");
     }
 
+    /// Текущая позиция в секундах. После паузы придерживаем значение,
+    /// чтобы ядро не показывало скачок позиции при опросе "state".
+    pub fn pos(&self) -> f64 {
+        let n = self.now.lock().unwrap();
+        if !n.playing || n.paused {
+            return 0.0;
+        }
+        let start = self.started_at.lock().unwrap();
+        match *start {
+            Some(t) => t.elapsed().as_secs_f64(),
+            None => 0.0,
+        }
+    }
+
     /// Остановить воспроизведение.
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::SeqCst);
         self.paused.store(false, Ordering::SeqCst);
+        *self.started_at.lock().unwrap() = None;
         let pid = self.aplay_pid.swap(0, Ordering::SeqCst);
         if pid != 0 {
             signal(pid as i32, libc::SIGTERM);
         }
-        self.now.lock().unwrap().playing = false;
-        self.now.lock().unwrap().paused = false;
+        let mut n = self.now.lock().unwrap();
+        n.playing = false;
+        n.paused = false;
     }
 
     /// Пауза: SIGSTOP к aplay. false — играть нечего.

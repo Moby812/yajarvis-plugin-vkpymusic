@@ -10,8 +10,8 @@
   "api": 1,
   "category": "media",
   "icon": "music",
-  "provides": ["tools", "commands"],
-  "min_core": "0.10.18",
+  "provides": ["tools", "commands", "music"],
+  "min_core": "0.10.28",
   "reboot_on_update": false,
   "main": "vkpymusic",
   "settings": [
@@ -32,14 +32,6 @@
       "required": false
     },
     {
-      "key": "token",
-      "label": "Готовый VK токен для аудио",
-      "type": "password",
-      "hint": "Альтернатива паре логин+пароль: заполните только это поле. Вставьте токен для аудио, например полученный через vkpymusic (TokenReceiver).",
-      "default": "",
-      "required": false
-    },
-    {
       "key": "otp_code",
       "label": "Код подтверждения входа (OTP)",
       "type": "password",
@@ -53,6 +45,14 @@
       "type": "bool",
       "default": true,
       "hint": "Без паузы ответ Джарвиса не слышно поверх музыки."
+    },
+    {
+      "key": "token",
+      "label": "Готовый VK токен для аудио",
+      "type": "password",
+      "hint": "Альтернатива паре логин+пароль: заполните только это поле. Вставьте токен для аудио, например полученный через vkpymusic (TokenReceiver).",
+      "default": "",
+      "required": false
     }
   ]
 }

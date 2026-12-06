@@ -8,7 +8,7 @@
 use crate::auth::{self, AuthErr, Creds};
 use crate::player::Player;
 use crate::talk::TalkWatcher;
-use crate::vk::{self};
+use crate::vk::{self, Track};
 use jarvis_plugin_sdk::{Map, Plugin, Response, Value, json};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -250,6 +250,20 @@ impl Plugin for VkPlugin {
                     };
                     Ok(json!(result))
                 }
+                // Контракт музыкального провайдера ядра (provides: ["music"]).
+                // Ядро вызывает Plugin::request("music", {op, args}).
+                "music" => {
+                    let op = params.get("op").and_then(Value::as_str).unwrap_or("");
+                    let args = params.get("args").cloned().unwrap_or(Value::Null);
+                    match handle_music(op, &args, &player, &token, &creds, &data_dir) {
+                        Ok(v) => Ok(v),
+                        Err(e) => Err(e),
+                    }
+                }
+                // Приглушение во время речи (provides: ["music"], опционально).
+                // Плеер выводит через aplay без отдельного управления громкостью —
+                // возвращаем "неизвестная команда", и ядро перестанет слать "volume".
+                "volume" => Err("неизвестная команда".into()),
                 _ => Ok(Value::Null),
             }
         })
@@ -279,6 +293,116 @@ impl VkPlugin {
             None => format!("По запросу «{}» ничего не найдено.", query),
         }
     }
+}
+
+/// Ответ музыкального провайдера: текущее состояние (Remote) по контракту ядра.
+fn remote(player: &Player) -> Value {
+    let n = player.status();
+    json!({
+        "playing": n.playing,
+        "active": n.playing,
+        "paused": n.paused,
+        "repeat": false,
+        "cur": {
+            "ID": n.id,
+            "Title": n.title,
+            "Author": n.artist,
+        },
+        "pos": player.pos(),
+        "status": status(player),
+    })
+}
+
+/// Снапшот для веб-панели (op "snapshot").
+fn snapshot(player: &Player) -> Value {
+    let n = player.status();
+    json!({
+        "source": "vk",
+        "source_name": "ВКонтакте",
+        "playing": n.playing,
+        "paused": n.paused,
+        "loading": false,
+        "track": {
+            "ID": n.id,
+            "Title": n.title,
+            "Author": n.artist,
+        },
+        "pos": player.pos(),
+        "dur": 0.0,
+        "next": [],
+        "queue": 0,
+        "can_next": false,
+        "can_like": true,
+        "liked": false,
+        "repeat": false,
+        "cover": "",
+        "link": "",
+        "error": "",
+    })
+}
+
+/// Обработать RPC-запрос "music" от ядра (контракт provides: ["music"]).
+fn handle_music(
+    op: &str,
+    args: &Value,
+    player: &Arc<Player>,
+    token: &Arc<Mutex<String>>,
+    creds: &Arc<Mutex<Creds>>,
+    data_dir: &std::path::Path,
+) -> Result<Value, String> {
+    match op {
+        "play" => {
+            let query = args.get("query").and_then(Value::as_str).unwrap_or("").trim();
+            if query.is_empty() {
+                return Err("Укажите, что включить.".into());
+            }
+            let msg = ensure_token(creds, token, data_dir);
+            if !msg.is_empty() {
+                return Err(msg);
+            }
+            let t = current_token(token, data_dir);
+            let tracks = vk::search(&t, query, 1).map_err(|e| e.to_string())?;
+            match tracks.into_iter().next() {
+                Some(track) => {
+                    player.play(track.clone());
+                    Ok(json!({
+                        "value": track_to_json(&track),
+                        "state": remote(player),
+                    }))
+                }
+                None => Err(format!("По запросу «{}» ничего не найдено.", query)),
+            }
+        }
+        "pause" => {
+            player.pause();
+            Ok(json!({"value": true, "state": remote(player)}))
+        }
+        "resume" => {
+            player.resume();
+            Ok(json!({"value": true, "state": remote(player)}))
+        }
+        "stop" => {
+            player.stop();
+            Ok(json!({"value": true, "state": remote(player)}))
+        }
+        "state" => Ok(json!({"state": remote(player)})),
+        "snapshot" => Ok(json!({"value": snapshot(player)})),
+        "enqueue" | "next" | "prev" | "seek" | "repeat" | "like" | "play_liked"
+        | "play_playlist" | "play_id" | "related" | "propose" | "respond" | "unqueue" => {
+            Err("неизвестная команда".into())
+        }
+        _ => Err(format!("неизвестная команда: {}", op)),
+    }
+}
+
+/// Track в формате контракта ядра.
+fn track_to_json(t: &Track) -> Value {
+    json!({
+        "ID": t.id,
+        "Title": t.title,
+        "Author": t.artist,
+        "Url": t.url,
+    })
 }
 
 fn status(player: &Player) -> String {

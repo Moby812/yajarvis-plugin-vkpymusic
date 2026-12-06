@@ -8,6 +8,7 @@ const V: &str = "5.131";
 
 #[derive(Clone, Debug)]
 pub struct Track {
+    pub id: String,
     pub title: String,
     pub artist: String,
     pub url: String,
@@ -151,7 +152,15 @@ fn track_from(v: &Value) -> Option<Track> {
     if title.is_empty() || url.is_empty() {
         return None;
     }
+    // У VK-трека нет стабильного числового id в audio.search; генерируем его из
+    // owner_id и id, если доступны, иначе из title+artist (уникальный ключ).
+    let id = v
+        .get("id")
+        .and_then(Value::as_u64)
+        .map(|i| i.to_string())
+        .unwrap_or_else(|| format!("{}|{}", artist, title));
     Some(Track {
+        id,
         title,
         artist,
         url,
