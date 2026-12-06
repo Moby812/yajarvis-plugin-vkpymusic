@@ -25,6 +25,9 @@ jobs:
             rm -rf "dist/$arch" "jarvis-plugin-$arch.zip"
             mkdir -p "dist/$arch"
             cp "target/$target/release/$BIN" "dist/$arch/$BIN"
+            # Бандл-бинарь curl-impersonate (Chrome 110) для авторизации по логину/паролю.
+            cp "curl-impersonate-$arch/curl_chrome110" "dist/$arch/curl_chrome110"
+            chmod +x "dist/$arch/curl_chrome110"
             jq --arg a "$arch" '.arch = $a' plugin.json > "dist/$arch/plugin.json"
             jq -e --arg a "$arch" '.kind == "rust" and .api == 1 and .arch == $a' "dist/$arch/plugin.json" >/dev/null
             (cd "dist/$arch" && zip -r "../../jarvis-plugin-$arch.zip" .)

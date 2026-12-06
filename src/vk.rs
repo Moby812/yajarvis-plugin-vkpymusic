@@ -2,12 +2,9 @@
 //! Повторяет вызовы Python-библиотеки vkpymusic (VkMobileClient-параметры).
 
 use serde_json::{Map, Value};
-use std::time::Duration;
 
 const BASE: &str = "https://api.vk.com/method/";
 const V: &str = "5.131";
-const USER_AGENT: &str =
-    "VKAndroidApp/4.13.1-1206 (Android 4.4.3; SDK 19; armeabi; ; ru)";
 
 #[derive(Clone, Debug)]
 pub struct Track {
@@ -55,20 +52,16 @@ pub(crate) fn urlencode(s: &str) -> String {
     out
 }
 
-/// Выполнить GET-запрос к методу VK и вернуть тело `response`.
+/// Выполнить GET-запрос к методу VK через curl_chrome110 и вернуть тело `response`.
+/// Используем бандл-бинарь с отпечатком Chrome 110, как в TokenReceiver
+/// (curl_cffi impersonate="chrome110"): иначе VK отвечает «неподдерживаемое
+/// приложение».
 fn api_get(token: &str, method: &str, params: &[(&str, String)]) -> Result<Value, VkError> {
     let mut q = query(params);
     q.push_str(&format!("&access_token={}", urlencode(token)));
     let url = format!("{}{}?{}", BASE, method, q);
 
-    let resp = ureq::get(&url)
-        .set("User-Agent", USER_AGENT)
-        .timeout(Duration::from_secs(15))
-        .call()
-        .map_err(|e| VkError(format!("Сеть VK: {e}")))?;
-    let body = resp
-        .into_string()
-        .map_err(|e| VkError(format!("Чтение ответа: {e}")))?;
+    let body = crate::curl::get_text(&url).map_err(VkError)?;
     let data: Value = serde_json::from_str(&body).map_err(|e| VkError(format!("JSON: {e}")))?;
 
     if let Some(err) = data.get("error") {

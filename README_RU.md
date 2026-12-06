@@ -31,6 +31,8 @@
 
 > **Почему нельзя просто взять токен из браузера.** VK открывает музыкальный API только токенам от мобильных клиентов (которые и выдают `TokenReceiver`). Обычный токен из браузера к методам `audio.*` доступа не даёт.
 >
+> **Почему вход по логину/паролю работал у TokenReceiver, а не у curl.** VK отклоняет запросы, чей TLS-отпечаток (JA3/JA4) и HTTP/2-заголовки выглядят как у ботов (обычный `curl.exe`, `ureq`). Библиотека vkpymusic обходит это через `curl_cffi` с `impersonate="chrome110"`. Плагин делает то же самое, но бандлит бинарь **`curl_chrome110`** из проекта [curl-impersonate](https://github.com/lwthiker/curl-impersonate) и вызывает его для oauth-запроса. Без этого бинаря в пакете вход по логину/паролю работать не будет (только готовый токен).
+>
 > **Важно про captcha.** Библиотека vkpymusic решает VK-captcha через открытие браузера (Selenium). На колонке браузера нет, поэтому если VK запросит captcha (обычно после подозрительного входа или частых попыток), автовход не сработает — потребуется вставить готовый токен, полученный на компьютере через `TokenReceiver`. Это редкий сценарий.
 
 ## Настройка приоритета VK перед YouTube
@@ -66,11 +68,22 @@
 
 ## Сборка из исходников
 
+Сначала положите бандл-бинари `curl_chrome110` (см. ниже) в каталоги `curl-impersonate-arm64/` и `curl-impersonate-armv7/` — по одному на каждую архитектуру. Затем:
+
 ```sh
 scripts/release.sh
 ```
 
 Для скрипта нужны: `rustup` с целями `aarch64-unknown-linux-musl` и `armv7-unknown-linux-musleabihf`, `cargo-zigbuild`, `zig`, `jq`, `zip`. Скрипт соберёт `jarvis-plugin-arm64.zip` и `jarvis-plugin-armv7.zip`.
+
+### Где взять `curl_chrome110`
+
+Это бинарь из проекта [curl-impersonate](https://github.com/lwthiker/curl-impersonate) (сборка, имитирующая Chrome 110 на уровне TLS и HTTP/2). Возьмите **собранные под нужную архитектуру** версии:
+
+- arm64 → `curl-impersonate-arm64/curl_chrome110`
+- armv7 → `curl-impersonate-armv7/curl_chrome110`
+
+Его можно собрать из исходников `curl-impersonate` под целевые архитектуры (musl) либо получить готовый бинарь из релизов проекта. Скрипт сборки сам добавит его в архив плагина и выставит права на исполнение.
 
 Репозиторий также содержит GitHub Actions workflow `.github/workflows/release.yml` — при пуше тега `v1.0.0` GitHub сам соберёт оба архива и опубликует их в Release.
 

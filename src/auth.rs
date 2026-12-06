@@ -5,15 +5,12 @@
 
 use crate::vk::urlencode;
 use serde_json::{Map, Value};
-use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::path::Path;
 
 const OAUTH: &str = "https://oauth.vk.com/token";
 const API: &str = "https://api.vk.com/method/";
 const CLIENT_ID: &str = "2274003"; // VkMobileClient
 const CLIENT_SECRET: &str = "hHbZxrka2uZ6jB1inYsH";
-const USER_AGENT: &str =
-    "VKAndroidApp/4.13.1-1206 (Android 4.4.3; SDK 19; armeabi; ; ru)";
 const V: &str = "5.131";
 
 /// Имя файла, куда сохраняется полученный токен (в рабочей папке плагина).
@@ -27,25 +24,13 @@ fn query(params: &[(&str, String)]) -> String {
         .join("&")
 }
 
-/// Выполнить GET-запрос с параметрами в URL и вернуть JSON.
-/// Важно: VK возвращает полезное тело ответа даже при HTTP 401.
+/// Выполнить GET-запрос с параметрами в URL через curl_chrome110 и вернуть JSON.
+/// Отпечаток TLS (JA3/JA4) и HTTP/2-заголовки имитируют Chrome 110 — так же, как
+/// curl_cffi(impersonate="chrome110") в TokenReceiver. Важно: VK возвращает
+/// полезное тело ответа даже при HTTP 401, поэтому обрабатываем все статусы.
 fn get_json(url: &str, params: &[(&str, String)]) -> Result<Value, String> {
     let full = format!("{}?{}", url, query(params));
-
-    let response = match ureq::get(&full)
-        .set("User-Agent", USER_AGENT)
-        .timeout(Duration::from_secs(20))
-        .call()
-    {
-        Ok(response) => response,
-        Err(ureq::Error::Status(_, response)) => response,
-        Err(_) => return Err("Ошибка соединения с VK.".into()),
-    };
-
-    let text = response
-        .into_string()
-        .map_err(|_| "Не удалось прочитать ответ VK.".to_string())?;
-
+    let text = crate::curl::get_text(&full)?;
     serde_json::from_str(&text).map_err(|_| "VK вернул некорректный JSON.".to_string())
 }
 
