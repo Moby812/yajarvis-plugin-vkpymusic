@@ -44,8 +44,8 @@ echo "Скачивание $asset ..."
 curl -sSL -A "fetch-curl-impersonate" -o /tmp/fetch-curl.tgz "$BASE/$asset"
 
 mkdir -p "$ROOT/$dir"
-# В архиве лежат файлы в корне: распаковываем только нужные два.
-tar xzf /tmp/fetch-curl.tgz -C "$ROOT/$dir" ./curl-impersonate ./curl_chrome110
+# В архиве лежат файлы в корне без префикса './': распаковываем только нужные два.
+tar xzf /tmp/fetch-curl.tgz -C "$ROOT/$dir" curl-impersonate curl_chrome110
 chmod +x "$ROOT/$dir/curl-impersonate" "$ROOT/$dir/curl_chrome110"
 rm -f /tmp/fetch-curl.tgz
 
