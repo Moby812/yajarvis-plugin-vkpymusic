@@ -11,7 +11,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-unknown-linux-musl,armv7-unknown-linux-musleabihf
+          targets: aarch64-unknown-linux-musl
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.15.2
@@ -21,7 +21,7 @@ jobs:
       - name: Prepare curl-impersonate binaries
         run: |
           set -e
-          # Готовый статический бинарь под arm64 (musl) из релизов форка.
+          # Готовый статический (musl) бинарь под arm64 из релизов форка.
           # В архиве лежат ОБА файла: curl-impersonate (статический бинарь) и
           # curl_chrome110 (shell-обёртка, вызывает curl-impersonate из того же каталога).
           VER=v2.3.3
@@ -34,57 +34,28 @@ jobs:
           # Обрезаем отладочную информацию — критично для колонки с малым объёмом.
           aarch64-linux-gnu-strip curl-impersonate-arm64/curl-impersonate
           echo "curl-impersonate-arm64 готов"
-
-          # armv7: в релизах форка нет musl (только glibc). Пробуем собрать musl через
-          # официальный zig-кросс как best-effort — при неудаче armv7 остаётся без
-          # авторизации по логину/паролю (только готовый токен).
-          if ! (
-            mkdir -p curl-impersonate-armv7
-            git clone --depth 1 --branch "$VER" https://github.com/lexiforest/curl-impersonate.git /tmp/ci-src
-            cd /tmp/ci-src
-            export CC=$PWD/zigshim/cc CXX=$PWD/zigshim/cxx AR=$PWD/zigshim/ar ZIG_FLAGS="-target arm-linux-musleabihf -mcpu=arm1176jzf_s"
-            cmake_args="-G Ninja -DCMAKE_INSTALL_PREFIX=$PWD/install -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=arm -DCURL_CA_PATH=/etc/ssl/certs -DCURL_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt"
-            make prepare-libidn2 BUILD_DIR=build
-            make build BUILD_DIR=build CMAKE_CONFIGURE_ARGS="$cmake_args"
-            make install BUILD_DIR=build CMAKE_CONFIGURE_ARGS="$cmake_args"
-            # install/bin/ содержит и бинарь curl-impersonate, и обёртку curl_chrome110
-            cp install/bin/curl-impersonate "$GITHUB_WORKSPACE/curl-impersonate-armv7/curl-impersonate"
-            cp install/bin/curl_chrome110 "$GITHUB_WORKSPACE/curl-impersonate-armv7/curl_chrome110"
-            chmod +x "$GITHUB_WORKSPACE/curl-impersonate-armv7/curl-impersonate" "$GITHUB_WORKSPACE/curl-impersonate-armv7/curl_chrome110"
-          ); then
-            echo "WARN: не удалось собрать armv7 musl curl-impersonate — armv7-архив без авторизации по логину/паролю"
-          else
-            echo "curl-impersonate-armv7 готов"
-          fi
-      - name: Build arm64 & armv7 packages
+      - name: Build arm64 package
         run: |
           BIN="$(jq -r .main plugin.json)"
-          pack() {
-            target="$1"; arch="$2"
-            cargo zigbuild --release --target "$target"
-            rm -rf "dist/$arch" "jarvis-plugin-$arch.zip"
-            mkdir -p "dist/$arch"
-            cp "target/$target/release/$BIN" "dist/$arch/$BIN"
-            # Бандл curl-impersonate (Chrome 110) для авторизации по логину/паролю.
-            # Нужны ОБА файла: curl_chrome110 — shell-обёртка, вызывающая
-            # curl-impersonate из того же каталога. Если их нет — предупреждаем
-            # и собираем архив без них.
-            if [ -f "curl-impersonate-$arch/curl_chrome110" ] && [ -f "curl-impersonate-$arch/curl-impersonate" ]; then
-              cp "curl-impersonate-$arch/curl_chrome110" "dist/$arch/curl_chrome110"
-              cp "curl-impersonate-$arch/curl-impersonate" "dist/$arch/curl-impersonate"
-              chmod +x "dist/$arch/curl_chrome110" "dist/$arch/curl-impersonate"
-            else
-              echo "WARN: нет curl-impersonate-$arch/ (нужны curl_chrome110 и curl-impersonate) — архив без авторизации по логину/паролю"
-            fi
-            jq --arg a "$arch" '.arch = $a' plugin.json > "dist/$arch/plugin.json"
-            jq -e --arg a "$arch" '.kind == "rust" and .api == 1 and .arch == $a' "dist/$arch/plugin.json" >/dev/null
-            (cd "dist/$arch" && zip -r "../../jarvis-plugin-$arch.zip" .)
-          }
-          pack aarch64-unknown-linux-musl arm64
-          pack armv7-unknown-linux-musleabihf armv7
+          arch="arm64"
+          target="aarch64-unknown-linux-musl"
+          out="dist/$arch"
+          zipname="jarvis-plugin-$arch.zip"
+          cargo zigbuild --release --target "$target"
+          rm -rf "$out" "$zipname"
+          mkdir -p "$out"
+          cp "target/$target/release/$BIN" "$out/$BIN"
+          # Бандл curl-impersonate (Chrome 110): нужны ОБА файла.
+          cp "curl-impersonate-$arch/curl_chrome110" "$out/curl_chrome110"
+          cp "curl-impersonate-$arch/curl-impersonate" "$out/curl-impersonate"
+          chmod +x "$out/curl_chrome110" "$out/curl-impersonate"
+          jq --arg a "$arch" '.arch = $a' plugin.json > "$out/plugin.json"
+          jq -e --arg a "$arch" '.kind == "rust" and .api == 1 and .arch == $a' "$out/plugin.json" >/dev/null
+          (cd "$out" && zip -r "../../$zipname" .)
+          echo "built $zipname"
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" jarvis-plugin-arm64.zip jarvis-plugin-armv7.zip \
+          gh release create "${GITHUB_REF_NAME}" jarvis-plugin-arm64.zip \
             --title "${GITHUB_REF_NAME}" --generate-notes
