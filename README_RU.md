@@ -76,7 +76,15 @@ scripts/release.sh
 
 > **Про бандл curl-impersonate.** Для авторизации по логину/паролю плагину нужен бинарь `curl-impersonate` с отпечатком Chrome 110 (и обёртка `curl_chrome110`). В **GitHub Actions** (workflow `release.yml`) они собираются/скачиваются автоматически и попадают в архивы — релизный zip получается «под ключ», ничего вручную класть не нужно.
 >
-> При локальной сборке `scripts/release.sh` эти бинари берутся из каталогов `curl-impersonate-arm64/` и `curl-impersonate-armv7/` (по два файла в каждом: `curl-impersonate` и `curl_chrome110`). Если их нет — скрипт собирает архив без них с предупреждением (тогда работает только готовый токен). Для arm64 готовый статический (musl) бинарь можно взять из релизов [lexiforest/curl-impersonate](https://github.com/lexiforest/curl-impersonate/releases).
+> При локальной сборке `scripts/release.sh` эти бинари берутся из каталогов `curl-impersonate-arm64/` и `curl-impersonate-armv7/` (по два файла в каждом: `curl-impersonate` и `curl_chrome110`). Если их нет — скрипт собирает архив без них с предупреждением (тогда работает только готовый токен).
+>
+> `scripts/release.sh` сам вызовет `scripts/fetch_curl.sh`, если бинаря ещё нет, поэтому для arm64 достаточно одной команды:
+>
+> ```sh
+> scripts/release.sh arm64      # скачает curl_chrome110 + curl-impersonate и соберёт архив с бандлом — «под ключ»
+> ```
+>
+> Для armv7 готового musl-бинаря в релизах [lexiforest/curl-impersonate](https://github.com/lexiforest/curl-impersonate/releases) нет — его нужно собирать вручную через zig-кросс (пример в `release.yml`), либо ограничиться готовым токеном.
 
 Репозиторий также содержит GitHub Actions workflow `.github/workflows/release.yml` — при пуше тега `v1.0.0` GitHub сам соберёт оба архива и опубликует их в Release.
 
