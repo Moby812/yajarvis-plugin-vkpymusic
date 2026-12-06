@@ -68,22 +68,15 @@
 
 ## Сборка из исходников
 
-Сначала положите бандл-бинари `curl_chrome110` (см. ниже) в каталоги `curl-impersonate-arm64/` и `curl-impersonate-armv7/` — по одному на каждую архитектуру. Затем:
-
 ```sh
 scripts/release.sh
 ```
 
 Для скрипта нужны: `rustup` с целями `aarch64-unknown-linux-musl` и `armv7-unknown-linux-musleabihf`, `cargo-zigbuild`, `zig`, `jq`, `zip`. Скрипт соберёт `jarvis-plugin-arm64.zip` и `jarvis-plugin-armv7.zip`.
 
-### Где взять `curl_chrome110`
-
-Это бинарь из проекта [curl-impersonate](https://github.com/lwthiker/curl-impersonate) (сборка, имитирующая Chrome 110 на уровне TLS и HTTP/2). Возьмите **собранные под нужную архитектуру** версии:
-
-- arm64 → `curl-impersonate-arm64/curl_chrome110`
-- armv7 → `curl-impersonate-armv7/curl_chrome110`
-
-Его можно собрать из исходников `curl-impersonate` под целевые архитектуры (musl) либо получить готовый бинарь из релизов проекта. Скрипт сборки сам добавит его в архив плагина и выставит права на исполнение.
+> **Про бандл curl-impersonate.** Для авторизации по логину/паролю плагину нужен бинарь `curl-impersonate` с отпечатком Chrome 110 (и обёртка `curl_chrome110`). В **GitHub Actions** (workflow `release.yml`) они собираются/скачиваются автоматически и попадают в архивы — релизный zip получается «под ключ», ничего вручную класть не нужно.
+>
+> При локальной сборке `scripts/release.sh` эти бинари берутся из каталогов `curl-impersonate-arm64/` и `curl-impersonate-armv7/` (по два файла в каждом: `curl-impersonate` и `curl_chrome110`). Если их нет — скрипт собирает архив без них с предупреждением (тогда работает только готовый токен). Для arm64 готовый статический (musl) бинарь можно взять из релизов [lexiforest/curl-impersonate](https://github.com/lexiforest/curl-impersonate/releases).
 
 Репозиторий также содержит GitHub Actions workflow `.github/workflows/release.yml` — при пуше тега `v1.0.0` GitHub сам соберёт оба архива и опубликует их в Release.
 

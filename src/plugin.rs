@@ -55,11 +55,6 @@ impl VkPlugin {
             .unwrap_or(true);
         self.talk_enabled.store(on, Ordering::SeqCst);
     }
-
-    fn set_token(&self, tok: &str) {
-        *self.token.lock().unwrap() = tok.to_string();
-        auth::save_token(&self.data_dir, tok);
-    }
 }
 
 /// Начальный токен: настройки → сохранённый в файле.

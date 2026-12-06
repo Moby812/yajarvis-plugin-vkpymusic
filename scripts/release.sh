@@ -19,10 +19,19 @@ pack() {
   rm -rf "$out" "$zipname"
   mkdir -p "$out"
   cp "target/$target/release/$BIN" "$out/$BIN"
-  # Бандл-бинарь curl-impersonate (Chrome 110) для авторизации по логину/паролю.
-  # Каждая архитектура ожидает свой экземпляр в каталоге curl-impersonate-<arch>/.
-  cp "curl-impersonate-$arch/curl_chrome110" "$out/curl_chrome110"
-  chmod +x "$out/curl_chrome110"
+  # Бандл curl-impersonate (Chrome 110) для авторизации по логину/паролю.
+  # Нужны ОБА файла: curl_chrome110 — это shell-обёртка, которая вызывает
+  # curl-impersonate из того же каталога. Каждая архитектура ожидает свой
+  # экземпляр в каталоге curl-impersonate-<arch>/. Если их нет — предупреждаем
+  # и собираем архив без них (войд по логину/паролю тогда работать не будет,
+  # только готовый токен).
+  if [ -f "curl-impersonate-$arch/curl_chrome110" ] && [ -f "curl-impersonate-$arch/curl-impersonate" ]; then
+    cp "curl-impersonate-$arch/curl_chrome110" "$out/curl_chrome110"
+    cp "curl-impersonate-$arch/curl-impersonate" "$out/curl-impersonate"
+    chmod +x "$out/curl_chrome110" "$out/curl-impersonate"
+  else
+    echo "WARN: нет curl-impersonate-$arch/ (нужны curl_chrome110 и curl-impersonate) — архив без авторизации по логину/паролю"
+  fi
   # Подставляем правильный arch именно для этого архива!
   jq --arg a "$arch" '.arch = $a' plugin.json > "$out/plugin.json"
   jq -e --arg a "$arch" '.kind == "rust" and .api == 1 and .arch == $a' "$out/plugin.json" >/dev/null
