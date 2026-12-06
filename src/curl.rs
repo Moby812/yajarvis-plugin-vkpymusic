@@ -5,7 +5,7 @@
 //! `curl_cffi` с `impersonate="chrome110"`. Плагин делает то же самое, но бандлит
 //! бинарь `curl_chrome110` и вызывает его для всех запросов к oauth и API аудио.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Имя бандл-бинаря curl-impersonate с отпечатком Chrome 110.
 /// Он лежит рядом с исполняемым файлом плагина (на уровень выше data/).
