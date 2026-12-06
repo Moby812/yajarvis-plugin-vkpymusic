@@ -171,6 +171,15 @@ impl Player {
             return Ok(());
         }
 
+        // Диагностика формата: помогаем понять, что возвращает CDN.
+        let head: String = body.iter().take(24).map(|b| *b as char).collect();
+        eprintln!(
+            "vkpymusic: скачано {} байт, m3u8={}, первые байты {:?}",
+            body.len(),
+            url.contains("m3u8"),
+            head
+        );
+
         // 2. Декодируем mp3 в моно PCM.
         let mut dec = Decoder::new(body.as_slice());
         let mut acc: Vec<i16> = Vec::new();
@@ -193,7 +202,11 @@ impl Player {
             }
         }
         if !saw || acc.is_empty() {
-            return Err("не удалось декодировать аудио".into());
+            return Err(format!(
+                "не удалось декодировать аудио ({} байт, первые байты {:?})",
+                body.len(),
+                head
+            ));
         }
 
         // 3. Запускаем aplay, сохраняем PID.
