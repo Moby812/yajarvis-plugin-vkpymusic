@@ -16,6 +16,8 @@ jobs:
         with:
           version: 0.15.2
       - run: cargo install cargo-zigbuild --locked
+      - name: Install cross-strip for aarch64
+        run: sudo apt-get update && sudo apt-get install -y binutils-aarch64-linux-gnu
       - name: Prepare curl-impersonate binaries
         run: |
           set -e
@@ -26,8 +28,11 @@ jobs:
           mkdir -p curl-impersonate-arm64
           curl -sSL -A "ci" -o /tmp/ci-arm64.tgz \
             "https://github.com/lexiforest/curl-impersonate/releases/download/$VER/curl-impersonate-$VER.aarch64-linux-musl.tar.gz"
-          tar xzf /tmp/ci-arm64.tgz -C curl-impersonate-arm64 ./curl-impersonate ./curl_chrome110
+          # Имена без префикса './' (файлы лежат в корне архива).
+          tar xzf /tmp/ci-arm64.tgz -C curl-impersonate-arm64 curl-impersonate curl_chrome110
           chmod +x curl-impersonate-arm64/curl-impersonate curl-impersonate-arm64/curl_chrome110
+          # Обрезаем отладочную информацию — критично для колонки с малым объёмом.
+          aarch64-linux-gnu-strip curl-impersonate-arm64/curl-impersonate
           echo "curl-impersonate-arm64 готов"
 
           # armv7: в релизах форка нет musl (только glibc). Пробуем собрать musl через

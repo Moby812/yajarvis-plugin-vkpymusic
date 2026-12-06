@@ -49,4 +49,22 @@ tar xzf /tmp/fetch-curl.tgz -C "$ROOT/$dir" curl-impersonate curl_chrome110
 chmod +x "$ROOT/$dir/curl-impersonate" "$ROOT/$dir/curl_chrome110"
 rm -f /tmp/fetch-curl.tgz
 
+# Обрезаем отладочную информацию: готовый бинарь из релиза форка лежит
+# 'not stripped' (~32 МБ). Strip уменьшает его в разы, что критично для колонки.
+# Пробуем по очереди доступные инструменты (в порядке предпочтения).
+strip_ok=0
+for tool in llvm-strip aarch64-linux-gnu-strip aarch64-none-linux-gnu-strip strip; do
+  if command -v "$tool" >/dev/null 2>&1; then
+    if "$tool" "$ROOT/$dir/curl-impersonate" 2>/dev/null; then
+      echo "Сжато бинарём: $tool"
+      strip_ok=1
+      break
+    fi
+  fi
+done
+if [ "$strip_ok" -eq 0 ]; then
+  echo "WARN: не нашли подходящий strip для aarch64 ELF — бинарь останется полным (~32 МБ)." >&2
+  echo "      На Linux поставьте llvm (apt install llvm) или gcc-aarch64-linux-gnu и пересоберите." >&2
+fi
+
 echo "Установлено: $dir/curl-impersonate и $dir/curl_chrome110"
