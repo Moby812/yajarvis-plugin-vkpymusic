@@ -44,49 +44,48 @@ pack() {
     chmod +x "$out/curl_chrome110" "$out/curl-impersonate"
     # Обрезаем отладочную информацию из бинаря. Иначе в архив попадёт полный
     # бинарь (~32 МБ), который не влезает в лимит колонки.
-    strip_bin() {
-      rm -f "$out/curl-impersonate.stripped"
-      if "$1" "$out/curl-impersonate" "$out/curl-impersonate.stripped" 2>"$out/zig-err.log"; then
-        if [ -s "$out/curl-impersonate.stripped" ]; then
-          mv -f "$out/curl-impersonate.stripped" "$out/curl-impersonate"
-          echo "Сжато бинарём: $1"
-          rm -f "$out/zig-err.log"
-          return 0
-        fi
-      fi
-      return 1
-    }
+    #
+    # Два разных синтаксиса:
+    #   - zig objcopy  -> "--strip-all ВХОД ВЫХОД" (создаёт отдельный файл);
+    #   - GNU/llvm strip -> "strip ВХОД" (правит файл на месте, второго аргумента НЕТ).
     stripped=0
-    # zig objcopy — двухсловная команда, обрабатываем отдельно (strip_bin ждёт один
-    # исполняемый файл). zig есть у всех, кто собирает через cargo-zigbuild, и умеет
-    # strip-ить aarch64 ELF на любом хосте.
+
+    # 1) zig objcopy: есть у тех, кто собирает через cargo-zigbuild, умеет
+    #    strip-ить aarch64 ELF на любом хосте.
     if command -v zig >/dev/null 2>&1; then
       rm -f "$out/curl-impersonate.stripped"
-      if zig objcopy --strip-all "$out/curl-impersonate" "$out/curl-impersonate.stripped" 2>"$out/zig-err.log" \
+      if zig objcopy --strip-all "$out/curl-impersonate" "$out/curl-impersonate.stripped" 2>"$out/strip-err.log" \
          && [ -s "$out/curl-impersonate.stripped" ]; then
         mv -f "$out/curl-impersonate.stripped" "$out/curl-impersonate"
         echo "Сжато бинарём: zig objcopy"
-        rm -f "$out/zig-err.log"
+        rm -f "$out/strip-err.log"
         stripped=1
       fi
     fi
+
+    # 2) GNU/llvm strip — на месте, одним аргументом.
     if [ "$stripped" -eq 0 ]; then
-      for tool in aarch64-linux-gnu-strip aarch64-none-linux-gnu-strip llvm-strip; do
-        if command -v "$tool" >/dev/null 2>&1 && strip_bin "$tool"; then
-          stripped=1
-          break
+      for tool in aarch64-linux-gnu-strip aarch64-none-linux-gnu-strip llvm-strip strip; do
+        if command -v "$tool" >/dev/null 2>&1; then
+          if "$tool" "$out/curl-impersonate" 2>"$out/strip-err.log"; then
+            echo "Сжато бинарём: $tool"
+            rm -f "$out/strip-err.log"
+            stripped=1
+            break
+          fi
         fi
       done
     fi
+
     if [ "$stripped" -eq 0 ]; then
       echo "WARN: не удалось обрезать бинарь curl-impersonate — останется полным (~32 МБ)." >&2
-      if [ -s "$out/zig-err.log" ]; then
-        echo "      Ошибка инструмента: $(head -c 300 "$out/zig-err.log")" >&2
+      if [ -s "$out/strip-err.log" ]; then
+        echo "      Ошибка инструмента: $(head -c 300 "$out/strip-err.log")" >&2
       fi
       echo "      На Linux установите binutils-aarch64-linux-gnu (даёт aarch64-linux-gnu-strip)." >&2
     fi
     # Никогда не оставляем временные файлы, чтобы они не попали в zip.
-    rm -f "$out/curl-impersonate.stripped" "$out/zig-err.log"
+    rm -f "$out/curl-impersonate.stripped" "$out/strip-err.log"
   else
     echo "WARN: нет curl-impersonate-$arch/ (нужны curl_chrome110 и curl-impersonate) — архив без авторизации по логину/паролю"
   fi
