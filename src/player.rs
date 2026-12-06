@@ -173,11 +173,17 @@ impl Player {
 
         // Диагностика формата: помогаем понять, что возвращает CDN.
         let head: String = body.iter().take(24).map(|b| *b as char).collect();
+        let playlist: String = if url.contains("m3u8") {
+            String::from_utf8_lossy(&body[..body.len().min(1500)]).into_owned()
+        } else {
+            String::new()
+        };
         eprintln!(
-            "vkpymusic: скачано {} байт, m3u8={}, первые байты {:?}",
+            "vkpymusic: скачано {} байт, m3u8={}, первые байты {:?}\n--playlist--\n{}\n--/playlist--",
             body.len(),
             url.contains("m3u8"),
-            head
+            head,
+            playlist
         );
 
         // 2. Декодируем mp3 в моно PCM.
