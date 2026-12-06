@@ -27,15 +27,14 @@ fn query(params: &[(&str, String)]) -> String {
         .join("&")
 }
 
-/// Выполнить GET-запрос и вернуть JSON.
+/// Выполнить POST-запрос с form-urlencoded параметрами и вернуть JSON.
 /// Важно: VK возвращает полезное тело ответа даже при HTTP 401.
-fn get_json(url: &str, params: &[(&str, String)]) -> Result<Value, String> {
-    let full = format!("{}?{}", url, query(params));
-
-    let response = match ureq::get(&full)
+fn post_json(url: &str, params: &[(&str, String)]) -> Result<Value, String> {
+    let response = match ureq::post(url)
         .set("User-Agent", USER_AGENT)
+        .set("Content-Type", "application/x-www-form-urlencoded")
         .timeout(Duration::from_secs(20))
-        .call()
+        .send_string(&query(params))
     {
         Ok(response) => response,
         Err(ureq::Error::Status(_, response)) => response,
@@ -113,7 +112,7 @@ pub fn submit_code(creds: &Creds, code: &str) -> Result<String, AuthErr> {
 
 /// Разобрать ответ OAuth: токен, двухфакторное подтверждение или ошибку.
 fn finish_auth(params: &[(&str, String)]) -> Result<String, AuthErr> {
-    let data = get_json(OAUTH, params).map_err(AuthErr::Message)?;
+    let data = post_json(OAUTH, params).map_err(AuthErr::Message)?;
 
     if let Some(tok) = data.get("access_token").and_then(Value::as_str) {
         if !tok.is_empty() {
@@ -236,7 +235,7 @@ fn finish_auth(params: &[(&str, String)]) -> Result<String, AuthErr> {
 
 /// Запрос подтверждения через auth.validatePhone.
 fn request_sms(sid: &str) -> Result<Value, String> {
-    get_json(
+    post_json(
         &format!("{}auth.validatePhone", API),
         &[("sid", sid.to_string()), ("v", V.into())],
     )
