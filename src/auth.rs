@@ -5,7 +5,7 @@
 
 use crate::vk::urlencode;
 use serde_json::{Map, Value};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const OAUTH: &str = "https://oauth.vk.com/token";
 const API: &str = "https://api.vk.com/method/";
