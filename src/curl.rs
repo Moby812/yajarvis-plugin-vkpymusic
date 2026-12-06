@@ -52,6 +52,14 @@ fn ensure_executable(_bin: &Path) -> Result<(), String> {
 ///
 /// Обрабатываются все HTTP-статусы: VK возвращает полезное тело даже при 401/403.
 pub fn get_text(url: &str) -> Result<String, String> {
+    let bytes = get_bytes(url)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Выполнить GET-запрос и вернуть сырые байты тела ответа.
+/// Используется для скачивания mp3: VK-CDN тоже может отвергнуть обычный ureq,
+/// поэтому качаем через curl-impersonate с тем же мобильным UA и отпечатком Chrome 110.
+pub fn get_bytes(url: &str) -> Result<Vec<u8>, String> {
     let dir = std::env::current_dir().map_err(|_| "Нет текущего каталога.".to_string())?;
     let imp = dir.join("..").join("curl-impersonate");
     ensure_executable(&imp)?;
@@ -60,7 +68,7 @@ pub fn get_text(url: &str) -> Result<String, String> {
         .arg("--silent")
         .arg("--location")
         .arg("--max-time")
-        .arg("20")
+        .arg("60")
         // TLS/HTTP2-отпечаток Chrome 110 (как в обёртке curl_chrome110)
         .arg("--ciphers")
         .arg("TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-RSA-AES128-SHA:ECDHE-RSA-AES256-SHA:AES128-GCM-SHA256:AES256-GCM-SHA384:AES128-SHA:AES256-SHA")
@@ -101,5 +109,5 @@ pub fn get_text(url: &str) -> Result<String, String> {
         .output()
         .map_err(|e| format!("Не удалось запустить curl-impersonate: {e}"))?;
 
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(output.stdout)
 }

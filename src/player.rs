@@ -5,12 +5,11 @@
 //! Пауза/возобновление — через SIGSTOP/SIGCONT к процессу aplay.
 
 use minimp3::{Decoder, Frame as Mp3Frame};
-use std::io::{BufWriter, Read, Write};
+use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use crate::vk::Track;
 
@@ -137,16 +136,14 @@ impl Player {
     fn stream(self: Arc<Self>, url: &str) -> Result<(), String> {
         let stopped = self.stopped.clone();
 
-        // 1. Скачиваем mp3.
-        let resp = ureq::get(url)
-            .timeout(Duration::from_secs(60))
-            .call()
-            .map_err(|e| format!("не удалось скачать трек: {e}"))?;
-        let mut body = Vec::new();
-        resp.into_reader()
-            .take(MAX_BODY)
-            .read_to_end(&mut body)
-            .map_err(|e| format!("чтение аудио: {e}"))?;
+        // 1. Скачиваем mp3 через curl-impersonate: VK-CDN отвергает обычный ureq
+        // (не-MP3 ответ или отказ), из-за чего декодирование падало. Учитываем
+        // возможный лимит на размер, как раньше (50 МБ).
+        let full = crate::curl::get_bytes(url)?;
+        let mut body = full;
+        if body.len() > MAX_BODY as usize {
+            body.truncate(MAX_BODY as usize);
+        }
         if stopped.load(Ordering::SeqCst) {
             return Ok(());
         }
