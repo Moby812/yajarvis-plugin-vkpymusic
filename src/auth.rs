@@ -39,6 +39,10 @@ fn get_json(url: &str, params: &[(&str, String)]) -> Result<Value, String> {
 pub struct Creds {
     pub login: String,
     pub password: String,
+    /// Код подтверждения входа (2FA/OTP): последние 4 цифры входящего звонка,
+    /// СМС-код или код из приложения-аутентификатора. Заполняется в конфиге,
+    /// чтобы не вводить его голосовой командой.
+    pub otp_code: String,
 }
 
 impl Creds {
@@ -55,11 +59,22 @@ impl Creds {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string(),
+            otp_code: settings
+                .get("otp_code")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string(),
         }
     }
 
     pub fn valid(&self) -> bool {
         !self.login.is_empty() && !self.password.is_empty()
+    }
+
+    /// Валидный ли код подтверждения (только цифры).
+    pub fn has_otp(&self) -> bool {
+        !self.otp_code.is_empty() && self.otp_code.chars().all(|c| c.is_ascii_digit())
     }
 }
 

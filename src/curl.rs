@@ -5,22 +5,11 @@
 //! `curl_cffi` с `impersonate="chrome110"`. Плагин делает то же самое, но бандлит
 //! бинарь `curl_chrome110` и вызывает его для всех запросов к oauth и API аудио.
 
-use std::path::{Path, PathBuf};
-
-/// Имя бандл-бинаря curl-impersonate с отпечатком Chrome 110.
-/// Он лежит рядом с исполняемым файлом плагина (на уровень выше data/).
-pub const CURL_BIN: &str = "curl_chrome110";
+use std::path::Path;
 
 /// User-Agent мобильного VK-клиента, как в TokenReceiver (VkMobileClient).
 const USER_AGENT: &str =
     "VKAndroidApp/4.13.1-1206 (Android 4.4.3; SDK 19; armeabi; ; ru)";
-
-/// Путь к бандл-бинарю. Плагин запускается с current_dir = <plugin>/data,
-/// значит бинарь лежит на уровень выше.
-fn curl_bin() -> Result<PathBuf, String> {
-    let dir = std::env::current_dir().map_err(|_| "Нет текущего каталога.".to_string())?;
-    Ok(dir.join("..").join(CURL_BIN))
-}
 
 /// Гарантировать право на исполнение для curl_chrome110 и curl-impersonate.
 /// Некоторые zip-установщики плагинов не сохраняют exec-бит, и запуск падает
@@ -30,7 +19,7 @@ fn ensure_executable(bin: &Path) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
 
     let wrapper = std::fs::canonicalize(bin)
-        .map_err(|e| format!("не найден {CURL_BIN}: {e}"))?;
+        .map_err(|e| format!("не найден бандл curl-impersonate: {e}"))?;
     let parent = wrapper
         .parent()
         .ok_or_else(|| "нет каталога бандла".to_string())?;
@@ -53,30 +42,64 @@ fn ensure_executable(_bin: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Выполнить GET-запрос через curl_chrome110 и вернуть тело ответа (stdout).
-/// Отпечаток TLS (JA3/JA4) и HTTP/2-заголовки имитируют Chrome 110.
+/// Выполнить GET-запрос к VK и вернуть тело ответа (stdout).
+///
+/// Обёртка curl_chrome110 имитирует Chrome на десктопе (Windows) и шлёт
+/// браузерные заголовки, из-за чего VK отказывает аудио-методам («приложение
+/// недоступно для прослушивания музыки»). Поэтому здесь вызывается сам бинарь
+/// `curl-impersonate` с TLS/HTTP2-флагами Chrome 110 (тот же отпечаток), но с
+/// мобильными VK-заголовками — как у curl_cffi(impersonate="chrome110") в vkpymusic.
+///
 /// Обрабатываются все HTTP-статусы: VK возвращает полезное тело даже при 401/403.
 pub fn get_text(url: &str) -> Result<String, String> {
-    let bin = curl_bin()?;
-    ensure_executable(&bin)?;
+    let dir = std::env::current_dir().map_err(|_| "Нет текущего каталога.".to_string())?;
+    let imp = dir.join("..").join("curl-impersonate");
+    ensure_executable(&imp)?;
 
-    let output = std::process::Command::new(&bin)
+    let output = std::process::Command::new(&imp)
         .arg("--silent")
         .arg("--location")
         .arg("--max-time")
         .arg("20")
-        // --compressed распакует gzip/br, как в curl_cffi
+        // TLS/HTTP2-отпечаток Chrome 110 (как в обёртке curl_chrome110)
+        .arg("--ciphers")
+        .arg("TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-RSA-AES128-SHA:ECDHE-RSA-AES256-SHA:AES128-GCM-SHA256:AES256-GCM-SHA384:AES128-SHA:AES256-SHA")
+        .arg("--split-cookies")
+        .arg("--http2")
+        .arg("--http2-settings")
+        .arg("1:65536;2:0;3:1000;4:6291456;6:262144")
+        .arg("--http2-window-update")
+        .arg("15663105")
+        .arg("--http2-stream-weight")
+        .arg("256")
+        .arg("--http2-stream-exclusive")
+        .arg("1")
         .arg("--compressed")
-        // Тот же User-Agent, что и у TokenReceiver (VkMobileClient)
+        .arg("--tlsv1.2")
+        .arg("--alps")
+        .arg("--tls-permute-extensions")
+        .arg("--cert-compression")
+        .arg("brotli")
+        .arg("--tls-grease")
+        .arg("--tls-signed-cert-timestamps")
+        // Мобильные VK-заголовки (как VkMobileClient в vkpymusic) вместо десктопных.
         .arg("-H")
         .arg(format!("User-Agent: {USER_AGENT}"))
+        .arg("-H")
+        .arg("Accept: */*")
+        .arg("-H")
+        .arg("Accept-Language: ru-RU,ru;q=0.9")
+        .arg("-H")
+        .arg("Accept-Encoding: gzip, deflate, br")
+        .arg("-H")
+        .arg("Connection: keep-alive")
         // Собираем тело в stdout отдельно от диагностики (--fail выключен,
-        // чтобы читать JSON даже при ошибках статуса)
+        // чтобы читать JSON даже при ошибках статуса).
         .arg("--output")
         .arg("-")
         .arg(url)
         .output()
-        .map_err(|e| format!("Не удалось запустить {CURL_BIN}: {e}"))?;
+        .map_err(|e| format!("Не удалось запустить curl-impersonate: {e}"))?;
 
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }

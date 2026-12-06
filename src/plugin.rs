@@ -321,6 +321,19 @@ fn ensure_token(
             auth::save_token(data_dir, &tok);
             String::new()
         }
+        // VK запросил подтверждение (2FA/OTP). Если код уже задан в конфиге
+        // (otp_code), отправляем его автоматически, не требуя голосовой команды.
+        Err(AuthErr::CodeRequested(_)) if c.has_otp() => {
+            match auth::submit_code(&c, &c.otp_code) {
+                Ok(tok) => {
+                    *token.lock().unwrap() = tok.clone();
+                    auth::save_token(data_dir, &tok);
+                    String::new()
+                }
+                Err(AuthErr::CodeRequested(m)) => m,
+                Err(AuthErr::Message(m)) => m,
+            }
+        }
         Err(AuthErr::Message(m)) => m,
         Err(AuthErr::CodeRequested(m)) => m,
     }
