@@ -6,6 +6,8 @@ use std::time::Duration;
 
 const BASE: &str = "https://api.vk.com/method/";
 const V: &str = "5.131";
+const USER_AGENT: &str =
+    "VKAndroidApp/4.13.1-1206 (Android 4.4.3; SDK 19; armeabi; ; ru)";
 
 #[derive(Clone, Debug)]
 pub struct Track {
@@ -26,10 +28,16 @@ impl std::fmt::Display for VkError {
 }
 
 fn query(params: &[(&str, String)]) -> String {
-    let mut parts: Vec<String> = params
-        .iter()
-        .map(|(k, v)| format!("{}={}", k, urlencode(v)))
-        .collect();
+    let mut parts = vec![
+        "https=1".to_string(),
+        "lang=ru".to_string(),
+        "extended=1".to_string(),
+    ];
+    parts.extend(
+        params
+            .iter()
+            .map(|(k, v)| format!("{}={}", k, urlencode(v))),
+    );
     parts.push(format!("v={}", V));
     parts.join("&")
 }
@@ -54,6 +62,7 @@ fn api_get(token: &str, method: &str, params: &[(&str, String)]) -> Result<Value
     let url = format!("{}{}?{}", BASE, method, q);
 
     let resp = ureq::get(&url)
+        .set("User-Agent", USER_AGENT)
         .timeout(Duration::from_secs(15))
         .call()
         .map_err(|e| VkError(format!("Сеть VK: {e}")))?;
