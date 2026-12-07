@@ -47,6 +47,16 @@ pub fn fetch_hls(playlist_url: &str, playlist: &[u8]) -> Result<(u8, Vec<u8>), S
         };
         ts.extend_from_slice(&data);
     }
+
+    // Диагностика: что лежит в склеенном потоке.
+    let head: Vec<u8> = ts.iter().take(32).copied().collect();
+    eprintln!(
+        "vkpymusic: HLS склеено {} байт, ключ={}, первые байты {:02x?}",
+        ts.len(),
+        pl.key.is_some(),
+        head
+    );
+
     demux_ts(&ts)
 }
 

@@ -312,6 +312,10 @@ fn decode_mp3(body: &[u8]) -> Result<(Vec<i16>, usize), String> {
 /// Скачать HLS, демуксуть MPEG-TS и декодировать (mp3 или AAC) в моно PCM.
 fn decode_hls(url: &str, playlist: &[u8]) -> Result<(Vec<i16>, usize), String> {
     let (stream_type, audio) = crate::hls::fetch_hls(url, playlist)?;
+    eprintln!(
+        "vkpymusic: HLS stream_type=0x{stream_type:02x}, извлечено {} байт аудио",
+        audio.len()
+    );
     if stream_type == crate::hls::STREAM_AAC {
         decode_aac(&audio)
     } else {
