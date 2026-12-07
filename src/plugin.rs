@@ -69,18 +69,6 @@ fn tools() -> Vec<Value> {
     vec![
         json!({
             "type": "function",
-            "name": "vk_play",
-            "description": "ВКонтакте — основной источник музыки. Любую музыку, песню, трек или исполнителя сначала включай этим инструментом (он играет прямо на колонке). play_music (YouTube) — только если просят видео, ролик, клип, обзор или «на ютубе». Управление воспроизведением (пауза, дальше, стоп) — через быстрые команды плагина.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "query": {"type": "string", "description": "Название песни или исполнитель"}
-                },
-                "required": ["query"]
-            }
-        }),
-        json!({
-            "type": "function",
             "name": "vk_search",
             "description": "Ищет музыку в ВКонтакте и возвращает короткий список найденных треков (без воспроизведения).",
             "parameters": {
@@ -89,15 +77,6 @@ fn tools() -> Vec<Value> {
                     "query": {"type": "string", "description": "Название песни или исполнитель"}
                 },
                 "required": ["query"]
-            }
-        }),
-        json!({
-            "type": "function",
-            "name": "vk_status",
-            "description": "Показывает, что сейчас играет из ВКонтакте.",
-            "parameters": {
-                "type": "object",
-                "properties": {}
             }
         }),
         json!({
@@ -198,20 +177,6 @@ impl Plugin for VkPlugin {
                     let name = params["name"].as_str().unwrap_or("");
                     let args = &params["arguments"];
                     let result = match name {
-                        "vk_play" => {
-                            let q = args["query"].as_str().unwrap_or("");
-                            if q.is_empty() {
-                                "Укажите, что включить.".to_string()
-                            } else {
-                                let msg = ensure_token(&creds, &token, &data_dir);
-                                if !msg.is_empty() {
-                                    msg
-                                } else {
-                                    let t = current_token(&token, &data_dir);
-                                    Self::play_with(&t, &player, q)
-                                }
-                            }
-                        }
                         "vk_search" => {
                             let msg = ensure_token(&creds, &token, &data_dir);
                             if !msg.is_empty() {
@@ -225,7 +190,6 @@ impl Plugin for VkPlugin {
                                 }
                             }
                         }
-                        "vk_status" => status(&player),
                         "vk_login" => {
                             let msg = ensure_token(&creds, &token, &data_dir);
                             if msg.is_empty() {
@@ -271,27 +235,6 @@ impl Plugin for VkPlugin {
 
     fn stop(&self) {
         self.player.stop();
-    }
-}
-
-impl VkPlugin {
-    /// Поиск и запуск трека (по токену).
-    fn play_with(token: &str, player: &Arc<Player>, query: &str) -> String {
-        if token.is_empty() {
-            return NO_TOKEN.into();
-        }
-        let tracks = match vk::search(token, query, 1) {
-            Ok(t) => t,
-            Err(e) => return e.to_string(),
-        };
-        match tracks.into_iter().next() {
-            Some(t) => {
-                let what = format!("{} - {}", t.artist, t.title);
-                player.play(t);
-                format!("Включил: {}.", what)
-            }
-            None => format!("По запросу «{}» ничего не найдено.", query),
-        }
     }
 }
 

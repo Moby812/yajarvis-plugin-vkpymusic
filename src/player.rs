@@ -171,10 +171,6 @@ impl Player {
             return Ok(());
         }
 
-        // Диагностика: что вернул CDN (mp3 или HLS-плейлист).
-        let head: String = body.iter().take(24).map(|b| *b as char).collect();
-        eprintln!("vkpymusic: скачано {} байт, m3u8={}, первые байты {:?}", body.len(), url.contains("m3u8"), head);
-
         // 2. Декодируем в моно PCM s16. Если это HLS (m3u8) — скачиваем сегменты,
         // демуксуем MPEG-TS и декодируем mp3 или AAC. Иначе — прямой mp3.
         let (acc, sample_rate) = if url.contains("m3u8") || body.starts_with(b"#EXTM3U") {
@@ -312,10 +308,6 @@ fn decode_mp3(body: &[u8]) -> Result<(Vec<i16>, usize), String> {
 /// Скачать HLS, демуксуть MPEG-TS и декодировать (mp3 или AAC) в моно PCM.
 fn decode_hls(url: &str, playlist: &[u8]) -> Result<(Vec<i16>, usize), String> {
     let (stream_type, audio) = crate::hls::fetch_hls(url, playlist)?;
-    eprintln!(
-        "vkpymusic: HLS stream_type=0x{stream_type:02x}, извлечено {} байт аудио",
-        audio.len()
-    );
     if stream_type == crate::hls::STREAM_AAC {
         decode_aac(&audio)
     } else {
