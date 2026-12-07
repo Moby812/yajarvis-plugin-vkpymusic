@@ -374,7 +374,7 @@ fn decode_aac(audio: &[u8]) -> Result<(Vec<i16>, usize), String> {
 
 /// Свести декодированный кадр AAC в моно PCM s16.
 fn decoded_to_mono(buf: &symphonia::core::audio::AudioBufferRef) -> Vec<i16> {
-    use symphonia::core::audio::AudioBufferRef as R;
+    use symphonia::core::audio::{AudioBufferRef as R, Signal};
 
     let frames = buf.frames();
     let n_ch = buf.spec().channels.count() as usize;
