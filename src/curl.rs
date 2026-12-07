@@ -109,5 +109,20 @@ pub fn get_bytes(url: &str) -> Result<Vec<u8>, String> {
         .output()
         .map_err(|e| format!("Не удалось запустить curl-impersonate: {e}"))?;
 
+    // Если тело пустое — выводим диагностику: код возврата и stderr (иначе
+    // непонятно, что вернул curl).
+    if output.stdout.is_empty() {
+        let code = output
+            .status
+            .code()
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "?".into());
+        let err = String::from_utf8_lossy(&output.stderr);
+        eprintln!(
+            "vkpymusic: curl пустой ответ (exit {code}), url={url}\nstderr: {}",
+            err.trim()
+        );
+    }
+
     Ok(output.stdout)
 }
