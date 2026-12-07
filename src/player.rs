@@ -387,11 +387,21 @@ fn decoded_to_mono(buf: &symphonia::core::audio::AudioBufferRef) -> Vec<i16> {
                 R::F64(b) => b.chan(ch).get(f).copied().unwrap_or(0.0) as f64,
                 R::S16(b) => i16_to_f64(b.chan(ch).get(f).copied().unwrap_or(0)),
                 R::S32(b) => i32_to_f64(b.chan(ch).get(f).copied().unwrap_or(0)),
-                R::S24(b) => i32_to_f64(b.chan(ch).get(f).copied().unwrap_or(0)),
+                R::S24(b) => {
+                    let v = b.chan(ch).get(f).copied().unwrap_or_else(|| {
+                        symphonia::core::sample::i24(0)
+                    });
+                    (v.0 as f64) / 8388608.0
+                }
                 R::S8(b) => i8_to_f64(b.chan(ch).get(f).copied().unwrap_or(0)),
                 R::U8(b) => u8_to_f64(b.chan(ch).get(f).copied().unwrap_or(0)),
                 R::U16(b) => u16_to_f64(b.chan(ch).get(f).copied().unwrap_or(0)),
-                R::U24(b) => u32_to_f64(b.chan(ch).get(f).copied().unwrap_or(0)),
+                R::U24(b) => {
+                    let v = b.chan(ch).get(f).copied().unwrap_or_else(|| {
+                        symphonia::core::sample::u24(0)
+                    });
+                    ((v.0 as f64) - 8388608.0) / 8388608.0
+                }
                 R::U32(b) => u32_to_f64(b.chan(ch).get(f).copied().unwrap_or(0)),
             };
             sum += s;
