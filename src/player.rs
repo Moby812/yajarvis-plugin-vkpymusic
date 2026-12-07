@@ -363,35 +363,23 @@ fn decode_aac(audio: &[u8]) -> Result<(Vec<i16>, usize), String> {
         let decoded = decoder
             .decode(&packet)
             .map_err(|e| format!("AAC: декодирование: {e}"))?;
-        let planes: Vec<&[f32]> = decoded.planes().iter().map(|p| p.samples()).collect();
-        pcm.extend(interleave(&planes));
+        let spec = *decoded.spec();
+        let n_ch = spec.channels.count() as usize;
+        let frames = decoded.frames();
+        for f in 0..frames {
+            let mut sum = 0.0f32;
+            for ch in 0..n_ch {
+                if let Some(s) = decoded.chan(ch).get(f) {
+                    sum += s;
+                }
+            }
+            let avg = if n_ch > 0 { sum / n_ch as f32 } else { 0.0 };
+            pcm.push((avg.clamp(-1.0, 1.0) * 32767.0) as i16);
+        }
     }
 
     if pcm.is_empty() {
         return Err("AAC: пустой аудиопоток".into());
     }
     Ok((pcm, sample_rate))
-}
-
-/// Интерлив по каналам и микс в моно (по максимуму N каналов).
-fn interleave(planes: &[&[f32]]) -> Vec<i16> {
-    let n_ch = planes.len();
-    if n_ch == 0 {
-        return Vec::new();
-    }
-    let len = planes.iter().map(|p| p.len()).min().unwrap_or(0);
-    let mut out = Vec::with_capacity(len);
-    for i in 0..len {
-        let mut sum = 0.0f32;
-        let mut count = 0usize;
-        for p in &planes {
-            if let Some(&s) = p.get(i) {
-                sum += s;
-                count += 1;
-            }
-        }
-        let v = if count > 0 { sum / count as f32 } else { 0.0 };
-        out.push((v.clamp(-1.0, 1.0) * 32767.0) as i16);
-    }
-    out
 }

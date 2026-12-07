@@ -11,9 +11,7 @@
 //!
 //! Возвращаем stream_type (0x03/0x04 = mp3, 0x0F = AAC/ADTS) и байты аудио.
 
-use cbc::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
-
-type Aes128CbcDec = cbc::Decryptor<aes::Aes128>;
+use aes::cipher::{BlockDecrypt, KeyInit, generic_array::GenericArray};
 
 const TS_PACKET: usize = 188;
 const SYNC: u8 = 0x47;
@@ -58,7 +56,7 @@ fn parse_playlist(url: &str, data: &[u8], depth: u32) -> Result<Playlist, String
         return Err("слишком глубокий HLS-плейлист".into());
     }
     let text = String::from_utf8_lossy(data);
-    let mut lines = text.lines();
+    let lines = text.lines();
 
     // Master playlist → берём первый URI и скачиваем media-плейлист.
     if text.contains("#EXT-X-STREAM-INF") {
@@ -117,7 +115,7 @@ fn parse_key(base: &str, tag: &str) -> Option<(Vec<u8>, Option<[u8; 16]>)> {
     if key.len() != 16 {
         return None;
     }
-    let iv = attr(body, "IV").and_then(parse_iv);
+    let iv = attr(body, "IV").as_deref().and_then(parse_iv);
     Some((key, iv))
 }
 
@@ -162,18 +160,39 @@ fn join_url(base: &str, rel: &str) -> String {
     }
 }
 
-/// Расшифровать сегмент AES-128-CBC (PKCS7 убирается автоматически).
+/// Расшифровать сегмент AES-128-CBC и снять PKCS7.
 fn decrypt_segment(data: &[u8], key: &[u8], iv: &[u8; 16]) -> Result<Vec<u8>, String> {
-    if data.len() % 16 != 0 {
-        // Не кратно блоку — оставляем как есть (возможно, сегмент не зашифрован).
+    if data.len() % 16 != 0 || data.is_empty() {
+        // Не кратно блоку или пусто — оставляем как есть (возможно, сегмент не зашифрован).
         return Ok(data.to_vec());
     }
-    let key: [u8; 16] = key
+    let key_bytes: [u8; 16] = key
         .try_into()
         .map_err(|_| "ключ AES должен быть 16 байт".to_string())?;
-    let dec = Aes128CbcDec::new(&key.into(), iv.into());
-    dec.decrypt_padded_vec_mut::<Pkcs7>(data)
-        .map_err(|_| "ошибка расшифровки сегмента".to_string())
+    let cipher = aes::Aes128::new(&key_bytes.into());
+
+    // CBC: XOR предыдущего блока (или IV) с расшифрованным текущим.
+    let mut out = vec![0u8; data.len()];
+    let mut prev: [u8; 16] = *iv;
+    for (chunk, out_chunk) in data.chunks_exact(16).zip(out.chunks_exact_mut(16)) {
+        let block = GenericArray::from_slice(chunk);
+        let mut dec_buf = *block;
+        cipher.decrypt_block(&mut dec_buf);
+        for i in 0..16 {
+            out_chunk[i] = dec_buf[i] ^ prev[i];
+        }
+        prev.copy_from_slice(chunk);
+    }
+
+    // Снять PKCS7-паддинг с последнего блока.
+    let pad = out[out.len() - 1] as usize;
+    if pad >= 1 && pad <= 16 {
+        let start = out.len() - pad;
+        if out[start..].iter().all(|&b| b as usize == pad) {
+            out.truncate(start);
+        }
+    }
+    Ok(out)
 }
 
 /// Демукс MPEG-TS: вернуть (stream_type, байты аудио одного PID).
