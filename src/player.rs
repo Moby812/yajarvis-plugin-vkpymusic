@@ -363,24 +363,60 @@ fn decode_aac(audio: &[u8]) -> Result<(Vec<i16>, usize), String> {
         let decoded = decoder
             .decode(&packet)
             .map_err(|e| format!("AAC: декодирование: {e}"))?;
-        let spec = *decoded.spec();
-        let n_ch = spec.channels.count() as usize;
-        let frames = decoded.frames();
-        // copy_to_slice заполняет буфер интерливом каналов [ch0,ch1,ch0,ch1,...].
-        let mut buf = vec![0.0f32; frames * n_ch];
-        let _ = decoded.copy_to_slice(&mut buf, &spec);
-        for f in 0..frames {
-            let mut sum = 0.0f32;
-            for ch in 0..n_ch {
-                sum += buf[f * n_ch + ch];
-            }
-            let avg = if n_ch > 0 { sum / n_ch as f32 } else { 0.0 };
-            pcm.push((avg.clamp(-1.0, 1.0) * 32767.0) as i16);
-        }
+        pcm.extend(decoded_to_mono(&decoded));
     }
 
     if pcm.is_empty() {
         return Err("AAC: пустой аудиопоток".into());
     }
     Ok((pcm, sample_rate))
+}
+
+/// Свести декодированный кадр AAC в моно PCM s16.
+fn decoded_to_mono(buf: &symphonia::core::audio::AudioBufferRef) -> Vec<i16> {
+    use symphonia::core::audio::AudioBufferRef as R;
+
+    let frames = buf.frames();
+    let n_ch = buf.spec().channels.count() as usize;
+    let mut out = Vec::with_capacity(frames);
+    for f in 0..frames {
+        let mut sum = 0.0f64;
+        for ch in 0..n_ch {
+            let s = match buf {
+                R::F32(b) => b.chan(ch).get(f).copied().unwrap_or(0.0) as f64,
+                R::F64(b) => b.chan(ch).get(f).copied().unwrap_or(0.0) as f64,
+                R::S16(b) => i16_to_f64(b.chan(ch).get(f).copied().unwrap_or(0)),
+                R::S32(b) => i32_to_f64(b.chan(ch).get(f).copied().unwrap_or(0)),
+                R::S24(b) => i32_to_f64(b.chan(ch).get(f).copied().unwrap_or(0)),
+                R::S8(b) => i8_to_f64(b.chan(ch).get(f).copied().unwrap_or(0)),
+                R::U8(b) => u8_to_f64(b.chan(ch).get(f).copied().unwrap_or(0)),
+                R::U16(b) => u16_to_f64(b.chan(ch).get(f).copied().unwrap_or(0)),
+                R::U24(b) => u32_to_f64(b.chan(ch).get(f).copied().unwrap_or(0)),
+                R::U32(b) => u32_to_f64(b.chan(ch).get(f).copied().unwrap_or(0)),
+            };
+            sum += s;
+        }
+        let avg = if n_ch > 0 { sum / n_ch as f64 } else { 0.0 };
+        out.push((avg.clamp(-1.0, 1.0) * 32767.0) as i16);
+    }
+    out
+}
+
+fn i16_to_f64(v: i16) -> f64 {
+    (v as f64) / 32768.0
+}
+fn i32_to_f64(v: i32) -> f64 {
+    (v as f64) / 2147483648.0
+}
+fn i8_to_f64(v: i8) -> f64 {
+    (v as f64) / 128.0
+}
+fn u8_to_f64(v: u8) -> f64 {
+    ((v as f64) - 128.0) / 128.0
+}
+fn u16_to_f64(v: u16) -> f64 {
+    ((v as f64) - 32768.0) / 32768.0
+}
+fn u32_to_f64(v: u32) -> f64 {
+    ((v as f64) - 2147483648.0) / 2147483648.0
 }
