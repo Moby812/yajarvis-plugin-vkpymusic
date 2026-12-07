@@ -171,48 +171,19 @@ impl Player {
             return Ok(());
         }
 
-        // Диагностика формата: помогаем понять, что возвращает CDN.
+        // Диагностика: что вернул CDN (mp3 или HLS-плейлист).
         let head: String = body.iter().take(24).map(|b| *b as char).collect();
-        let playlist: String = if url.contains("m3u8") {
-            String::from_utf8_lossy(&body[..body.len().min(1500)]).into_owned()
-        } else {
-            String::new()
-        };
-        eprintln!(
-            "vkpymusic: скачано {} байт, m3u8={}, первые байты {:?}\n--playlist--\n{}\n--/playlist--",
-            body.len(),
-            url.contains("m3u8"),
-            head,
-            playlist
-        );
+        eprintln!("vkpymusic: скачано {} байт, m3u8={}, первые байты {:?}", body.len(), url.contains("m3u8"), head);
 
-        // 2. Декодируем mp3 в моно PCM.
-        let mut dec = Decoder::new(body.as_slice());
-        let mut acc: Vec<i16> = Vec::new();
-        let mut sample_rate = OUT_RATE;
-        let mut saw = false;
-        loop {
-            match dec.next_frame() {
-                Ok(f) => {
-                    saw = true;
-                    sample_rate = f.sample_rate as usize;
-                    mix_into(&f, &mut acc);
-                }
-                // next_frame() сам проглатывает InsufficientData и SkippedData,
-                // наружу возвращает Eof при конце данных и Io при ошибке чтения.
-                Err(minimp3::Error::Eof) => break,
-                Err(e) => return Err(format!("декодирование mp3: {e}")),
-            }
-            if stopped.load(Ordering::SeqCst) {
-                return Ok(());
-            }
-        }
-        if !saw || acc.is_empty() {
-            return Err(format!(
-                "не удалось декодировать аудио ({} байт, первые байты {:?})",
-                body.len(),
-                head
-            ));
+        // 2. Декодируем в моно PCM s16. Если это HLS (m3u8) — скачиваем сегменты,
+        // демуксуем MPEG-TS и декодируем mp3 или AAC. Иначе — прямой mp3.
+        let (acc, sample_rate) = if url.contains("m3u8") || body.starts_with(b"#EXTM3U") {
+            decode_hls(url, &body)?
+        } else {
+            decode_mp3(&body)?
+        };
+        if stopped.load(Ordering::SeqCst) {
+            return Ok(());
         }
 
         // 3. Запускаем aplay, сохраняем PID.
@@ -313,4 +284,114 @@ fn mix_into(frame: &Mp3Frame, acc: &mut Vec<i16>) {
         }
         _ => acc.extend_from_slice(&frame.data),
     }
+}
+
+/// Декодировать прямой mp3 в моно PCM s16. Возвращает (pcm, sample_rate).
+fn decode_mp3(body: &[u8]) -> Result<(Vec<i16>, usize), String> {
+    let mut dec = Decoder::new(body);
+    let mut acc: Vec<i16> = Vec::new();
+    let mut sample_rate = OUT_RATE;
+    let mut saw = false;
+    loop {
+        match dec.next_frame() {
+            Ok(f) => {
+                saw = true;
+                sample_rate = f.sample_rate as usize;
+                mix_into(&f, &mut acc);
+            }
+            Err(minimp3::Error::Eof) => break,
+            Err(e) => return Err(format!("декодирование mp3: {e}")),
+        }
+    }
+    if !saw || acc.is_empty() {
+        return Err("не удалось декодировать mp3".into());
+    }
+    Ok((acc, sample_rate))
+}
+
+/// Скачать HLS, демуксуть MPEG-TS и декодировать (mp3 или AAC) в моно PCM.
+fn decode_hls(url: &str, playlist: &[u8]) -> Result<(Vec<i16>, usize), String> {
+    let (stream_type, audio) = crate::hls::fetch_hls(url, playlist)?;
+    if stream_type == crate::hls::STREAM_AAC {
+        decode_aac(&audio)
+    } else {
+        // stream_type 0x03/0x04 — mp3
+        decode_mp3(&audio)
+    }
+}
+
+/// Декодировать ADTS-AAC в моно PCM s16 через symphonia.
+fn decode_aac(audio: &[u8]) -> Result<(Vec<i16>, usize), String> {
+    let hint = symphonia::core::probe::Hint::new();
+    let mss = symphonia::default::get_probe()
+        .format(
+            &hint,
+            symphonia::core::io::MediaSourceStream::new(
+                Box::new(std::io::Cursor::new(audio.to_vec())),
+                Default::default(),
+            ),
+            &Default::default(),
+            &Default::default(),
+        )
+        .map_err(|e| format!("AAC: не удалось открыть поток: {e}"))?;
+
+    let mut format = mss.format;
+    let track = format
+        .default_track()
+        .ok_or("AAC: нет дорожек".to_string())?;
+    let sample_rate = track
+        .codec_params
+        .sample_rate
+        .unwrap_or(44100) as usize;
+
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&track.codec_params, &Default::default())
+        .map_err(|e| format!("AAC: не удалось создать декодер: {e}"))?;
+
+    let mut pcm: Vec<i16> = Vec::new();
+    loop {
+        let packet = match format.next_packet() {
+            Ok(p) => p,
+            Err(symphonia::core::errors::Error::IoError(e))
+                if e.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                break;
+            }
+            Err(symphonia::core::errors::Error::ResetRequired) => break,
+            Err(e) => return Err(format!("AAC: чтение пакета: {e}")),
+        };
+        let decoded = decoder
+            .decode(&packet)
+            .map_err(|e| format!("AAC: декодирование: {e}"))?;
+        let planes: Vec<&[f32]> = decoded.planes().iter().map(|p| p.samples()).collect();
+        pcm.extend(interleave(&planes));
+    }
+
+    if pcm.is_empty() {
+        return Err("AAC: пустой аудиопоток".into());
+    }
+    Ok((pcm, sample_rate))
+}
+
+/// Интерлив по каналам и микс в моно (по максимуму N каналов).
+fn interleave(planes: &[&[f32]]) -> Vec<i16> {
+    let n_ch = planes.len();
+    if n_ch == 0 {
+        return Vec::new();
+    }
+    let len = planes.iter().map(|p| p.len()).min().unwrap_or(0);
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        let mut sum = 0.0f32;
+        let mut count = 0usize;
+        for p in &planes {
+            if let Some(&s) = p.get(i) {
+                sum += s;
+                count += 1;
+            }
+        }
+        let v = if count > 0 { sum / count as f32 } else { 0.0 };
+        out.push((v.clamp(-1.0, 1.0) * 32767.0) as i16);
+    }
+    out
 }

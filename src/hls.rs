@@ -1,0 +1,342 @@
+//! Загрузка HLS-потока VK и его разбор в сырой аудиопоток.
+//!
+//! VK отдаёт музыку как HLS (m3u8) с сегментами в MPEG-TS (`.ts`, ~5 сек),
+//! иногда зашифрованными AES-128-CBC. ffmpeg на колонке нет, поэтому разбор
+//! делаем сами:
+//!   1. Парсим m3u8 (в т.ч. master → media).
+//!   2. Скачиваем и расшифровываем сегменты (AES-128-CBC, ключ из EXT-X-KEY,
+//!      IV из тега или = номер сегмента, 16 байт big-endian).
+//!   3. Демуксуем MPEG-TS: PAT → PMT → PID аудио + stream_type.
+//!   4. Собираем PES этого PID, срезаем PES-заголовки → голый аудиопоток.
+//!
+//! Возвращаем stream_type (0x03/0x04 = mp3, 0x0F = AAC/ADTS) и байты аудио.
+
+use cbc::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
+
+type Aes128CbcDec = cbc::Decryptor<aes::Aes128>;
+
+const TS_PACKET: usize = 188;
+const SYNC: u8 = 0x47;
+const PID_PAT: u16 = 0x0000;
+
+/// stream_type аудио.
+pub const STREAM_MP3: u8 = 0x03; // MPEG-1/2 Audio (mp3)
+pub const STREAM_MP3_2: u8 = 0x04; // MPEG-2 Audio
+pub const STREAM_AAC: u8 = 0x0F; // AAC ADTS
+
+/// Разобранный плейлист.
+struct Playlist {
+    /// Ключ AES-128 (если есть) и фиксированный IV из тега (иначе вычисляем).
+    key: Option<(Vec<u8>, Option<[u8; 16]>)>,
+    segments: Vec<String>,
+}
+
+/// Полностью загрузить HLS: вернуть (stream_type, сырые байты аудио).
+pub fn fetch_hls(playlist_url: &str, playlist: &[u8]) -> Result<(u8, Vec<u8>), String> {
+    let pl = parse_playlist(playlist_url, playlist, 0)?;
+    let mut ts = Vec::new();
+    for (i, seg) in pl.segments.iter().enumerate() {
+        let data = crate::curl::get_bytes(seg)?;
+        let data = match &pl.key {
+            Some((key, fixed_iv)) => {
+                let iv = match fixed_iv {
+                    Some(iv) => *iv,
+                    None => seg_number_iv(i as u64),
+                };
+                decrypt_segment(&data, key, &iv)?
+            }
+            None => data,
+        };
+        ts.extend_from_slice(&data);
+    }
+    demux_ts(&ts)
+}
+
+/// Разобрать плейлист. Поддерживает master (EXT-X-STREAM-INF) и media (EXTINF).
+fn parse_playlist(url: &str, data: &[u8], depth: u32) -> Result<Playlist, String> {
+    if depth > 4 {
+        return Err("слишком глубокий HLS-плейлист".into());
+    }
+    let text = String::from_utf8_lossy(data);
+    let mut lines = text.lines();
+
+    // Master playlist → берём первый URI и скачиваем media-плейлист.
+    if text.contains("#EXT-X-STREAM-INF") {
+        for line in lines {
+            let l = line.trim();
+            if l.is_empty() || l.starts_with('#') {
+                continue;
+            }
+            let media_url = join_url(url, l);
+            let media = crate::curl::get_bytes(&media_url)?;
+            return parse_playlist(&media_url, &media, depth + 1);
+        }
+        return Err("в master-плейлисте нет вариантов".into());
+    }
+
+    let base = url.to_string();
+    // Активный ключ (из последнего EXT-X-KEY), применяется ко всем следующим сегментам.
+    let mut key: Option<(Vec<u8>, Option<[u8; 16]>)> = None;
+    let mut segments: Vec<String> = Vec::new();
+
+    for line in lines {
+        let l = line.trim();
+        if l.starts_with("#EXT-X-KEY:") {
+            key = parse_key(&base, l);
+        } else if l.starts_with('#') {
+            continue;
+        } else if !l.is_empty() {
+            let seg_url = join_url(&base, l);
+            segments.push(seg_url);
+        }
+    }
+
+    if segments.is_empty() {
+        return Err("в HLS-плейлисте нет сегментов".into());
+    }
+    Ok(Playlist { key, segments })
+}
+
+/// IV по умолчанию = номер сегмента (media sequence), 16 байт big-endian.
+fn seg_number_iv(seq: u64) -> [u8; 16] {
+    let mut iv = [0u8; 16];
+    iv[8..].copy_from_slice(&seq.to_be_bytes());
+    iv
+}
+
+/// Разобрать тег EXT-X-KEY.
+fn parse_key(base: &str, tag: &str) -> Option<(Vec<u8>, Option<[u8; 16]>)> {
+    let body = tag.trim_start_matches("#EXT-X-KEY:").trim();
+    let method = attr(body, "METHOD").unwrap_or("NONE");
+    if !method.eq_ignore_ascii_case("AES-128") {
+        return None;
+    }
+    let uri = attr(body, "URI")?;
+    let key_url = join_url(base, &uri);
+    let key = crate::curl::get_bytes(&key_url).ok()?;
+    if key.len() != 16 {
+        return None;
+    }
+    let iv = attr(body, "IV").and_then(parse_iv);
+    Some((key, iv))
+}
+
+/// Разобрать IV="0x..." из 32 hex-символов.
+fn parse_iv(s: &str) -> Option<[u8; 16]> {
+    let s = s.trim().strip_prefix("0x")?;
+    let bytes: Vec<u8> = (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+        .collect::<Option<_>>()?;
+    if bytes.len() != 16 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&bytes);
+    Some(out)
+}
+
+/// Значение атрибута "NAME=..." из тега (с учётом кавычек).
+fn attr<'a>(body: &'a str, name: &str) -> Option<String> {
+    for part in body.split(',') {
+        let mut it = part.splitn(2, '=');
+        let k = it.next()?.trim();
+        if k.eq_ignore_ascii_case(name) {
+            let v = it.next()?.trim();
+            return Some(v.trim_matches('"').to_string());
+        }
+    }
+    None
+}
+
+/// Склеить относительный URL с базой.
+fn join_url(base: &str, rel: &str) -> String {
+    if rel.starts_with("http://") || rel.starts_with("https://") {
+        return rel.to_string();
+    }
+    let rel = rel.trim_start_matches('/');
+    let slash = base.rfind('/');
+    match slash {
+        Some(idx) => format!("{}/{}", &base[..idx + 1], rel),
+        None => rel.to_string(),
+    }
+}
+
+/// Расшифровать сегмент AES-128-CBC (PKCS7 убирается автоматически).
+fn decrypt_segment(data: &[u8], key: &[u8], iv: &[u8; 16]) -> Result<Vec<u8>, String> {
+    if data.len() % 16 != 0 {
+        // Не кратно блоку — оставляем как есть (возможно, сегмент не зашифрован).
+        return Ok(data.to_vec());
+    }
+    let key: [u8; 16] = key
+        .try_into()
+        .map_err(|_| "ключ AES должен быть 16 байт".to_string())?;
+    let dec = Aes128CbcDec::new(&key.into(), iv.into());
+    dec.decrypt_padded_vec_mut::<Pkcs7>(data)
+        .map_err(|_| "ошибка расшифровки сегмента".to_string())
+}
+
+/// Демукс MPEG-TS: вернуть (stream_type, байты аудио одного PID).
+fn demux_ts(ts: &[u8]) -> Result<(u8, Vec<u8>), String> {
+    // 1. Ищем PMT PID из PAT (PID 0).
+    let mut pmt_pid: Option<u16> = None;
+    let mut chunk = ts.chunks_exact(TS_PACKET);
+    while let Some(p) = chunk.next() {
+        if p[0] != SYNC {
+            continue;
+        }
+        let pid = pid_of(p);
+        if pid != PID_PAT {
+            continue;
+        }
+        if let Some(payload) = payload_of(p) {
+            if let Some(pid) = parse_pat(payload) {
+                pmt_pid = Some(pid);
+                break;
+            }
+        }
+    }
+    let pmt_pid = pmt_pid.ok_or("в MPEG-TS нет PAT/PMT".to_string())?;
+
+    // 2. Из PMT берём PID аудио и его stream_type.
+    let mut audio: Option<(u16, u8)> = None;
+    let mut chunk = ts.chunks_exact(TS_PACKET);
+    while let Some(p) = chunk.next() {
+        if p[0] != SYNC {
+            continue;
+        }
+        let pid = pid_of(p);
+        if pid != pmt_pid {
+            continue;
+        }
+        if let Some(payload) = payload_of(p) {
+            if let Some((apid, stype)) = parse_pmt(payload) {
+                if is_audio(stype) {
+                    audio = Some((apid, stype));
+                    break;
+                }
+            }
+        }
+    }
+    let (audio_pid, stream_type) = audio.ok_or("в MPEG-TS нет аудиопотока".to_string())?;
+
+    // 3. Собираем PES аудио-PID.
+    let mut out: Vec<u8> = Vec::new();
+    let mut pusi = true;
+    let mut chunk = ts.chunks_exact(TS_PACKET);
+    while let Some(p) = chunk.next() {
+        if p[0] != SYNC {
+            continue;
+        }
+        let pid = pid_of(p);
+        if pid != audio_pid {
+            continue;
+        }
+        let is_start = (p[1] & 0x40) != 0;
+        let Some(payload) = payload_of(p) else {
+            continue;
+        };
+        if is_start {
+            pusi = true;
+        }
+        let data = if pusi {
+            pusi = false;
+            strip_pes_header(payload)?
+        } else {
+            payload.to_vec()
+        };
+        out.extend_from_slice(&data);
+    }
+
+    if out.is_empty() {
+        return Err("не удалось извлечь аудио из MPEG-TS".to_string());
+    }
+    Ok((stream_type, out))
+}
+
+/// PID из 2-го и 3-го байта пакета.
+fn pid_of(p: &[u8]) -> u16 {
+    ((p[1] as u16 & 0x1F) << 8) | p[2] as u16
+}
+
+/// Тело пакета после 4-байтового заголовка и adaptation field.
+fn payload_of(p: &[u8]) -> Option<&[u8]> {
+    let afc = (p[3] >> 4) & 0x3;
+    if afc == 0 {
+        return None;
+    }
+    let mut off = 4usize;
+    if afc == 2 || afc == 3 {
+        let len = p[off] as usize; // adaptation_field_length
+        off += 1 + len;
+    }
+    if afc == 1 || afc == 3 {
+        Some(&p[off.min(TS_PACKET)..])
+    } else {
+        None
+    }
+}
+
+/// Извлечь PMT PID из секции PAT (payload после pointer_field).
+fn parse_pat(payload: &[u8]) -> Option<u16> {
+    let start = payload[0] as usize + 1;
+    let sec = payload.get(start..)?;
+    if sec.len() < 8 || sec[0] != 0x00 {
+        return None;
+    }
+    let section_len = ((sec[1] as usize & 0x0F) << 8) | sec[2] as usize;
+    let end = (start + 8 + section_len).min(payload.len());
+    let mut i = 8usize; // относительно sec: после table_id(1)+sec_len(2)+tsid(2)+ver(1)+sec_no(1)+last(1)
+    let ents_end = section_len.saturating_sub(4); // минус CRC
+    while i + 4 <= ents_end && start + i + 4 <= end {
+        let _prog = ((sec[i] as u16) << 8) | sec[i + 1] as u16;
+        let pmt = ((sec[i + 2] as u16 & 0x1F) << 8) | sec[i + 3] as u16;
+        if pmt != 0 {
+            return Some(pmt);
+        }
+        i += 4;
+    }
+    None
+}
+
+/// Извлечь (PID аудио, stream_type) из секции PMT.
+fn parse_pmt(payload: &[u8]) -> Option<(u16, u8)> {
+    let start = payload[0] as usize + 1;
+    let sec = payload.get(start..)?;
+    if sec.len() < 12 || sec[0] != 0x02 {
+        return None;
+    }
+    let section_len = ((sec[1] as usize & 0x0F) << 8) | sec[2] as usize;
+    let prog_info_len = ((sec[10] as usize & 0x0F) << 8) | sec[11] as usize;
+    let mut i = 12 + prog_info_len;
+    let ents_end = section_len.saturating_sub(4); // минус CRC
+    let end = (start + 8 + section_len).min(payload.len());
+    while i + 5 <= ents_end && start + i + 5 <= end {
+        let stream_type = sec[i];
+        let pid = ((sec[i + 1] as u16 & 0x1F) << 8) | sec[i + 2] as u16;
+        let es_len = ((sec[i + 3] as usize & 0x0F) << 8) | sec[i + 4] as usize;
+        if is_audio(stream_type) {
+            return Some((pid, stream_type));
+        }
+        i += 5 + es_len;
+    }
+    None
+}
+
+fn is_audio(st: u8) -> bool {
+    st == STREAM_MP3 || st == STREAM_MP3_2 || st == STREAM_AAC
+}
+
+/// Срезать PES-заголовок, вернуть полезные данные.
+fn strip_pes_header(payload: &[u8]) -> Result<Vec<u8>, String> {
+    if payload.len() < 9 {
+        return Ok(payload.to_vec());
+    }
+    // start code 0x00 0x00 0x01
+    if payload[0] != 0x00 || payload[1] != 0x00 || payload[2] != 0x01 {
+        return Ok(payload.to_vec());
+    }
+    let header_data_len = payload[8] as usize;
+    let off = 9 + header_data_len;
+    Ok(payload[off.min(payload.len())..].to_vec())
+}
