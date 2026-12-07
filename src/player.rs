@@ -366,12 +366,13 @@ fn decode_aac(audio: &[u8]) -> Result<(Vec<i16>, usize), String> {
         let spec = *decoded.spec();
         let n_ch = spec.channels.count() as usize;
         let frames = decoded.frames();
+        // copy_to_slice заполняет буфер интерливом каналов [ch0,ch1,ch0,ch1,...].
+        let mut buf = vec![0.0f32; frames * n_ch];
+        let _ = decoded.copy_to_slice(&mut buf, &spec);
         for f in 0..frames {
             let mut sum = 0.0f32;
             for ch in 0..n_ch {
-                if let Some(s) = decoded.chan(ch).get(f) {
-                    sum += s;
-                }
+                sum += buf[f * n_ch + ch];
             }
             let avg = if n_ch > 0 { sum / n_ch as f32 } else { 0.0 };
             pcm.push((avg.clamp(-1.0, 1.0) * 32767.0) as i16);

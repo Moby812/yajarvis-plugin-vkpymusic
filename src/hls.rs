@@ -105,7 +105,7 @@ fn seg_number_iv(seq: u64) -> [u8; 16] {
 /// Разобрать тег EXT-X-KEY.
 fn parse_key(base: &str, tag: &str) -> Option<(Vec<u8>, Option<[u8; 16]>)> {
     let body = tag.trim_start_matches("#EXT-X-KEY:").trim();
-    let method = attr(body, "METHOD").unwrap_or("NONE");
+    let method = attr(body, "METHOD").unwrap_or_else(|| "NONE".to_string());
     if !method.eq_ignore_ascii_case("AES-128") {
         return None;
     }
