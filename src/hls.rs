@@ -307,18 +307,27 @@ fn payload_of(p: &[u8]) -> Option<&[u8]> {
 }
 
 /// Извлечь PMT PID из секции PAT (payload после pointer_field).
+///
+/// PAT-секция (индексы относительно начала секции):
+///   0            table_id (0x00)
+///   1..3         section_length (12 бит, считает байты ПОСЛЕ этого поля, включая CRC)
+///   3..5         transport_stream_id
+///   5            version
+///   6            section_number
+///   7            last_section_number
+///   8..          записи программ (по 4 байта), затем CRC (4 байта)
 fn parse_pat(payload: &[u8]) -> Option<u16> {
     let start = payload[0] as usize + 1;
     let sec = payload.get(start..)?;
-    if sec.len() < 8 || sec[0] != 0x00 {
+    if sec.len() < 12 || sec[0] != 0x00 {
         return None;
     }
     let section_len = ((sec[1] as usize & 0x0F) << 8) | sec[2] as usize;
-    let end = (start + 8 + section_len).min(payload.len());
-    let mut i = 8usize; // относительно sec: после table_id(1)+sec_len(2)+tsid(2)+ver(1)+sec_no(1)+last(1)
-    let ents_end = section_len.saturating_sub(4); // минус CRC
-    while i + 4 <= ents_end && start + i + 4 <= end {
-        let _prog = ((sec[i] as u16) << 8) | sec[i + 1] as u16;
+    // Полная длина секции = 3 + section_len. CRC занимает последние 4 байта,
+    // поэтому записи идут до (3 + section_len - 4) = section_len - 1.
+    let ents_end = section_len.saturating_sub(1).min(sec.len());
+    let mut i = 8usize;
+    while i + 4 <= ents_end {
         let pmt = ((sec[i + 2] as u16 & 0x1F) << 8) | sec[i + 3] as u16;
         if pmt != 0 {
             return Some(pmt);
@@ -329,18 +338,30 @@ fn parse_pat(payload: &[u8]) -> Option<u16> {
 }
 
 /// Извлечь (PID аудио, stream_type) из секции PMT.
+///
+/// PMT-секция:
+///   0            table_id (0x02)
+///   1..3         section_length
+///   3..5         program_number
+///   5            version
+///   6..8         section_number / last_section_number
+///   8..10        PCR_PID
+///   10..12       program_info_length
+///   12..         program descriptors (program_info_length байт)
+///   затем        потоковые записи: stream_type(1) + reserved/PID(2) + ES_info_len(2) + ES_info
+///   последние 4  CRC
 fn parse_pmt(payload: &[u8]) -> Option<(u16, u8)> {
     let start = payload[0] as usize + 1;
     let sec = payload.get(start..)?;
-    if sec.len() < 12 || sec[0] != 0x02 {
+    if sec.len() < 16 || sec[0] != 0x02 {
         return None;
     }
     let section_len = ((sec[1] as usize & 0x0F) << 8) | sec[2] as usize;
     let prog_info_len = ((sec[10] as usize & 0x0F) << 8) | sec[11] as usize;
     let mut i = 12 + prog_info_len;
-    let ents_end = section_len.saturating_sub(4); // минус CRC
-    let end = (start + 8 + section_len).min(payload.len());
-    while i + 5 <= ents_end && start + i + 5 <= end {
+    // Полная длина секции = 3 + section_len, минус CRC(4) => записи до section_len - 1.
+    let ents_end = section_len.saturating_sub(1).min(sec.len());
+    while i + 5 <= ents_end {
         let stream_type = sec[i];
         let pid = ((sec[i + 1] as u16 & 0x1F) << 8) | sec[i + 2] as u16;
         let es_len = ((sec[i + 3] as usize & 0x0F) << 8) | sec[i + 4] as usize;
