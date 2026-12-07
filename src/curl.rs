@@ -66,6 +66,11 @@ pub fn get_bytes(url: &str) -> Result<Vec<u8>, String> {
 
     let output = std::process::Command::new(&imp)
         .arg("--silent")
+        // -k: статический musl-бинарь не встраивает корневые CA-сертификаты, а на
+        // колонке системного CA-бандла нет — curl падает с exit 77 (CURLE_SSL_CACERT_BADFILE).
+        // Отключение проверки сертификата НЕ меняет TLS-отпечаток (JA3/JA4), т.к. тот
+        // задаётся ciphers/расширениями в ClientHello — имитация Chrome 110 сохраняется.
+        .arg("--insecure")
         .arg("--location")
         .arg("--max-time")
         .arg("60")
