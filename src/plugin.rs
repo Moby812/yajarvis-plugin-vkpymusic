@@ -124,6 +124,7 @@ impl Plugin for VkPlugin {
             match method.as_str() {
                 "command" => {
                     let text = params.as_str().unwrap_or("");
+                    eprintln!("vkpymusic: command <<< {:?}", text);
                     // «вк код <число>» — ввод кода двухфакторного подтверждения VK.
                     if let Some(code) = text.strip_prefix("вк код ") {
                         let code = code.trim();
@@ -219,6 +220,7 @@ impl Plugin for VkPlugin {
                 "music" => {
                     let op = params.get("op").and_then(Value::as_str).unwrap_or("");
                     let args = params.get("args").cloned().unwrap_or(Value::Null);
+                    eprintln!("vkpymusic: music op <<< {:?}", op);
                     match handle_music(op, &args, &player, &token, &creds, &data_dir) {
                         Ok(v) => Ok(v),
                         Err(e) => Err(e),

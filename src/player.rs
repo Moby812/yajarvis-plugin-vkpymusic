@@ -37,6 +37,10 @@ pub struct Player {
     paused: AtomicBool,
     /// Момент старта текущего трека для подсчёта позиции (op "state").
     started_at: Mutex<Option<Instant>>,
+    /// Поколение воспроизведения: растёт на каждом play(). Фоновый поток
+    /// сбрасывает состояние только если поколение актуально — иначе старый поток
+    /// обнулил бы состояние нового трека.
+    generation: AtomicU32,
 }
 
 impl Player {
@@ -47,6 +51,7 @@ impl Player {
             aplay_pid: AtomicU32::new(0),
             paused: AtomicBool::new(false),
             started_at: Mutex::new(None),
+            generation: AtomicU32::new(0),
         })
     }
 
@@ -57,6 +62,7 @@ impl Player {
     /// Сыграть трек в фоне. Останавливает предыдущий. Возвращается сразу.
     pub fn play(self: &Arc<Self>, track: Track) {
         self.stop();
+        let gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         *self.now.lock().unwrap() = Now {
             id: track.id.clone(),
             artist: track.artist.clone(),
@@ -73,9 +79,8 @@ impl Player {
             .name("vk-play".into())
             .stack_size(512 * 1024)
             .spawn(move || {
-                if let Err(e) = Arc::clone(&me).stream(&track.url) {
+                if let Err(e) = Arc::clone(&me).stream(&track.url, gen) {
                     eprintln!("vkpymusic: воспроизведение: {e}");
-                    *me.now.lock().unwrap() = Now::default();
                 }
             })
             .expect("поток воспроизведения");
@@ -156,7 +161,7 @@ impl Player {
     }
 
     /// Скачать, декодировать и вывести mp3 в aplay (фоновый поток).
-    fn stream(self: Arc<Self>, url: &str) -> Result<(), String> {
+    fn stream(self: Arc<Self>, url: &str, gen: u32) -> Result<(), String> {
         let stopped = self.stopped.clone();
 
         // 1. Скачиваем mp3 через curl-impersonate: VK-CDN отвергает обычный ureq
@@ -212,6 +217,18 @@ impl Player {
         self.aplay_pid.store(0, Ordering::SeqCst);
         let _ = child.kill();
         let _ = child.wait();
+
+        // По окончании (или остановке) трека сбрасываем состояние плеера.
+        // Сбрасываем только если наше поколение ещё актуально — иначе это поток
+        // старого трека, а новый уже играет/управляется отдельно.
+        if self.generation.load(Ordering::SeqCst) == gen {
+            self.stopped.store(true, Ordering::SeqCst);
+            self.paused.store(false, Ordering::SeqCst);
+            *self.started_at.lock().unwrap() = None;
+            let mut n = self.now.lock().unwrap();
+            n.playing = false;
+            n.paused = false;
+        }
         Ok(())
     }
 }
