@@ -62,7 +62,7 @@ impl Player {
     /// Сыграть трек в фоне. Останавливает предыдущий. Возвращается сразу.
     pub fn play(self: &Arc<Self>, track: Track) {
         self.stop();
-        let gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let gen_id = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         *self.now.lock().unwrap() = Now {
             id: track.id.clone(),
             artist: track.artist.clone(),
@@ -79,7 +79,7 @@ impl Player {
             .name("vk-play".into())
             .stack_size(512 * 1024)
             .spawn(move || {
-                if let Err(e) = Arc::clone(&me).stream(&track.url, gen) {
+                if let Err(e) = Arc::clone(&me).stream(&track.url, gen_id) {
                     eprintln!("vkpymusic: воспроизведение: {e}");
                 }
             })
@@ -161,7 +161,7 @@ impl Player {
     }
 
     /// Скачать, декодировать и вывести mp3 в aplay (фоновый поток).
-    fn stream(self: Arc<Self>, url: &str, gen: u32) -> Result<(), String> {
+    fn stream(self: Arc<Self>, url: &str, gen_id: u32) -> Result<(), String> {
         let stopped = self.stopped.clone();
 
         // 1. Скачиваем mp3 через curl-impersonate: VK-CDN отвергает обычный ureq
@@ -221,7 +221,7 @@ impl Player {
         // По окончании (или остановке) трека сбрасываем состояние плеера.
         // Сбрасываем только если наше поколение ещё актуально — иначе это поток
         // старого трека, а новый уже играет/управляется отдельно.
-        if self.generation.load(Ordering::SeqCst) == gen {
+        if self.generation.load(Ordering::SeqCst) == gen_id {
             self.stopped.store(true, Ordering::SeqCst);
             self.paused.store(false, Ordering::SeqCst);
             *self.started_at.lock().unwrap() = None;
