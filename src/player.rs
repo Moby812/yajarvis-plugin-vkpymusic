@@ -24,6 +24,8 @@ pub struct Now {
     pub id: String,
     pub artist: String,
     pub title: String,
+    pub duration: u64,
+    pub cover: String,
     pub playing: bool,
     pub paused: bool,
 }
@@ -67,6 +69,8 @@ impl Player {
             id: track.id.clone(),
             artist: track.artist.clone(),
             title: track.title.clone(),
+            duration: track.duration,
+            cover: track.cover.clone(),
             playing: true,
             paused: false,
         };
@@ -191,12 +195,15 @@ impl Player {
         let (mut child, stdin) = spawn_aplay()?;
         self.aplay_pid.store(child.id(), Ordering::SeqCst);
 
-        // 4. Ресемплим и пишем кусками.
+        // 4. Ресемплим и пишем кусками. Число выходных сэмплов зависит от
+        // соотношения частот: при апсемплинге (44.1 кГц → 48 кГц) их больше,
+        // чем входных. Считаем по формуле, иначе хвост трека обрезался.
         let mut w = BufWriter::new(stdin);
-        let mut i = 0usize;
+        let out_total = acc.len() as u64 * OUT_RATE as u64 / sample_rate as u64;
+        let mut i = 0u64;
         let mut out_buf = Vec::with_capacity(8192);
-        while i < acc.len() {
-            let src = i as u64 * sample_rate as u64 / OUT_RATE as u64;
+        while i < out_total {
+            let src = i * sample_rate as u64 / OUT_RATE as u64;
             let s = acc[src.min(acc.len() as u64 - 1) as usize];
             out_buf.extend_from_slice(&s.to_le_bytes());
             if out_buf.len() >= 8192 {

@@ -220,7 +220,6 @@ impl Plugin for VkPlugin {
                 "music" => {
                     let op = params.get("op").and_then(Value::as_str).unwrap_or("");
                     let args = params.get("args").cloned().unwrap_or(Value::Null);
-                    eprintln!("vkpymusic: music op <<< {:?}", op);
                     match handle_music(op, &args, &player, &token, &creds, &data_dir) {
                         Ok(v) => Ok(v),
                         Err(e) => Err(e),
@@ -253,6 +252,7 @@ fn remote(player: &Player) -> Value {
             "Title": n.title,
             "Author": n.artist,
         },
+        "dur": n.duration as f64,
         "pos": player.pos(),
         "status": status(player),
     })
@@ -273,15 +273,15 @@ fn snapshot(player: &Player) -> Value {
             "Author": n.artist,
         },
         "pos": player.pos(),
-        "dur": 0.0,
+        "dur": n.duration as f64,
         "next": [],
         "queue": 0,
         "can_next": false,
         "can_like": true,
         "liked": false,
         "repeat": false,
-        "cover": "",
-        "link": "",
+        "cover": n.cover.clone(),
+        "link": n.cover.clone(),
         "error": "",
     })
 }

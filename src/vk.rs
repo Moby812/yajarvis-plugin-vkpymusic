@@ -13,6 +13,8 @@ pub struct Track {
     pub artist: String,
     pub url: String,
     pub duration: u64,
+    /// URL обложки трека (пустая строка, если недоступна).
+    pub cover: String,
 }
 
 /// Ошибка VK API, чтобы вернуть понятный ответ модели.
@@ -159,13 +161,46 @@ fn track_from(v: &Value) -> Option<Track> {
         .and_then(Value::as_u64)
         .map(|i| i.to_string())
         .unwrap_or_else(|| format!("{}|{}", artist, title));
+    // Обложка трека: VK отдаёт её в альбоме (`album.thumb.photo_...`) либо в
+    // списке `track_covers`. Забираем наибольшую доступную версию.
+    let cover = v
+        .get("album")
+        .and_then(|a| a.get("thumb"))
+        .and_then(Value::as_object)
+        .or_else(|| {
+            v.get("track_covers")
+                .and_then(Value::as_array)
+                .and_then(|c| c.first())
+                .and_then(Value::as_object)
+        })
+        .and_then(cover_url)
+        .unwrap_or_default();
     Some(Track {
         id,
         title,
         artist,
         url,
         duration: v.get("duration").and_then(Value::as_u64).unwrap_or(0),
+        cover,
     })
+}
+
+/// Выбрать наибольший из вариантов обложки `photo_<размер>` (чем больше ключ, тем больше фото).
+fn cover_url(thumb: &Map<String, Value>) -> Option<String> {
+    let mut best: Option<(u64, String)> = None;
+    for (k, val) in thumb {
+        if let Some(size) = k
+            .strip_prefix("photo_")
+            .and_then(|s| s.parse::<u64>().ok())
+        {
+            if let Some(url) = val.as_str() {
+                if best.as_ref().map(|(s, _)| size > *s).unwrap_or(true) {
+                    best = Some((size, url.to_string()));
+                }
+            }
+        }
+    }
+    best.map(|(_, url)| url)
 }
 
 /// Отформатированный список треков для голосового ответа.
