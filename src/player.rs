@@ -58,7 +58,13 @@ pub struct Player {
     /// Очередь следующих треков (для «включи артиста» — популярные треки).
     /// Пустая — одиночное воспроизведение.
     queue: Mutex<VecDeque<Track>>,
+    /// Недавно проигранные треки («недавно играло»), свежие — в начале.
+    /// Ограничено `RECENT_MAX`, чтобы кеш не рос бесконечно.
+    recent: Mutex<VecDeque<Track>>,
 }
+
+/// Максимум треков в списке «недавно играло» (в веб-панели ~12).
+const RECENT_MAX: usize = 12;
 
 impl Player {
     pub fn new() -> Arc<Player> {
@@ -71,6 +77,7 @@ impl Player {
             generation: AtomicU32::new(0),
             cache: Mutex::new(HashMap::new()),
             queue: Mutex::new(VecDeque::new()),
+            recent: Mutex::new(VecDeque::new()),
         })
     }
 
@@ -102,6 +109,17 @@ impl Player {
         *self.started_at.lock().unwrap() =
             Some(Instant::now() - std::time::Duration::from_secs_f64(offset));
         self.paused.store(false, Ordering::SeqCst);
+
+        // Записываем трек в «недавно играло» (свежие — в начале).
+        {
+            let mut rec = self.recent.lock().unwrap();
+            // Убираем дубликат по id, чтобы один трек не повторялся подряд.
+            rec.retain(|t| t.id != track.id);
+            rec.push_front(track.clone());
+            while rec.len() > RECENT_MAX {
+                rec.pop_back();
+            }
+        }
 
         let me = Arc::clone(self);
         std::thread::Builder::new()
@@ -159,6 +177,11 @@ impl Player {
     /// Следующие треки очереди (для snapshot).
     pub fn queue_preview(&self, limit: usize) -> Vec<Track> {
         self.queue.lock().unwrap().iter().take(limit).cloned().collect()
+    }
+
+    /// Недавно проигранные треки («недавно играло»), свежие — в начале.
+    pub fn recent_tracks(&self, limit: usize) -> Vec<Track> {
+        self.recent.lock().unwrap().iter().take(limit).cloned().collect()
     }
 
     /// Очистить очередь (при остановке/смене воспроизведения).

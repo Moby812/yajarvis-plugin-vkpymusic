@@ -268,6 +268,12 @@ fn snapshot(player: &Player) -> Value {
         .map(|t| track_to_json(&t))
         .collect();
     let queue_len = player.queue_len();
+    // Недавно проигранные треки («недавно играло») — с обложками.
+    let history: Vec<Value> = player
+        .recent_tracks(12)
+        .into_iter()
+        .map(|t| track_to_json(&t))
+        .collect();
     json!({
         "source": "vk",
         "source_name": "ВКонтакте",
@@ -282,6 +288,7 @@ fn snapshot(player: &Player) -> Value {
         "pos": player.pos(),
         "dur": n.duration as f64,
         "next": next,
+        "history": history,
         "queue": queue_len,
         "can_next": queue_len > 0,
         "can_like": true,
@@ -389,6 +396,7 @@ fn track_to_json(t: &Track) -> Value {
         "Title": t.title,
         "Author": t.artist,
         "Url": t.url,
+        "cover": t.cover,
     })
 }
 
