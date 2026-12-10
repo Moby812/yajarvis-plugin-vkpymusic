@@ -251,15 +251,15 @@ pub fn popular_tracks(
     let q = query.to_lowercase();
 
     // Первый проход — треки, чей исполнитель ИЛИ название содержит запрос.
+    // В `seen` записываем только совпавшие треки, чтобы fallback мог добавить
+    // остальные (иначе после первого прохода все id уже в `seen`, и fallback
+    // не сможет ничего дописать).
     let mut matched: Vec<Track> = Vec::new();
     let mut seen = HashSet::new();
     for v in items.iter().filter_map(track_from) {
-        if !seen.insert(v.id.clone()) {
-            continue;
-        }
         let artist = v.artist.to_lowercase();
         let title = v.title.to_lowercase();
-        if artist.contains(&q) || title.contains(&q) {
+        if (artist.contains(&q) || title.contains(&q)) && seen.insert(v.id.clone()) {
             matched.push(v);
             if matched.len() >= limit {
                 break;
@@ -274,10 +274,9 @@ pub fn popular_tracks(
             if matched.len() >= limit {
                 break;
             }
-            if !seen.insert(v.id.clone()) {
-                continue;
+            if seen.insert(v.id.clone()) {
+                matched.push(v);
             }
-            matched.push(v);
         }
     }
 
