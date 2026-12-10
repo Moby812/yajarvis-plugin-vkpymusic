@@ -127,6 +127,26 @@ pub fn user_music(token: &str, user_id: &str, count: u32) -> Result<Vec<Track>, 
     Ok(items.iter().filter_map(track_from).collect())
 }
 
+/// Понравившиеся треки текущего пользователя («Мои аудиозаписи»).
+/// `audio.get` без `owner_id` возвращает треки авторизованного пользователя —
+/// это те, что добавлены в «Мою музыку» через `audio.add` (т.е. лайкнутые).
+pub fn liked_music(token: &str, count: u32) -> Result<Vec<Track>, VkError> {
+    let resp = api_get(
+        token,
+        "audio.get",
+        &[
+            ("count", count.to_string()),
+            ("offset", "0".into()),
+        ],
+    )?;
+    let items = resp
+        .get("items")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    Ok(items.iter().filter_map(track_from).collect())
+}
+
 /// Проверка токена: имя и фамилия профиля.
 pub fn check_token(token: &str) -> Result<String, VkError> {
     let resp = api_get(token, "account.getProfileInfo", &[])?;

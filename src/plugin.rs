@@ -400,7 +400,41 @@ fn handle_music(
                 "state": remote(player),
             }))
         }
-        "enqueue" | "prev" | "repeat" | "play_liked"
+        "play_liked" => {
+            // Контракт ядра: args = {"shuffle": bool, "queue": bool}.
+            // Берём «Мои аудиозаписи» (лайкнутые через audio.add), перемешиваем
+            // и собираем полную очередь. `shuffle` — перемешивать ли порядок.
+            let msg = ensure_token(creds, token, data_dir);
+            if !msg.is_empty() {
+                return Err(msg);
+            }
+            let t = current_token(token, data_dir);
+            let mut tracks = vk::liked_music(&t, 200).map_err(|e| e.to_string())?;
+            if tracks.is_empty() {
+                return Err("В понравившихся пока нет треков.".into());
+            }
+            let shuffle = args.get("shuffle").and_then(Value::as_bool).unwrap_or(true);
+            if shuffle && tracks.len() > 1 {
+                shuffle_tracks(&mut tracks);
+            }
+            let mut queue = tracks.into_iter();
+            match queue.next() {
+                Some(track) => {
+                    let rest: Vec<_> = queue.collect();
+                    if rest.is_empty() {
+                        player.play(track.clone());
+                    } else {
+                        player.play_queue(track.clone(), rest);
+                    }
+                    Ok(json!({
+                        "value": track_to_json(&track),
+                        "state": remote(player),
+                    }))
+                }
+                None => Err("В понравившихся нет треков.".into()),
+            }
+        }
+        "enqueue" | "prev" | "repeat"
         | "play_playlist" | "play_id" | "related" | "propose" | "respond" | "unqueue" => {
             Err("неизвестная команда".into())
         }
@@ -419,6 +453,28 @@ fn track_to_json(t: &Track) -> Value {
         "Art": t.cover,
         "art": t.cover,
     })
+}
+
+/// Перемешать треки в случайном порядке (in-place) без внешних зависимостей
+/// (xorshift32 + Фишер-Йетс, семя из системных часов).
+fn shuffle_tracks(tracks: &mut [Track]) {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let seed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0x9E3779B9);
+    let mut state = seed | 1;
+    // xorshift32
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        state
+    };
+    for i in (1..tracks.len()).rev() {
+        let j = (next() as usize) % (i + 1);
+        tracks.swap(i, j);
+    }
 }
 
 fn status(player: &Player) -> String {
