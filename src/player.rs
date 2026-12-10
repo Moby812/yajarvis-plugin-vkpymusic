@@ -32,6 +32,8 @@ pub struct Now {
 
 pub struct Player {
     now: Mutex<Now>,
+    /// Текущий трек (для перемотки). None — ничего не играет/не выбрано.
+    current: Mutex<Option<Track>>,
     /// Флаг остановки для фонового потока (true = остановить при первой возможности).
     stopped: Arc<AtomicBool>,
     /// PID процесса aplay (для SIGSTOP/SIGCONT).
@@ -49,6 +51,7 @@ impl Player {
     pub fn new() -> Arc<Player> {
         Arc::new(Player {
             now: Mutex::new(Now::default()),
+            current: Mutex::new(None),
             stopped: Arc::new(AtomicBool::new(true)),
             aplay_pid: AtomicU32::new(0),
             paused: AtomicBool::new(false),
@@ -63,7 +66,13 @@ impl Player {
 
     /// Сыграть трек в фоне. Останавливает предыдущий. Возвращается сразу.
     pub fn play(self: &Arc<Self>, track: Track) {
+        self.play_at(track, 0.0);
+    }
+
+    /// Сыграть трек с заданной позиции (секунды). Используется и для play, и для seek.
+    fn play_at(self: &Arc<Self>, track: Track, offset_secs: f64) {
         self.stop();
+        *self.current.lock().unwrap() = Some(track.clone());
         let gen_id = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         *self.now.lock().unwrap() = Now {
             id: track.id.clone(),
@@ -74,7 +83,10 @@ impl Player {
             playing: true,
             paused: false,
         };
-        *self.started_at.lock().unwrap() = Some(Instant::now());
+        // Позиция должна сразу показывать offset, поэтому стартуем «в прошлом».
+        let offset = offset_secs.max(0.0);
+        *self.started_at.lock().unwrap() =
+            Some(Instant::now() - std::time::Duration::from_secs_f64(offset));
         self.stopped.store(false, Ordering::SeqCst);
         self.paused.store(false, Ordering::SeqCst);
 
@@ -83,11 +95,25 @@ impl Player {
             .name("vk-play".into())
             .stack_size(512 * 1024)
             .spawn(move || {
-                if let Err(e) = Arc::clone(&me).stream(&track.url, gen_id) {
+                if let Err(e) = Arc::clone(&me).stream(&track, gen_id, offset) {
                     eprintln!("vkpymusic: воспроизведение: {e}");
                 }
             })
             .expect("поток воспроизведения");
+    }
+
+    /// Перемотать текущий трек на позицию (секунды). false — играть нечего.
+    pub fn seek(self: &Arc<Self>, secs: f64) -> bool {
+        let track = self.current.lock().unwrap().clone();
+        match track {
+            Some(t) => {
+                let dur = t.duration as f64;
+                let target = if dur > 0.0 { secs.max(0.0).min(dur) } else { secs.max(0.0) };
+                self.play_at(t, target);
+                true
+            }
+            None => false,
+        }
     }
 
     /// Текущая позиция в секундах. После паузы придерживаем значение,
@@ -165,13 +191,14 @@ impl Player {
     }
 
     /// Скачать, декодировать и вывести mp3 в aplay (фоновый поток).
-    fn stream(self: Arc<Self>, url: &str, gen_id: u32) -> Result<(), String> {
+    /// `offset_secs` — с какой позиции начать (перемотка).
+    fn stream(self: Arc<Self>, track: Track, gen_id: u32, offset_secs: f64) -> Result<(), String> {
         let stopped = self.stopped.clone();
 
         // 1. Скачиваем mp3 через curl-impersonate: VK-CDN отвергает обычный ureq
         // (не-MP3 ответ или отказ), из-за чего декодирование падало. Учитываем
         // возможный лимит на размер, как раньше (50 МБ).
-        let full = crate::curl::get_bytes(url)?;
+        let full = crate::curl::get_bytes(&track.url)?;
         let mut body = full;
         if body.len() > MAX_BODY as usize {
             body.truncate(MAX_BODY as usize);
@@ -182,8 +209,8 @@ impl Player {
 
         // 2. Декодируем в моно PCM s16. Если это HLS (m3u8) — скачиваем сегменты,
         // демуксуем MPEG-TS и декодируем mp3 или AAC. Иначе — прямой mp3.
-        let (acc, sample_rate) = if url.contains("m3u8") || body.starts_with(b"#EXTM3U") {
-            decode_hls(url, &body)?
+        let (acc, sample_rate) = if track.url.contains("m3u8") || body.starts_with(b"#EXTM3U") {
+            decode_hls(&track.url, &body)?
         } else {
             decode_mp3(&body)?
         };
@@ -198,9 +225,12 @@ impl Player {
         // 4. Ресемплим и пишем кусками. Число выходных сэмплов зависит от
         // соотношения частот: при апсемплинге (44.1 кГц → 48 кГц) их больше,
         // чем входных. Считаем по формуле, иначе хвост трека обрезался.
+        // При перемотке пропускаем начало: стартуем с выходного сэмпла,
+        // соответствующего позиции offset_secs.
         let mut w = BufWriter::new(stdin);
         let out_total = acc.len() as u64 * OUT_RATE as u64 / sample_rate as u64;
-        let mut i = 0u64;
+        let start_out = (offset_secs.max(0.0) * OUT_RATE as f64) as u64;
+        let mut i = start_out;
         let mut out_buf = Vec::with_capacity(8192);
         while i < out_total {
             let src = i * sample_rate as u64 / OUT_RATE as u64;
