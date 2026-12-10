@@ -355,9 +355,21 @@ fn handle_music(
             player.stop();
             Ok(json!({"value": true, "state": remote(player)}))
         }
-        "next" => {
+        "next" | "related" => {
+            // `next` — кнопка веб-панели; `related` — голосовая команда
+            // «следующий»/«дальше»/«переключи», которую ядро шлёт как op `related`
+            // (music.rs). Обе — переключение на следующий трек очереди.
             if player.next() {
-                Ok(json!({"value": true, "state": remote(player)}))
+                // Для `related` ядро строит ответ через format_related_reply,
+                // читая `title` трека из value, поэтому отдаём сам трек.
+                let track = player.current_track();
+                match track {
+                    Some(t) => Ok(json!({
+                        "value": track_to_json(&t),
+                        "state": remote(player),
+                    })),
+                    None => Ok(json!({"value": true, "state": remote(player)})),
+                }
             } else {
                 Err("Очередь пуста.".into())
             }
@@ -435,7 +447,7 @@ fn handle_music(
             }
         }
         "enqueue" | "prev" | "repeat"
-        | "play_playlist" | "play_id" | "related" | "propose" | "respond" | "unqueue" => {
+        | "play_playlist" | "play_id" | "propose" | "respond" | "unqueue" => {
             Err("неизвестная команда".into())
         }
         _ => Err(format!("неизвестная команда: {}", op)),
