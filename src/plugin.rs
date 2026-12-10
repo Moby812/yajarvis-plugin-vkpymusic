@@ -261,6 +261,13 @@ fn remote(player: &Player) -> Value {
 /// Снапшот для веб-панели (op "snapshot").
 fn snapshot(player: &Player) -> Value {
     let n = player.status();
+    // Следующие треки очереди (для веб-панели и can_next).
+    let next: Vec<Value> = player
+        .queue_preview(20)
+        .into_iter()
+        .map(track_to_json)
+        .collect();
+    let queue_len = player.queue_len();
     json!({
         "source": "vk",
         "source_name": "ВКонтакте",
@@ -274,9 +281,9 @@ fn snapshot(player: &Player) -> Value {
         },
         "pos": player.pos(),
         "dur": n.duration as f64,
-        "next": [],
-        "queue": 0,
-        "can_next": false,
+        "next": next,
+        "queue": queue_len,
+        "can_next": queue_len > 0,
         "can_like": true,
         "liked": false,
         "repeat": false,
@@ -306,10 +313,18 @@ fn handle_music(
                 return Err(msg);
             }
             let t = current_token(token, data_dir);
-            let tracks = vk::search(&t, query, 1).map_err(|e| e.to_string())?;
-            match tracks.into_iter().next() {
+            // Собираем очередь популярных треков артиста (если запрос — это артист)
+            // либо очередь по запросу. Играем первый, остальные — в очередь.
+            let queue = vk::popular_tracks(&t, query, 50, 44).map_err(|e| e.to_string())?;
+            let mut queue = queue.into_iter();
+            match queue.next() {
                 Some(track) => {
-                    player.play(track.clone());
+                    let rest: Vec<_> = queue.collect();
+                    if rest.is_empty() {
+                        player.play(track.clone());
+                    } else {
+                        player.play_queue(track.clone(), rest);
+                    }
                     Ok(json!({
                         "value": track_to_json(&track),
                         "state": remote(player),
@@ -327,8 +342,16 @@ fn handle_music(
             Ok(json!({"value": true, "state": remote(player)}))
         }
         "stop" => {
+            player.clear_queue();
             player.stop();
             Ok(json!({"value": true, "state": remote(player)}))
+        }
+        "next" => {
+            if player.next() {
+                Ok(json!({"value": true, "state": remote(player)}))
+            } else {
+                Err("Очередь пуста.".into())
+            }
         }
         "state" => Ok(json!({"state": remote(player)})),
         "snapshot" => Ok(json!({"value": snapshot(player)})),
@@ -349,7 +372,7 @@ fn handle_music(
                 None => Err("Не указана позиция для перемотки.".into()),
             }
         }
-        "enqueue" | "next" | "prev" | "repeat" | "like" | "play_liked"
+        "enqueue" | "prev" | "repeat" | "like" | "play_liked"
         | "play_playlist" | "play_id" | "related" | "propose" | "respond" | "unqueue" => {
             Err("неизвестная команда".into())
         }

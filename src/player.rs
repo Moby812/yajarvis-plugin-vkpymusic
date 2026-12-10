@@ -5,7 +5,7 @@
 //! Пауза/возобновление — через SIGSTOP/SIGCONT к процессу aplay.
 
 use minimp3::{Decoder, Frame as Mp3Frame};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -55,6 +55,9 @@ pub struct Player {
     /// Кеш декодированного аудио по id трека: повторные play/seek не качают и
     /// не декодируют трек заново — убирает паузу при перемотке.
     cache: Mutex<HashMap<String, Arc<Decoded>>>,
+    /// Очередь следующих треков (для «включи артиста» — популярные треки).
+    /// Пустая — одиночное воспроизведение.
+    queue: Mutex<VecDeque<Track>>,
 }
 
 impl Player {
@@ -67,6 +70,7 @@ impl Player {
             started_at: Mutex::new(None),
             generation: AtomicU32::new(0),
             cache: Mutex::new(HashMap::new()),
+            queue: Mutex::new(VecDeque::new()),
         })
     }
 
@@ -123,6 +127,43 @@ impl Player {
             }
             None => false,
         }
+    }
+
+    /// Играть очередь треков: первый сразу, остальные — в очередь.
+    /// `first` — первый трек, `rest` — последующие (например, популярное артиста).
+    pub fn play_queue(self: &Arc<Self>, first: Track, rest: Vec<Track>) {
+        *self.queue.lock().unwrap() = rest.into();
+        self.play_at(first, 0.0);
+    }
+
+    /// Включить следующий трек из очереди. false — очередь пуста/не играем.
+    pub fn next(self: &Arc<Self>) -> bool {
+        let next = self.queue.lock().unwrap().pop_front();
+        match next {
+            Some(t) => {
+                self.play_at(t, 0.0);
+                true
+            }
+            None => {
+                // Очередь пуста — если играет что-то, доигрываем; ничего не переключаем.
+                false
+            }
+        }
+    }
+
+    /// Число треков в очереди после текущего.
+    pub fn queue_len(&self) -> usize {
+        self.queue.lock().unwrap().len()
+    }
+
+    /// Следующие треки очереди (для snapshot).
+    pub fn queue_preview(&self, limit: usize) -> Vec<Track> {
+        self.queue.lock().unwrap().iter().take(limit).cloned().collect()
+    }
+
+    /// Очистить очередь (при остановке/смене воспроизведения).
+    pub fn clear_queue(&self) {
+        self.queue.lock().unwrap().clear();
     }
 
     /// Текущая позиция в секундах. После паузы придерживаем значение,
@@ -241,13 +282,7 @@ impl Player {
         let _ = child.kill();
         let _ = child.wait();
 
-        if self.generation.load(Ordering::SeqCst) == gen_id {
-            self.paused.store(false, Ordering::SeqCst);
-            *self.started_at.lock().unwrap() = None;
-            let mut n = self.now.lock().unwrap();
-            n.playing = false;
-            n.paused = false;
-        }
+        self.finish_track(gen_id);
         Ok(())
     }
 
@@ -316,14 +351,29 @@ impl Player {
         let _ = child.kill();
         let _ = child.wait();
 
-        if self.generation.load(Ordering::SeqCst) == gen_id {
-            self.paused.store(false, Ordering::SeqCst);
-            *self.started_at.lock().unwrap() = None;
-            let mut n = self.now.lock().unwrap();
-            n.playing = false;
-            n.paused = false;
-        }
+        self.finish_track(gen_id);
         Ok(())
+    }
+
+    /// По завершении трека: если в очереди есть следующий — играем его,
+    /// иначе сбрасываем состояние плеера. Сбрасываем/переключаем только если
+    /// поколение актуально (не остановка и не новый трек).
+    fn finish_track(self: &Arc<Self>, gen_id: u32) {
+        if self.generation.load(Ordering::SeqCst) != gen_id {
+            return;
+        }
+        // Есть следующий в очереди — включаем его и выходим (состояние обновится
+        // из нового play_at; текущий трек уже доиграл).
+        let next = self.queue.lock().unwrap().pop_front();
+        if let Some(t) = next {
+            self.play_at(t, 0.0);
+            return;
+        }
+        self.paused.store(false, Ordering::SeqCst);
+        *self.started_at.lock().unwrap() = None;
+        let mut n = self.now.lock().unwrap();
+        n.playing = false;
+        n.paused = false;
     }
 
     /// Декодировать трек, используя кеш по id. Если трек уже декодирован —

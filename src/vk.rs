@@ -2,6 +2,7 @@
 //! Повторяет вызовы Python-библиотеки vkpymusic (VkMobileClient-параметры).
 
 use serde_json::{Map, Value};
+use std::collections::HashSet;
 
 const BASE: &str = "https://api.vk.com/method/";
 const V: &str = "5.131";
@@ -213,6 +214,56 @@ pub fn format_tracks(tracks: &[Track], limit: usize) -> String {
         out.push(format!("{}. {} - {}", i + 1, t.artist, t.title));
     }
     out.join("; ")
+}
+
+/// Собрать очередь популярных треков по запросу (обычно — название артиста).
+/// Ищет `count` треков, оставляет те, чей исполнитель содержит `query` (как
+/// подстроку, регистронезависимо), убирает дубликаты по id и возвращает до
+/// `limit` уникальных треков — это и есть очередь «популярное исполнителя».
+pub fn popular_tracks(
+    token: &str,
+    query: &str,
+    count: u32,
+    limit: usize,
+) -> Result<Vec<Track>, VkError> {
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    // Ищем с запасом, чтобы после фильтрации по исполнителю и дедупликации
+    // осталось достаточно треков.
+    let resp = api_get(
+        token,
+        "audio.search",
+        &[
+            ("q", query.to_string()),
+            ("count", count.to_string()),
+            ("offset", "0".into()),
+            ("sort", "0".into()),
+            ("autocomplete", "1".into()),
+        ],
+    )?;
+    let items = resp
+        .get("items")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let q = query.to_lowercase();
+    let mut seen = HashSet::new();
+    let mut out: Vec<Track> = Vec::new();
+    for v in items.iter().filter_map(track_from) {
+        if out.len() >= limit {
+            break;
+        }
+        // Отсекаем треки других исполнителей (в выдаче бывает микс).
+        if !v.artist.to_lowercase().contains(&q) {
+            continue;
+        }
+        if !seen.insert(v.id.clone()) {
+            continue;
+        }
+        out.push(v);
+    }
+    Ok(out)
 }
 
 /// Собрать настройки токена из мапы настроек.
