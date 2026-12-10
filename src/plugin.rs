@@ -415,7 +415,10 @@ fn handle_music(
         "play_liked" => {
             // Контракт ядра: args = {"shuffle": bool, "queue": bool}.
             // Берём «Мои аудиозаписи» (лайкнутые через audio.add), перемешиваем
-            // и собираем полную очередь. `shuffle` — перемешивать ли порядок.
+            // и собираем полную очередь. «Понравившиеся» всегда играем в
+            // случайном порядке, поэтому перемешиваем независимо от флага
+            // shuffle, который ядро передаёт (true только если явно попросили
+            // «вперемешку»).
             let msg = ensure_token(creds, token, data_dir);
             if !msg.is_empty() {
                 return Err(msg);
@@ -425,8 +428,7 @@ fn handle_music(
             if tracks.is_empty() {
                 return Err("В понравившихся пока нет треков.".into());
             }
-            let shuffle = args.get("shuffle").and_then(Value::as_bool).unwrap_or(true);
-            if shuffle && tracks.len() > 1 {
+            if tracks.len() > 1 {
                 shuffle_tracks(&mut tracks);
             }
             let mut queue = tracks.into_iter();
