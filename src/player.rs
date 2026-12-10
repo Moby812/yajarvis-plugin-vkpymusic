@@ -5,6 +5,7 @@
 //! Пауза/возобновление — через SIGSTOP/SIGCONT к процессу aplay.
 
 use minimp3::{Decoder, Frame as Mp3Frame};
+use std::collections::HashMap;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -17,6 +18,14 @@ use crate::vk::Track;
 /// Частота вывода (48 кГц, как у ядра OUT_RATE).
 const OUT_RATE: usize = 48000;
 const MAX_BODY: u64 = 50 * 1024 * 1024;
+/// Максимум треков в кеше декодированного аудио (страховка от роста памяти).
+const CACHE_MAX: usize = 20;
+
+/// Декодированное аудио трека: моно PCM s16 и его частота дискретизации.
+struct Decoded {
+    pcm: Vec<i16>,
+    sample_rate: usize,
+}
 
 /// Состояние плеера, видимое из обработчика запросов.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -43,6 +52,9 @@ pub struct Player {
     /// сбрасывает состояние только если поколение актуально — иначе старый поток
     /// обнулил бы состояние нового трека.
     generation: AtomicU32,
+    /// Кеш декодированного аудио по id трека: повторные play/seek не качают и
+    /// не декодируют трек заново — убирает паузу при перемотке.
+    cache: Mutex<HashMap<String, Arc<Decoded>>>,
 }
 
 impl Player {
@@ -54,6 +66,7 @@ impl Player {
             paused: AtomicBool::new(false),
             started_at: Mutex::new(None),
             generation: AtomicU32::new(0),
+            cache: Mutex::new(HashMap::new()),
         })
     }
 
@@ -197,28 +210,14 @@ impl Player {
     fn stream(self: Arc<Self>, track: Track, gen_id: u32, offset_secs: f64) -> Result<(), String> {
         let current = || self.generation.load(Ordering::SeqCst) != gen_id;
 
-        // 1. Скачиваем mp3 через curl-impersonate: VK-CDN отвергает обычный ureq
-        // (не-MP3 ответ или отказ), из-за чего декодирование падало. Учитываем
-        // возможный лимит на размер, как раньше (50 МБ).
-        let full = crate::curl::get_bytes(&track.url)?;
-        let mut body = full;
-        if body.len() > MAX_BODY as usize {
-            body.truncate(MAX_BODY as usize);
-        }
+        // 1. Декодируем (берём из кеша, если трек уже играл — тогда перемотка
+        // не качает и не декодирует заново, а сразу пишет звук).
+        let decoded = self.decode_cached(&track)?;
         if current() {
             return Ok(());
         }
-
-        // 2. Декодируем в моно PCM s16. Если это HLS (m3u8) — скачиваем сегменты,
-        // демуксуем MPEG-TS и декодируем mp3 или AAC. Иначе — прямой mp3.
-        let (acc, sample_rate) = if track.url.contains("m3u8") || body.starts_with(b"#EXTM3U") {
-            decode_hls(&track.url, &body)?
-        } else {
-            decode_mp3(&body)?
-        };
-        if current() {
-            return Ok(());
-        }
+        let acc = &decoded.pcm;
+        let sample_rate = decoded.sample_rate;
 
         // 3. Запускаем aplay. PID не делим между потоками: каждый поток управляет
         // своим дочерним aplay (пауза/стоп — только актуальный поток).
@@ -278,6 +277,40 @@ impl Player {
             n.paused = false;
         }
         Ok(())
+    }
+
+    /// Декодировать трек, используя кеш по id. Если трек уже декодирован —
+    /// возвращаем из кеша без повторной загрузки и декодирования.
+    fn decode_cached(self: &Arc<Self>, track: &Track) -> Result<Arc<Decoded>, String> {
+        if let Some(d) = self.cache.lock().unwrap().get(&track.id) {
+            return Ok(Arc::clone(d));
+        }
+
+        // 1. Скачиваем mp3 через curl-impersonate: VK-CDN отвергает обычный ureq
+        // (не-MP3 ответ или отказ), из-за чего декодирование падало. Учитываем
+        // возможный лимит на размер, как раньше (50 МБ).
+        let full = crate::curl::get_bytes(&track.url)?;
+        let mut body = full;
+        if body.len() > MAX_BODY as usize {
+            body.truncate(MAX_BODY as usize);
+        }
+
+        // 2. Декодируем в моно PCM s16. Если это HLS (m3u8) — скачиваем сегменты,
+        // демуксуем MPEG-TS и декодируем mp3 или AAC. Иначе — прямой mp3.
+        let (pcm, sample_rate) = if track.url.contains("m3u8") || body.starts_with(b"#EXTM3U") {
+            decode_hls(&track.url, &body)?
+        } else {
+            decode_mp3(&body)?
+        };
+
+        // Кладём в кеш (с ограничением размера — вытесняем старые).
+        let mut cache = self.cache.lock().unwrap();
+        if cache.len() >= CACHE_MAX && !cache.contains_key(&track.id) {
+            cache.clear();
+        }
+        let decoded = Arc::new(Decoded { pcm, sample_rate });
+        cache.insert(track.id.clone(), Arc::clone(&decoded));
+        Ok(decoded)
     }
 }
 
