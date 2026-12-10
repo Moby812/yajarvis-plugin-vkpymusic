@@ -267,21 +267,48 @@ pub fn play_result(
         .unwrap_or_default();
     let q = query.to_lowercase();
 
+    // Определяем, конкретная ли это песня. Запрос — конкретный трек, если
+    // название какой-то песни целиком содержится в запросе (например, запрос
+    // «Кино Кукушка», трек «Кукушка»), и при этом запрос НЕ совпадает с
+    // исполнителем. Иначе считаем запрос артистом/группой и собираем очередь.
+    // (Простая проверка `title.contains(q)` ложно срабатывает для артистов:
+    // по запросу «кино» VK возвращает посторонний трек со словом «кино» в
+    // названии, из-за чего очередь не собиралась.)
+    // Запрос считается именем артиста/группы, если какой-то исполнитель в
+    // выдаче равен запросу целиком (сравнение по нормализованной строке).
+    // Например, «кино» == artist «Кино», «The Prodigy» == artist «The Prodigy».
+    // Для «Кино Кукушка» artist «Кино» != запрос «кино кукушка» (это трек,
+    // а не просто имя артиста), поэтому очередь не собираем.
+    let mut artist_is_query = false;
+    let mut has_song = false;
+    for v in items.iter().filter_map(track_from) {
+        let artist = v.artist.trim().to_lowercase();
+        let title = v.title.to_lowercase();
+        if !artist.is_empty() && artist == q {
+            artist_is_query = true;
+        }
+        // Название трека целиком встречается в запросе; длина >= 3, чтобы не
+        // ловить ложные совпадения вроде односимвольного «кино».
+        if title.len() >= 3 && q.contains(&title) {
+            has_song = true;
+        }
+    }
+    // Конкретный трек: запрос содержит название песни и НЕ является просто
+    // именем артиста. Для «Кино Кукушка» → has_song=true (title «кукушка» в
+    // запросе), artist_is_query=false («кино» != «кино кукушка») → specific=true.
+    // Для «Кино» → artist_is_query=true → specific=false (собираем очередь).
+    let specific = has_song && !artist_is_query;
+
     // Первый проход — треки, чей исполнитель ИЛИ название содержит запрос.
     // В `seen` записываем только совпавшие треки, чтобы fallback мог добавить
     // остальные (иначе после первого прохода все id уже в `seen`, и fallback
     // не сможет ничего дописать).
     let mut matched: Vec<Track> = Vec::new();
     let mut seen = HashSet::new();
-    let mut specific = false;
     for v in items.iter().filter_map(track_from) {
         let artist = v.artist.to_lowercase();
         let title = v.title.to_lowercase();
         if (artist.contains(&q) || title.contains(&q)) && seen.insert(v.id.clone()) {
-            // Совпало именно название трека — это конкретная песня.
-            if title.contains(&q) {
-                specific = true;
-            }
             matched.push(v);
             if matched.len() >= limit {
                 break;
