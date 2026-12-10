@@ -397,6 +397,8 @@ fn track_to_json(t: &Track) -> Value {
         "Author": t.artist,
         "Url": t.url,
         "cover": t.cover,
+        "Art": t.cover,
+        "art": t.cover,
     })
 }
 
