@@ -292,7 +292,7 @@ fn snapshot(player: &Player) -> Value {
         "queue": queue_len,
         "can_next": queue_len > 0,
         "can_like": true,
-        "liked": false,
+        "liked": n.liked,
         "repeat": false,
         "cover": n.cover.clone(),
         "link": n.cover.clone(),
@@ -381,7 +381,26 @@ fn handle_music(
                 None => Err("Не указана позиция для перемотки.".into()),
             }
         }
-        "enqueue" | "prev" | "repeat" | "like" | "play_liked"
+        "like" => {
+            // Контракт ядра: args = {"liked": <bool>} — поставить/убрать лайк.
+            let liked = args.get("liked").and_then(Value::as_bool).unwrap_or(true);
+            let msg = ensure_token(creds, token, data_dir);
+            if !msg.is_empty() {
+                return Err(msg);
+            }
+            let t = current_token(token, data_dir);
+            let track = player
+                .current_track()
+                .ok_or_else(|| "Сейчас ничего не играет.".to_string())?;
+            let new_liked = vk::set_like(&t, &track, liked).map_err(|e| e.to_string())?;
+            player.set_liked(new_liked);
+            Ok(json!({
+                "value": true,
+                "liked": new_liked,
+                "state": remote(player),
+            }))
+        }
+        "enqueue" | "prev" | "repeat" | "play_liked"
         | "play_playlist" | "play_id" | "related" | "propose" | "respond" | "unqueue" => {
             Err("неизвестная команда".into())
         }

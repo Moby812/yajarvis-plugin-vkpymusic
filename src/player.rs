@@ -37,6 +37,8 @@ pub struct Now {
     pub cover: String,
     pub playing: bool,
     pub paused: bool,
+    /// Поставлен ли лайк текущему треку.
+    pub liked: bool,
 }
 
 pub struct Player {
@@ -85,6 +87,16 @@ impl Player {
         self.now.lock().unwrap().clone()
     }
 
+    /// Текущий трек (клонируется) или None, если ничего не играет/не выбрано.
+    pub fn current_track(&self) -> Option<Track> {
+        self.current.lock().unwrap().clone()
+    }
+
+    /// Обновить состояние лайка текущего трека.
+    pub fn set_liked(&self, liked: bool) {
+        self.now.lock().unwrap().liked = liked;
+    }
+
     /// Сыграть трек в фоне. Останавливает предыдущий. Возвращается сразу.
     pub fn play(self: &Arc<Self>, track: Track) {
         self.play_at(track, 0.0);
@@ -103,6 +115,7 @@ impl Player {
             cover: track.cover.clone(),
             playing: true,
             paused: false,
+            liked: false,
         };
         // Позиция должна сразу показывать offset, поэтому стартуем «в прошлом».
         let offset = offset_secs.max(0.0);

@@ -16,6 +16,10 @@ pub struct Track {
     pub duration: u64,
     /// URL обложки трека (пустая строка, если недоступна).
     pub cover: String,
+    /// Владелец трека (VK `owner_id`), нужен для лайков/сохранения.
+    pub owner_id: i64,
+    /// ID аудиозаписи (VK `id`), нужен для лайков/сохранения.
+    pub audio_id: i64,
 }
 
 /// Ошибка VK API, чтобы вернуть понятный ответ модели.
@@ -155,13 +159,15 @@ fn track_from(v: &Value) -> Option<Track> {
     if title.is_empty() || url.is_empty() {
         return None;
     }
-    // У VK-трека нет стабильного числового id в audio.search; генерируем его из
-    // owner_id и id, если доступны, иначе из title+artist (уникальный ключ).
-    let id = v
-        .get("id")
-        .and_then(Value::as_u64)
-        .map(|i| i.to_string())
-        .unwrap_or_else(|| format!("{}|{}", artist, title));
+    // Извлекаем реальный VK-идентификатор трека (если есть): owner_id и id.
+    let owner_id = v.get("owner_id").and_then(Value::as_i64).unwrap_or(0);
+    let audio_id = v.get("id").and_then(Value::as_i64).unwrap_or(0);
+    // Если числового id нет, генерируем стабильный ключ из title+artist.
+    let id = if audio_id != 0 {
+        audio_id.to_string()
+    } else {
+        format!("{}|{}", artist, title)
+    };
     // Обложка трека: VK отдаёт её в альбоме (`album.thumb.photo_...`) либо в
     // списке `track_covers`. Забираем наибольшую доступную версию.
     let cover = v
@@ -183,7 +189,61 @@ fn track_from(v: &Value) -> Option<Track> {
         url,
         duration: v.get("duration").and_then(Value::as_u64).unwrap_or(0),
         cover,
+        owner_id,
+        audio_id,
     })
+}
+
+/// Поставить или убрать лайк треку через VK API.
+///
+/// Используем оба механизма сразу:
+/// - `likes.add` / `likes.delete` (`type=audio`) — собственно лайк;
+/// - `audio.add` — добавление в «Мои аудиозаписи» (для него нужен доступ к
+///   аудио в токене). `audio.add` можно вызвать только при лайке; при снятии
+///   лайка его не трогаем (VK не удаляет из «Моих аудиозаписей» по `likes.delete`).
+///
+/// Возвращает новое состояние лайка (`true` — лайк стоит) и сообщение.
+pub fn set_like(token: &str, track: &Track, liked: bool) -> Result<bool, VkError> {
+    if track.owner_id == 0 || track.audio_id == 0 {
+        return Err(VkError(
+            "У трека нет идентификатора VK, поставить лайк нельзя.".into(),
+        ));
+    }
+    let owner = track.owner_id.to_string();
+    let item = track.audio_id.to_string();
+    if liked {
+        // 1) Лайк.
+        let _ = api_get(
+            token,
+            "likes.add",
+            &[
+                ("type", "audio".to_string()),
+                ("owner_id", owner.clone()),
+                ("item_id", item.clone()),
+            ],
+        )?;
+        // 2) Сохранение в «Мои аудиозаписи» — игнорируем ошибку, если нет прав.
+        let _ = api_get(
+            token,
+            "audio.add",
+            &[
+                ("audio_id", item.clone()),
+                ("owner_id", owner.clone()),
+            ],
+        );
+        Ok(true)
+    } else {
+        let _ = api_get(
+            token,
+            "likes.delete",
+            &[
+                ("type", "audio".to_string()),
+                ("owner_id", owner),
+                ("item_id", item),
+            ],
+        )?;
+        Ok(false)
+    }
 }
 
 /// Выбрать наибольший из вариантов обложки `photo_<размер>` (чем больше ключ, тем больше фото).
