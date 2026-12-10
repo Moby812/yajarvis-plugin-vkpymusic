@@ -210,17 +210,18 @@ impl Player {
     fn stream(self: Arc<Self>, track: Track, gen_id: u32, offset_secs: f64) -> Result<(), String> {
         let current = || self.generation.load(Ordering::SeqCst) != gen_id;
 
-        // 1. Декодируем (берём из кеша, если трек уже играл — тогда перемотка
-        // не качает и не декодирует заново, а сразу пишет звук).
+        // HLS-треки играем потоково: звук начинается после первого сегмента,
+        // остальные докачиваются на ходу (без 10-сек паузы на полную загрузку).
+        if track.url.contains("m3u8") || track.url.contains("hls") {
+            return self.stream_hls(&track.url, gen_id, offset_secs);
+        }
+
+        // Обычный mp3: декодируем целиком (с кешем по id) и пишем.
         let decoded = self.decode_cached(&track)?;
         if current() {
             return Ok(());
         }
-        let acc = &decoded.pcm;
-        let sample_rate = decoded.sample_rate;
 
-        // 3. Запускаем aplay. PID не делим между потоками: каждый поток управляет
-        // своим дочерним aplay (пауза/стоп — только актуальный поток).
         let (mut child, stdin) = spawn_aplay()?;
         if current() {
             let _ = child.kill();
@@ -229,46 +230,92 @@ impl Player {
         }
         self.aplay_pid.store(child.id(), Ordering::SeqCst);
 
-        // 4. Ресемплим и пишем кусками. Число выходных сэмплов зависит от
-        // соотношения частот: при апсемплинге (44.1 кГц → 48 кГц) их больше,
-        // чем входных. Считаем по формуле, иначе хвост трека обрезался.
-        // При перемотке пропускаем начало: стартуем с выходного сэмпла,
-        // соответствующего позиции offset_secs.
         let mut w = BufWriter::new(stdin);
-        let out_total = acc.len() as u64 * OUT_RATE as u64 / sample_rate as u64;
-        let start_out = (offset_secs.max(0.0) * OUT_RATE as f64) as u64;
-        let mut i = start_out;
-        let mut out_buf = Vec::with_capacity(8192);
-        while i < out_total {
-            let src = i * sample_rate as u64 / OUT_RATE as u64;
-            let s = acc[src.min(acc.len() as u64 - 1) as usize];
-            out_buf.extend_from_slice(&s.to_le_bytes());
-            if out_buf.len() >= 8192 {
-                if w.write_all(&out_buf).is_err() {
-                    break;
-                }
-                out_buf.clear();
-            }
-            i += 1;
-            if current() {
-                break;
-            }
-        }
-        if !out_buf.is_empty() {
-            let _ = w.write_all(&out_buf);
-        }
+        write_pcm(&mut w, &decoded.pcm, decoded.sample_rate, offset_secs, &current)
+            .map_err(|e| format!("запись в aplay: {e}"))?;
         drop(w);
-        // Убираем PID только если это всё ещё актуальный поток (иначе можно
-        // обнулить PID нового потока).
+
         if self.generation.load(Ordering::SeqCst) == gen_id {
             self.aplay_pid.store(0, Ordering::SeqCst);
         }
         let _ = child.kill();
         let _ = child.wait();
 
-        // По окончании (или остановке) трека сбрасываем состояние плеера.
-        // Сбрасываем только если наше поколение ещё актуально — иначе это поток
-        // старого трека, а новый уже играет/управляется отдельно.
+        if self.generation.load(Ordering::SeqCst) == gen_id {
+            self.paused.store(false, Ordering::SeqCst);
+            *self.started_at.lock().unwrap() = None;
+            let mut n = self.now.lock().unwrap();
+            n.playing = false;
+            n.paused = false;
+        }
+        Ok(())
+    }
+
+    /// Потоковое воспроизведение HLS по сегментам (~5 сек). Скачиваем плейлист,
+    /// декодируем первый (или перемотанный) сегмент и сразу пишем звук в aplay,
+    /// остальные сегменты докачиваем на ходу. Перемотка = пропуск сегментов.
+    fn stream_hls(
+        self: Arc<Self>,
+        url: &str,
+        gen_id: u32,
+        offset_secs: f64,
+    ) -> Result<(), String> {
+        let current = || self.generation.load(Ordering::SeqCst) != gen_id;
+
+        let pl_text = crate::curl::get_text(url)?;
+        if current() {
+            return Ok(());
+        }
+        let pl = crate::hls::parse_hls(url, pl_text.as_bytes())?;
+        let seg_dur = pl.segment_duration();
+        let total = pl.segment_count();
+        if total == 0 {
+            return Err("в HLS-плейлисте нет сегментов".into());
+        }
+        let offset = offset_secs.max(0.0);
+        let start_seg = ((offset / seg_dur) as usize).min(total - 1);
+        // Сколько секунд пропустить внутри первого сегмента.
+        let skip_in_first = offset - start_seg as f64 * seg_dur;
+
+        let (mut child, stdin) = spawn_aplay()?;
+        if current() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(());
+        }
+        self.aplay_pid.store(child.id(), Ordering::SeqCst);
+
+        let mut w = BufWriter::new(stdin);
+        let mut seg = start_seg;
+        while seg < total {
+            if current() {
+                break;
+            }
+            let ts = pl.load_segment(seg)?;
+            if current() {
+                break;
+            }
+            let (stype, audio) = crate::hls::demux_ts(&ts)?;
+            let (pcm, sample_rate) = if stype == crate::hls::STREAM_AAC {
+                decode_aac(&audio)?
+            } else {
+                decode_mp3(&audio)?
+            };
+            let start_secs = if seg == start_seg { skip_in_first } else { 0.0 };
+            if let Err(e) = write_pcm(&mut w, &pcm, sample_rate, start_secs, &current) {
+                eprintln!("vkpymusic: запись в aplay: {e}");
+                break;
+            }
+            seg += 1;
+        }
+        drop(w);
+
+        if self.generation.load(Ordering::SeqCst) == gen_id {
+            self.aplay_pid.store(0, Ordering::SeqCst);
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+
         if self.generation.load(Ordering::SeqCst) == gen_id {
             self.paused.store(false, Ordering::SeqCst);
             *self.started_at.lock().unwrap() = None;
@@ -312,6 +359,41 @@ impl Player {
         cache.insert(track.id.clone(), Arc::clone(&decoded));
         Ok(decoded)
     }
+}
+
+/// Ресемплировать моно PCM s16 до OUT_RATE и записать в aplay. `start_secs` —
+/// с какой позиции начать (перемотка). `cancel` — проверка отмены (поколение).
+fn write_pcm<W: Write>(
+    w: &mut W,
+    acc: &[i16],
+    sample_rate: usize,
+    start_secs: f64,
+    cancel: &dyn Fn() -> bool,
+) -> std::io::Result<()> {
+    // Число выходных сэмплов зависит от соотношения частот: при апсемплинге
+    // (44.1 кГц → 48 кГц) их больше, чем входных. Считаем по формуле, иначе
+    // хвост трека обрезался.
+    let out_total = acc.len() as u64 * OUT_RATE as u64 / sample_rate as u64;
+    let start_out = (start_secs.max(0.0) * OUT_RATE as f64) as u64;
+    let mut i = start_out;
+    let mut out_buf = Vec::with_capacity(8192);
+    while i < out_total {
+        let src = i * sample_rate as u64 / OUT_RATE as u64;
+        let s = acc[src.min(acc.len() as u64 - 1) as usize];
+        out_buf.extend_from_slice(&s.to_le_bytes());
+        if out_buf.len() >= 8192 {
+            w.write_all(&out_buf)?;
+            out_buf.clear();
+        }
+        i += 1;
+        if cancel() {
+            break;
+        }
+    }
+    if !out_buf.is_empty() {
+        w.write_all(&out_buf)?;
+    }
+    Ok(())
 }
 
 #[cfg(unix)]

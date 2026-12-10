@@ -27,6 +27,55 @@ struct Playlist {
     /// Ключ AES-128 (если есть) и фиксированный IV из тега (иначе вычисляем).
     key: Option<(Vec<u8>, Option<[u8; 16]>)>,
     segments: Vec<String>,
+    /// Длительность сегмента в секундах (из EXTINF; 0 — неизвестна).
+    dur: f64,
+}
+
+/// Публичный плейлист для потокового воспроизведения по сегментам.
+pub struct HlsPlaylist {
+    inner: Playlist,
+}
+
+/// Разобрать плейлист и вернуть потоковый доступ к сегментам.
+pub fn parse_hls(playlist_url: &str, playlist: &[u8]) -> Result<HlsPlaylist, String> {
+    Ok(HlsPlaylist {
+        inner: parse_playlist(playlist_url, playlist, 0)?,
+    })
+}
+
+impl HlsPlaylist {
+    pub fn segment_count(&self) -> usize {
+        self.inner.segments.len()
+    }
+
+    /// Длительность одного сегмента в секундах (fallback 5 сек, если EXTINF нет).
+    pub fn segment_duration(&self) -> f64 {
+        if self.inner.dur > 0.0 {
+            self.inner.dur
+        } else {
+            5.0
+        }
+    }
+
+    /// Скачать и расшифровать i-й сегмент, вернуть MPEG-TS байты.
+    pub fn load_segment(&self, i: usize) -> Result<Vec<u8>, String> {
+        let seg = self
+            .inner
+            .segments
+            .get(i)
+            .ok_or("HLS: сегмент вне плейлиста".to_string())?;
+        let data = crate::curl::get_bytes(seg)?;
+        match &self.inner.key {
+            Some((key, fixed_iv)) => {
+                let iv = match fixed_iv {
+                    Some(iv) => *iv,
+                    None => seg_number_iv(i as u64),
+                };
+                decrypt_segment(&data, key, &iv)
+            }
+            None => Ok(data),
+        }
+    }
 }
 
 /// Полностью загрузить HLS: вернуть (stream_type, сырые байты аудио).
@@ -76,15 +125,28 @@ fn parse_playlist(url: &str, data: &[u8], depth: u32) -> Result<Playlist, String
     // Активный ключ (из последнего EXT-X-KEY), применяется ко всем следующим сегментам.
     let mut key: Option<(Vec<u8>, Option<[u8; 16]>)> = None;
     let mut segments: Vec<String> = Vec::new();
+    // Длительность сегмента (из первого EXTINF перед сегментом).
+    let mut pending_dur = 0.0f64;
+    let mut dur = 0.0f64;
 
     for line in lines {
         let l = line.trim();
-        if l.starts_with("#EXT-X-KEY:") {
+        if let Some(rest) = l.strip_prefix("#EXTINF:") {
+            // #EXTINF:<dur>[,<title>]
+            pending_dur = rest
+                .split(',')
+                .next()
+                .and_then(|d| d.trim().parse::<f64>().ok())
+                .unwrap_or(0.0);
+        } else if l.starts_with("#EXT-X-KEY:") {
             key = parse_key(&base, l);
         } else if l.starts_with('#') {
             continue;
         } else if !l.is_empty() {
             let seg_url = join_url(&base, l);
+            if dur == 0.0 {
+                dur = pending_dur;
+            }
             segments.push(seg_url);
         }
     }
@@ -92,7 +154,7 @@ fn parse_playlist(url: &str, data: &[u8], depth: u32) -> Result<Playlist, String
     if segments.is_empty() {
         return Err("в HLS-плейлисте нет сегментов".into());
     }
-    Ok(Playlist { key, segments })
+    Ok(Playlist { key, segments, dur })
 }
 
 /// IV по умолчанию = номер сегмента (media sequence), 16 байт big-endian.
@@ -196,7 +258,7 @@ fn decrypt_segment(data: &[u8], key: &[u8], iv: &[u8; 16]) -> Result<Vec<u8>, St
 }
 
 /// Демукс MPEG-TS: вернуть (stream_type, байты аудио одного PID).
-fn demux_ts(ts: &[u8]) -> Result<(u8, Vec<u8>), String> {
+pub fn demux_ts(ts: &[u8]) -> Result<(u8, Vec<u8>), String> {
     // 1. Ищем PMT PID из PAT (PID 0).
     let mut pmt_pid: Option<u16> = None;
     let mut chunk = ts.chunks_exact(TS_PACKET);
