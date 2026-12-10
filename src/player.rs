@@ -34,8 +34,6 @@ pub struct Player {
     now: Mutex<Now>,
     /// Текущий трек (для перемотки). None — ничего не играет/не выбрано.
     current: Mutex<Option<Track>>,
-    /// Флаг остановки для фонового потока (true = остановить при первой возможности).
-    stopped: Arc<AtomicBool>,
     /// PID процесса aplay (для SIGSTOP/SIGCONT).
     aplay_pid: AtomicU32,
     paused: AtomicBool,
@@ -52,7 +50,6 @@ impl Player {
         Arc::new(Player {
             now: Mutex::new(Now::default()),
             current: Mutex::new(None),
-            stopped: Arc::new(AtomicBool::new(true)),
             aplay_pid: AtomicU32::new(0),
             paused: AtomicBool::new(false),
             started_at: Mutex::new(None),
@@ -87,7 +84,6 @@ impl Player {
         let offset = offset_secs.max(0.0);
         *self.started_at.lock().unwrap() =
             Some(Instant::now() - std::time::Duration::from_secs_f64(offset));
-        self.stopped.store(false, Ordering::SeqCst);
         self.paused.store(false, Ordering::SeqCst);
 
         let me = Arc::clone(self);
@@ -132,7 +128,10 @@ impl Player {
 
     /// Остановить воспроизведение.
     pub fn stop(&self) {
-        self.stopped.store(true, Ordering::SeqCst);
+        // Увеличиваем поколение, чтобы любой идущий фоновый поток увидел
+        // несоответствие поколения и завершился (прерывает наложение треков
+        // при повторных перемотках). Плюс гасим текущий aplay.
+        self.generation.fetch_add(1, Ordering::SeqCst);
         self.paused.store(false, Ordering::SeqCst);
         *self.started_at.lock().unwrap() = None;
         let pid = self.aplay_pid.swap(0, Ordering::SeqCst);
@@ -192,8 +191,11 @@ impl Player {
 
     /// Скачать, декодировать и вывести mp3 в aplay (фоновый поток).
     /// `offset_secs` — с какой позиции начать (перемотка).
+    /// Отмена — по поколению: если self.generation != gen_id, поток устарел и
+    /// должен остановиться (используется при повторных play/seek/stop, чтобы
+    /// старые потоки не накладывали звук на новый).
     fn stream(self: Arc<Self>, track: Track, gen_id: u32, offset_secs: f64) -> Result<(), String> {
-        let stopped = self.stopped.clone();
+        let current = || self.generation.load(Ordering::SeqCst) != gen_id;
 
         // 1. Скачиваем mp3 через curl-impersonate: VK-CDN отвергает обычный ureq
         // (не-MP3 ответ или отказ), из-за чего декодирование падало. Учитываем
@@ -203,7 +205,7 @@ impl Player {
         if body.len() > MAX_BODY as usize {
             body.truncate(MAX_BODY as usize);
         }
-        if stopped.load(Ordering::SeqCst) {
+        if current() {
             return Ok(());
         }
 
@@ -214,12 +216,18 @@ impl Player {
         } else {
             decode_mp3(&body)?
         };
-        if stopped.load(Ordering::SeqCst) {
+        if current() {
             return Ok(());
         }
 
-        // 3. Запускаем aplay, сохраняем PID.
+        // 3. Запускаем aplay. PID не делим между потоками: каждый поток управляет
+        // своим дочерним aplay (пауза/стоп — только актуальный поток).
         let (mut child, stdin) = spawn_aplay()?;
+        if current() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(());
+        }
         self.aplay_pid.store(child.id(), Ordering::SeqCst);
 
         // 4. Ресемплим и пишем кусками. Число выходных сэмплов зависит от
@@ -243,7 +251,7 @@ impl Player {
                 out_buf.clear();
             }
             i += 1;
-            if stopped.load(Ordering::SeqCst) {
+            if current() {
                 break;
             }
         }
@@ -251,7 +259,11 @@ impl Player {
             let _ = w.write_all(&out_buf);
         }
         drop(w);
-        self.aplay_pid.store(0, Ordering::SeqCst);
+        // Убираем PID только если это всё ещё актуальный поток (иначе можно
+        // обнулить PID нового потока).
+        if self.generation.load(Ordering::SeqCst) == gen_id {
+            self.aplay_pid.store(0, Ordering::SeqCst);
+        }
         let _ = child.kill();
         let _ = child.wait();
 
@@ -259,7 +271,6 @@ impl Player {
         // Сбрасываем только если наше поколение ещё актуально — иначе это поток
         // старого трека, а новый уже играет/управляется отдельно.
         if self.generation.load(Ordering::SeqCst) == gen_id {
-            self.stopped.store(true, Ordering::SeqCst);
             self.paused.store(false, Ordering::SeqCst);
             *self.started_at.lock().unwrap() = None;
             let mut n = self.now.lock().unwrap();
