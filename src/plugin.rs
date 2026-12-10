@@ -313,14 +313,16 @@ fn handle_music(
                 return Err(msg);
             }
             let t = current_token(token, data_dir);
-            // Собираем очередь популярных треков артиста (если запрос — это артист)
-            // либо очередь по запросу. Играем первый, остальные — в очередь.
-            let queue = vk::popular_tracks(&t, query, 50, 44).map_err(|e| e.to_string())?;
-            let mut queue = queue.into_iter();
+            // Собираем треки по запросу. `specific` — true, если запрос указывал
+            // на конкретную песню (название трека в запросе). Тогда играем
+            // одиночно без очереди. Иначе — это артист/группа: собираем очередь
+            // популярных треков (первый играет, остальные в очереди).
+            let res = vk::play_result(&t, query, 50, 44).map_err(|e| e.to_string())?;
+            let mut queue = res.tracks.into_iter();
             match queue.next() {
                 Some(track) => {
                     let rest: Vec<_> = queue.collect();
-                    if rest.is_empty() {
+                    if res.specific || rest.is_empty() {
                         player.play(track.clone());
                     } else {
                         player.play_queue(track.clone(), rest);

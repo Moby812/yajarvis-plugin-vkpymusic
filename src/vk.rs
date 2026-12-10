@@ -216,21 +216,38 @@ pub fn format_tracks(tracks: &[Track], limit: usize) -> String {
     out.join("; ")
 }
 
-/// Собрать очередь популярных треков по запросу (обычно — название артиста).
+/// Результат поиска для воспроизведения: список треков и признак того, что
+/// запрос был конкретной песней (а не артистом).
+pub struct PlayResult {
+    /// Очередь треков (первый — тот, что играет сразу).
+    pub tracks: Vec<Track>,
+    /// `true`, если запрос указывал на конкретную песню (название трека
+    /// содержится в запросе) — тогда очередь не нужна, играем один трек.
+    pub specific: bool,
+}
+
+/// Собрать очередь треков по запросу (обычно — название артиста).
 /// Ищет `count` треков, убирает дубликаты по id и возвращает до `limit`
 /// уникальных треков. Треки, чей исполнитель или название содержит `query`
 /// (регистронезависимо), идут первыми (это и есть «популярное исполнителя»),
 /// остальные — добираем, чтобы очередь гарантированно не была пустой
 /// (у VK-групп поле `artist` в выдаче часто пустое, поэтому полагаться только
 /// на него нельзя).
-pub fn popular_tracks(
+///
+/// Если запрос совпал с названием трека (какой-то `title` содержит `query`),
+/// `specific` становится `true` — это значит, пользователь просил конкретную
+/// песню, и очередь формировать не надо.
+pub fn play_result(
     token: &str,
     query: &str,
     count: u32,
     limit: usize,
-) -> Result<Vec<Track>, VkError> {
+) -> Result<PlayResult, VkError> {
     if count == 0 {
-        return Ok(Vec::new());
+        return Ok(PlayResult {
+            tracks: Vec::new(),
+            specific: false,
+        });
     }
     let resp = api_get(
         token,
@@ -256,10 +273,15 @@ pub fn popular_tracks(
     // не сможет ничего дописать).
     let mut matched: Vec<Track> = Vec::new();
     let mut seen = HashSet::new();
+    let mut specific = false;
     for v in items.iter().filter_map(track_from) {
         let artist = v.artist.to_lowercase();
         let title = v.title.to_lowercase();
         if (artist.contains(&q) || title.contains(&q)) && seen.insert(v.id.clone()) {
+            // Совпало именно название трека — это конкретная песня.
+            if title.contains(&q) {
+                specific = true;
+            }
             matched.push(v);
             if matched.len() >= limit {
                 break;
@@ -280,7 +302,10 @@ pub fn popular_tracks(
         }
     }
 
-    Ok(matched)
+    Ok(PlayResult {
+        tracks: matched,
+        specific,
+    })
 }
 
 /// Собрать настройки токена из мапы настроек.
