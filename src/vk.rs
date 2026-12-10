@@ -217,9 +217,12 @@ pub fn format_tracks(tracks: &[Track], limit: usize) -> String {
 }
 
 /// Собрать очередь популярных треков по запросу (обычно — название артиста).
-/// Ищет `count` треков, оставляет те, чей исполнитель содержит `query` (как
-/// подстроку, регистронезависимо), убирает дубликаты по id и возвращает до
-/// `limit` уникальных треков — это и есть очередь «популярное исполнителя».
+/// Ищет `count` треков, убирает дубликаты по id и возвращает до `limit`
+/// уникальных треков. Треки, чей исполнитель или название содержит `query`
+/// (регистронезависимо), идут первыми (это и есть «популярное исполнителя»),
+/// остальные — добираем, чтобы очередь гарантированно не была пустой
+/// (у VK-групп поле `artist` в выдаче часто пустое, поэтому полагаться только
+/// на него нельзя).
 pub fn popular_tracks(
     token: &str,
     query: &str,
@@ -229,8 +232,6 @@ pub fn popular_tracks(
     if count == 0 {
         return Ok(Vec::new());
     }
-    // Ищем с запасом, чтобы после фильтрации по исполнителю и дедупликации
-    // осталось достаточно треков.
     let resp = api_get(
         token,
         "audio.search",
@@ -248,23 +249,41 @@ pub fn popular_tracks(
         .cloned()
         .unwrap_or_default();
     let q = query.to_lowercase();
+
+    // Первый проход — треки, чей исполнитель ИЛИ название содержит запрос.
+    let mut matched: Vec<Track> = Vec::new();
     let mut seen = HashSet::new();
-    let mut out: Vec<Track> = Vec::new();
     for v in items.iter().filter_map(track_from) {
-        if out.len() >= limit {
-            break;
-        }
-        // Отсекаем треки других исполнителей (в выдаче бывает микс).
-        if !v.artist.to_lowercase().contains(&q) {
-            continue;
-        }
         if !seen.insert(v.id.clone()) {
             continue;
         }
-        out.push(v);
+        let artist = v.artist.to_lowercase();
+        let title = v.title.to_lowercase();
+        if artist.contains(&q) || title.contains(&q) {
+            matched.push(v);
+            if matched.len() >= limit {
+                break;
+            }
+        }
     }
-    Ok(out)
+
+    // Fallback — если по запросу нашлось мало, добираем остальные уникальные,
+    // чтобы гарантированно было что играть (как раньше, без жёсткого фильтра).
+    if matched.len() < limit {
+        for v in items.iter().filter_map(track_from) {
+            if matched.len() >= limit {
+                break;
+            }
+            if !seen.insert(v.id.clone()) {
+                continue;
+            }
+            matched.push(v);
+        }
+    }
+
+    Ok(matched)
 }
+=======
 
 /// Собрать настройки токена из мапы настроек.
 pub fn token_from(settings: &Map<String, Value>) -> Option<String> {
