@@ -332,7 +332,23 @@ fn handle_music(
         }
         "state" => Ok(json!({"state": remote(player)})),
         "snapshot" => Ok(json!({"value": snapshot(player)})),
-        "enqueue" | "next" | "prev" | "seek" | "repeat" | "like" | "play_liked"
+        "seek" => {
+            // Ядро передаёт позицию либо числом (секунды), либо в объекте
+            // ({position} / {pos} / {seconds}).
+            let secs = args
+                .as_f64()
+                .or_else(|| args.get("position").and_then(Value::as_f64))
+                .or_else(|| args.get("pos").and_then(Value::as_f64))
+                .or_else(|| args.get("seconds").and_then(Value::as_f64));
+            match secs {
+                Some(s) if player.seek(s) => {
+                    Ok(json!({"value": true, "state": remote(player)}))
+                }
+                Some(_) => Err("Сейчас нечего перематывать.".into()),
+                None => Err("Не указана позиция для перемотки.".into()),
+            }
+        }
+        "enqueue" | "next" | "prev" | "repeat" | "like" | "play_liked"
         | "play_playlist" | "play_id" | "related" | "propose" | "respond" | "unqueue" => {
             Err("неизвестная команда".into())
         }
