@@ -265,7 +265,7 @@ fn snapshot(player: &Player) -> Value {
     let next: Vec<Value> = player
         .queue_preview(20)
         .into_iter()
-        .map(track_to_json)
+        .map(|t| track_to_json(&t))
         .collect();
     let queue_len = player.queue_len();
     json!({
