@@ -333,18 +333,19 @@ fn handle_music(
         "state" => Ok(json!({"state": remote(player)})),
         "snapshot" => Ok(json!({"value": snapshot(player)})),
         "seek" => {
-            // Ядро передаёт позицию либо числом (секунды), либо в объекте
-            // ({position} / {pos} / {seconds}).
-            let secs = args
-                .as_f64()
-                .or_else(|| args.get("position").and_then(Value::as_f64))
-                .or_else(|| args.get("pos").and_then(Value::as_f64))
-                .or_else(|| args.get("seconds").and_then(Value::as_f64));
-            match secs {
-                Some(s) if player.seek(s) => {
-                    Ok(json!({"value": true, "state": remote(player)}))
+            // Контракт ядра: {"delta": <сек>, "abs": <bool>}.
+            // abs=true — delta это абсолютная позиция; abs=false — относительный
+            // сдвиг от текущей позиции (pos + delta).
+            match args.get("delta").and_then(Value::as_f64) {
+                Some(delta) => {
+                    let abs = args.get("abs").and_then(Value::as_bool).unwrap_or(false);
+                    let pos = if abs { delta } else { player.pos() + delta };
+                    if player.seek(pos) {
+                        Ok(json!({"value": true, "state": remote(player)}))
+                    } else {
+                        Err("Сейчас нечего перематывать.".into())
+                    }
                 }
-                Some(_) => Err("Сейчас нечего перематывать.".into()),
                 None => Err("Не указана позиция для перемотки.".into()),
             }
         }
