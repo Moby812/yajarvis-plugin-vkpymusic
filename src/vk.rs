@@ -108,6 +108,98 @@ pub fn search(token: &str, query: &str, count: u32) -> Result<Vec<Track>, VkErro
     Ok(items.iter().filter_map(track_from).collect())
 }
 
+/// Сопоставить текстовый запрос жанра с `genre_id` VK.
+/// Возвращает `Some(genre_id)`, если запрос (по-русски или по-английски)
+/// совпадает с известным жанром. Нужно для «включи джаз» — тогда играем
+/// популярные треки жанра очередью.
+pub fn genre_id(query: &str) -> Option<i64> {
+    let q = query.trim().to_lowercase();
+    let map: &[(&str, i64)] = &[
+        ("рок", 1),
+        ("rock", 1),
+        ("поп", 2),
+        ("pop", 2),
+        ("эстрада", 2),
+        ("рэп", 3),
+        ("реп", 3),
+        ("хип-хоп", 3),
+        ("хип хоп", 3),
+        ("hip-hop", 3),
+        ("hip hop", 3),
+        ("rap", 3),
+        ("лаунж", 4),
+        ("lounge", 4),
+        ("easy listening", 4),
+        ("хаус", 5),
+        ("house", 5),
+        ("клубная", 5),
+        ("танцевальная", 5),
+        ("dance", 5),
+        ("инструментал", 6),
+        ("instrumental", 6),
+        ("метал", 7),
+        ("металл", 7),
+        ("metal", 7),
+        ("дабстеп", 8),
+        ("dubstep", 8),
+        ("драм-н-бейс", 9),
+        ("drum and bass", 9),
+        ("dnb", 9),
+        ("транс", 10),
+        ("trance", 10),
+        ("техно", 11),
+        ("techno", 11),
+        ("электро", 12),
+        ("electro", 12),
+        ("электронная", 12),
+        ("инди", 13),
+        ("indie", 13),
+        ("альтернатива", 14),
+        ("alternative", 14),
+        ("панк", 15),
+        ("punk", 15),
+        ("фолк", 16),
+        ("folk", 16),
+        ("джаз", 17),
+        ("jazz", 17),
+        ("блюз", 17),
+        ("blues", 17),
+        ("латина", 18),
+        ("latin", 18),
+        ("латино", 18),
+        ("регги", 19),
+        ("reggae", 19),
+        ("этно", 20),
+        ("world", 20),
+        ("классика", 21),
+        ("классическая", 21),
+        ("classical", 21),
+        ("саундтрек", 22),
+        ("soundtrack", 22),
+    ];
+    map.iter().find(|(name, _)| *name == q).map(|(_, id)| *id)
+}
+
+/// Популярные треки по жанру через `audio.getPopular` (параметр `genre_id`).
+pub fn popular_by_genre(token: &str, genre: i64, count: u32) -> Result<Vec<Track>, VkError> {
+    let resp = api_get(
+        token,
+        "audio.getPopular",
+        &[
+            ("genre_id", genre.to_string()),
+            ("count", count.to_string()),
+            ("offset", "0".into()),
+            ("only_eng", "0".into()),
+        ],
+    )?;
+    let items = resp
+        .get("items")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    Ok(items.iter().filter_map(track_from).collect())
+}
+
 /// Треки пользователя по его числовому id.
 pub fn user_music(token: &str, user_id: &str, count: u32) -> Result<Vec<Track>, VkError> {
     let resp = api_get(

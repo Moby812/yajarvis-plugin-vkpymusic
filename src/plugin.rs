@@ -320,7 +320,27 @@ fn handle_music(
                 return Err(msg);
             }
             let t = current_token(token, data_dir);
-            // Собираем треки по запросу. `specific` — true, если запрос указывал
+            // Если запрос — известный жанр («джаз», «рок»...), играем популярные
+            // треки жанра очередью через audio.getPopular.
+            if let Some(genre) = vk::genre_id(query) {
+                let tracks = vk::popular_by_genre(&t, genre, 44).map_err(|e| e.to_string())?;
+                if tracks.is_empty() {
+                    return Err(format!("По запросу «{}» ничего не найдено.", query));
+                }
+                let mut queue = tracks.into_iter();
+                let track = queue.next().unwrap();
+                let rest: Vec<_> = queue.collect();
+                if rest.is_empty() {
+                    player.play(track.clone());
+                } else {
+                    player.play_queue(track.clone(), rest);
+                }
+                return Ok(json!({
+                    "value": track_to_json(&track),
+                    "state": remote(player),
+                }));
+            }
+            // Иначе — обычный поиск. `specific` — true, если запрос указывал
             // на конкретную песню (название трека в запросе). Тогда играем
             // одиночно без очереди. Иначе — это артист/группа: собираем очередь
             // популярных треков (первый играет, остальные в очереди).
