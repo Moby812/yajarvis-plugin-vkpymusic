@@ -194,66 +194,6 @@ pub fn genre_id(query: &str) -> Option<i64> {
     map.iter().find(|(name, _)| *name == q).map(|(_, id)| *id)
 }
 
-/// Признак того, что запрос — это «включи рекомендации» / «включи для меня».
-/// Универсальный детектор: срабатывает на разные формулировки, где пользователь
-/// просит персональные рекомендации/подборки, а не конкретный трек или артиста.
-pub fn is_recommendation(query: &str) -> bool {
-    let q = query.trim().to_lowercase();
-    ["рекомендации", "рекомендация", "для меня", "подборка", "подборки", "подборочку"]
-        .iter()
-        .any(|k| q.contains(k))
-}
-
-/// Рекомендации и персональные подборки из музыкального каталога пользователя.
-///
-/// Метод `audio.getCatalog` возвращает каталог: блоки с рекомендациями,
-/// подборками и плейлистами. Их структура и названия динамические и зависят от
-/// токена, поэтому не разбираем конкретные блоки, а РЕКУРСИВНО обходим весь
-/// ответ и собираем все валидные треки (у которых есть title и url). Это
-/// универсально: что бы VK ни вернул в каталоге, мы вытащим из него треки.
-pub fn recommendations(token: &str, limit: usize) -> Result<Vec<Track>, VkError> {
-    let resp = api_get(token, "audio.getCatalog", &[])?;
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    collect_tracks(&resp, &mut seen, &mut out, limit);
-    Ok(out)
-}
-
-/// Рекурсивно обойти значение и собрать треки, вложенные в любые блоки/массивы.
-fn collect_tracks(v: &Value, seen: &mut HashSet<String>, out: &mut Vec<Track>, limit: usize) {
-    if out.len() >= limit {
-        return;
-    }
-    match v {
-        Value::Array(items) => {
-            for item in items {
-                collect_tracks(item, seen, out, limit);
-                if out.len() >= limit {
-                    return;
-                }
-            }
-        }
-        Value::Object(map) => {
-            // Если объект сам по себе — трек (есть title и url), берём его.
-            if let Some(t) = track_from(v) {
-                if seen.insert(t.id.clone()) {
-                    out.push(t);
-                }
-            } else {
-                // Иначе — это вложенная структура (секция/блок/плейлист),
-                // заходим глубже в её поля.
-                for val in map.values() {
-                    collect_tracks(val, seen, out, limit);
-                    if out.len() >= limit {
-                        return;
-                    }
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
 /// Популярные треки по жанру через `audio.getPopular`.
 ///
 /// Формат ответа `audio.getPopular` нестабилен: он может вернуть объект

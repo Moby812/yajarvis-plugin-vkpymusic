@@ -320,28 +320,6 @@ fn handle_music(
                 return Err(msg);
             }
             let t = current_token(token, data_dir);
-            // «Включи рекомендации» / «включи для меня» — универсальная команда:
-            // берём персональные рекомендации и подборки из каталога VK и ставим
-            // очередью (первый играет, остальные — очередь с автопереходом).
-            if vk::is_recommendation(query) {
-                let tracks =
-                    vk::recommendations(&t, 44).map_err(|e| e.to_string())?;
-                if tracks.is_empty() {
-                    return Err("Рекомендации пока пусты.".into());
-                }
-                let mut queue = tracks.into_iter();
-                let track = queue.next().unwrap();
-                let rest: Vec<_> = queue.collect();
-                if rest.is_empty() {
-                    player.play(track.clone());
-                } else {
-                    player.play_queue(track.clone(), rest);
-                }
-                return Ok(json!({
-                    "value": track_to_json(&track),
-                    "state": remote(player),
-                }));
-            }
             // Если запрос — известный жанр («джаз», «рок»...), собираем очередь
             // треков жанра. `genre_tracks` сначала пробует audio.getPopular, а
             // при пустом результате ищет по тексту жанра и отсеивает по полю
