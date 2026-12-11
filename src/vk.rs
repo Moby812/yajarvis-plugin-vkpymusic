@@ -214,7 +214,7 @@ pub fn popular_by_genre(token: &str, genre: i64, count: u32) -> Result<Vec<Track
         ],
     )?;
     let tracks = match &resp {
-        Value::Object(m) => items_from(&resp),
+        Value::Object(_) => items_from(&resp),
         Value::Array(a) => a
             .iter()
             .filter(|v| v.is_object())
