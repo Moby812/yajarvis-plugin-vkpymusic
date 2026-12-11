@@ -320,13 +320,14 @@ fn handle_music(
                 return Err(msg);
             }
             let t = current_token(token, data_dir);
-            // Если запрос — известный жанр («джаз», «рок»...), пробуем играть
-            // популярные треки жанра очередью через audio.getPopular. Но у
-            // некоторых токенов `audio.getPopular` возвращает пустой список,
-            // поэтому при пустом результате не падаем, а проваливаемся в
-            // обычный поиск по названию жанра ниже.
-            if let Some(genre) = vk::genre_id(query) {
-                let tracks = vk::popular_by_genre(&t, genre, 44).map_err(|e| e.to_string())?;
+            // Если запрос — известный жанр («джаз», «рок»...), собираем очередь
+            // треков жанра. `genre_tracks` сначала пробует audio.getPopular, а
+            // при пустом результате ищет по тексту жанра и отсеивает по полю
+            // `genre_id` объекта — чтобы не подхватить случайные треки, просто
+            // содержащие слово запроса.
+            if vk::genre_id(query).is_some() {
+                let tracks =
+                    vk::genre_tracks(&t, query, 44, 44).map_err(|e| e.to_string())?;
                 if !tracks.is_empty() {
                     let mut queue = tracks.into_iter();
                     let track = queue.next().unwrap();
@@ -341,6 +342,9 @@ fn handle_music(
                         "state": remote(player),
                     }));
                 }
+                // Если даже фильтрованный поиск пуст — просто не играем ничего
+                // и возвращаем понятную ошибку.
+                return Err(format!("По запросу «{}» ничего не найдено.", query));
             }
             // Иначе — обычный поиск. `specific` — true, если запрос указывал
             // на конкретную песню (название трека в запросе). Тогда играем

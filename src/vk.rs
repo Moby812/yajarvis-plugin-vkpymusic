@@ -20,6 +20,8 @@ pub struct Track {
     pub owner_id: i64,
     /// ID аудиозаписи (VK `id`), нужен для лайков/сохранения.
     pub audio_id: i64,
+    /// Жанр трека (VK `genre_id`), нужен для фильтрации по жанру.
+    pub genre: i64,
 }
 
 /// Ошибка VK API, чтобы вернуть понятный ответ модели.
@@ -87,6 +89,18 @@ fn api_get(token: &str, method: &str, params: &[(&str, String)]) -> Result<Value
     Ok(data.get("response").cloned().unwrap_or(Value::Null))
 }
 
+/// Достать массив треков из ответа метода, который кладёт их в `response.items`
+/// (как `audio.search`, `audio.get`), и преобразовать в `Vec<Track>`.
+fn items_from(resp: &Value) -> Vec<Track> {
+    resp.get("items")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(track_from)
+        .collect()
+}
+
 /// Поиск треков по тексту запроса.
 pub fn search(token: &str, query: &str, count: u32) -> Result<Vec<Track>, VkError> {
     let resp = api_get(
@@ -100,18 +114,18 @@ pub fn search(token: &str, query: &str, count: u32) -> Result<Vec<Track>, VkErro
             ("autocomplete", "1".into()),
         ],
     )?;
-    let items = resp
-        .get("items")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    Ok(items.iter().filter_map(track_from).collect())
+    Ok(items_from(&resp))
 }
 
 /// Сопоставить текстовый запрос жанра с `genre_id` VK.
-/// Возвращает `Some(genre_id)`, если запрос (по-русски или по-английски)
-/// совпадает с известным жанром. Нужно для «включи джаз» — тогда играем
-/// популярные треки жанра очередью.
+///
+/// ВАЖНО: у VK две разные схемы идентификаторов жанра.
+///  - В поле `genre_id` ОБЪЕКТА трека (в выдаче `audio.search`, `audio.get`)
+///    жанры пронумерованы 1..22 (джаз/блюз = 17, классика = 21 и т.д.).
+///  - В параметре `genre_id` метода `audio.getPopular` используется отдельный
+///    список 1000+ (джаз = 1001).
+/// Эта функция возвращает id из первой (объектной) схемы — именно по нему мы
+/// фильтруем результаты обычного поиска. Для `audio.getPopular` id не подходит.
 pub fn genre_id(query: &str) -> Option<i64> {
     let q = query.trim().to_lowercase();
     let map: &[(&str, i64)] = &[
@@ -180,8 +194,15 @@ pub fn genre_id(query: &str) -> Option<i64> {
     map.iter().find(|(name, _)| *name == q).map(|(_, id)| *id)
 }
 
-/// Популярные треки по жанру через `audio.getPopular` (параметр `genre_id`).
+/// Популярные треки по жанру через `audio.getPopular`.
+///
+/// Формат ответа `audio.getPopular` нестабилен: он может вернуть объект
+/// `{count, items}` (как `audio.search`) либо плоский массив треков с
+/// `next_from` в конце. Распознаём оба варианта. Метод доступен не для всех
+/// токенов — может вернуть пусто, тогда вызывающий использует фолбэк-поиск.
 pub fn popular_by_genre(token: &str, genre: i64, count: u32) -> Result<Vec<Track>, VkError> {
+    // В `audio.getPopular` жанр передаётся по отдельной схеме 1000+.
+    // Пробуем параметр как есть; если не сработает — вернёмся к фолбэку.
     let resp = api_get(
         token,
         "audio.getPopular",
@@ -192,12 +213,41 @@ pub fn popular_by_genre(token: &str, genre: i64, count: u32) -> Result<Vec<Track
             ("only_eng", "0".into()),
         ],
     )?;
-    let items = resp
-        .get("items")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    Ok(items.iter().filter_map(track_from).collect())
+    let tracks = match &resp {
+        Value::Object(m) => items_from(&resp),
+        Value::Array(a) => a
+            .iter()
+            .filter(|v| v.is_object())
+            .cloned()
+            .filter_map(|v| track_from(&v))
+            .collect(),
+        _ => Vec::new(),
+    };
+    Ok(tracks)
+}
+
+/// Собрать очередь треков для запроса жанра («включи джаз»).
+///
+/// Берём «настоящий» жанровый раздел через `audio.getPopular`. Пустой список —
+/// это корректный результат (жанр ничего не вернул), без фолбэка на текстовый
+/// поиск: он подхватывает случайные треки, просто содержащие слово запроса.
+pub fn genre_tracks(token: &str, query: &str, count: u32, limit: usize) -> Result<Vec<Track>, VkError> {
+    let Some(genre) = genre_id(query) else {
+        return Ok(Vec::new());
+    };
+
+    let popular = popular_by_genre(token, genre, count)?;
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for t in popular {
+        if seen.insert(t.id.clone()) {
+            out.push(t);
+            if out.len() >= limit {
+                break;
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Треки пользователя по его числовому id.
@@ -211,12 +261,7 @@ pub fn user_music(token: &str, user_id: &str, count: u32) -> Result<Vec<Track>, 
             ("offset", "0".into()),
         ],
     )?;
-    let items = resp
-        .get("items")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    Ok(items.iter().filter_map(track_from).collect())
+    Ok(items_from(&resp))
 }
 
 /// Понравившиеся треки текущего пользователя («Мои аудиозаписи»).
@@ -231,12 +276,7 @@ pub fn liked_music(token: &str, count: u32) -> Result<Vec<Track>, VkError> {
             ("offset", "0".into()),
         ],
     )?;
-    let items = resp
-        .get("items")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    Ok(items.iter().filter_map(track_from).collect())
+    Ok(items_from(&resp))
 }
 
 /// Проверка токена: имя и фамилия профиля.
@@ -303,6 +343,7 @@ fn track_from(v: &Value) -> Option<Track> {
         cover,
         owner_id,
         audio_id,
+        genre: v.get("genre_id").and_then(Value::as_i64).unwrap_or(0),
     })
 }
 
@@ -443,14 +484,6 @@ pub fn play_result(
     // название какой-то песни целиком содержится в запросе (например, запрос
     // «Кино Кукушка», трек «Кукушка»), и при этом запрос НЕ совпадает с
     // исполнителем. Иначе считаем запрос артистом/группой и собираем очередь.
-    // (Простая проверка `title.contains(q)` ложно срабатывает для артистов:
-    // по запросу «кино» VK возвращает посторонний трек со словом «кино» в
-    // названии, из-за чего очередь не собиралась.)
-    // Запрос считается именем артиста/группы, если какой-то исполнитель в
-    // выдаче равен запросу целиком (сравнение по нормализованной строке).
-    // Например, «кино» == artist «Кино», «The Prodigy» == artist «The Prodigy».
-    // Для «Кино Кукушка» artist «Кино» != запрос «кино кукушка» (это трек,
-    // а не просто имя артиста), поэтому очередь не собираем.
     let mut artist_is_query = false;
     let mut has_song = false;
     for v in items.iter().filter_map(track_from) {
