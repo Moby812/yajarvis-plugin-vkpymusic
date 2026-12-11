@@ -320,25 +320,27 @@ fn handle_music(
                 return Err(msg);
             }
             let t = current_token(token, data_dir);
-            // Если запрос — известный жанр («джаз», «рок»...), играем популярные
-            // треки жанра очередью через audio.getPopular.
+            // Если запрос — известный жанр («джаз», «рок»...), пробуем играть
+            // популярные треки жанра очередью через audio.getPopular. Но у
+            // некоторых токенов `audio.getPopular` возвращает пустой список,
+            // поэтому при пустом результате не падаем, а проваливаемся в
+            // обычный поиск по названию жанра ниже.
             if let Some(genre) = vk::genre_id(query) {
                 let tracks = vk::popular_by_genre(&t, genre, 44).map_err(|e| e.to_string())?;
-                if tracks.is_empty() {
-                    return Err(format!("По запросу «{}» ничего не найдено.", query));
+                if !tracks.is_empty() {
+                    let mut queue = tracks.into_iter();
+                    let track = queue.next().unwrap();
+                    let rest: Vec<_> = queue.collect();
+                    if rest.is_empty() {
+                        player.play(track.clone());
+                    } else {
+                        player.play_queue(track.clone(), rest);
+                    }
+                    return Ok(json!({
+                        "value": track_to_json(&track),
+                        "state": remote(player),
+                    }));
                 }
-                let mut queue = tracks.into_iter();
-                let track = queue.next().unwrap();
-                let rest: Vec<_> = queue.collect();
-                if rest.is_empty() {
-                    player.play(track.clone());
-                } else {
-                    player.play_queue(track.clone(), rest);
-                }
-                return Ok(json!({
-                    "value": track_to_json(&track),
-                    "state": remote(player),
-                }));
             }
             // Иначе — обычный поиск. `specific` — true, если запрос указывал
             // на конкретную песню (название трека в запросе). Тогда играем
