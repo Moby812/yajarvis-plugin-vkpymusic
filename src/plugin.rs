@@ -300,6 +300,26 @@ fn snapshot(player: &Player) -> Value {
     })
 }
 
+/// Обновить статус лайка текущего трека из VK («Мои аудиозаписи»). Статус
+/// живёт на сервере, поэтому корректно переживает перезапуск плагина без
+/// хранения на диске: сверяем текущий трек со списком лайкнутых.
+fn sync_liked(player: &Arc<Player>, token: &str) {
+    let Some(track) = player.current_track() else {
+        return;
+    };
+    if track.owner_id == 0 || track.audio_id == 0 {
+        return;
+    }
+    // Точная проверка по исходным owner_id+audio_id трека из поиска. Сверка
+    // с «Моими аудиозаписями» не надёжна: при добавлении в библиотеку VK
+    // выдаёт треку другой идентификатор.
+    if let Ok(liked) = vk::is_liked(token, &track) {
+        if liked != player.status().liked {
+            player.set_liked(liked);
+        }
+    }
+}
+
 /// Обработать RPC-запрос "music" от ядра (контракт provides: ["music"]).
 fn handle_music(
     op: &str,
@@ -335,6 +355,7 @@ fn handle_music(
                     } else {
                         player.play_queue(track.clone(), rest);
                     }
+                    sync_liked(player, &t);
                     return Ok(json!({
                         "value": track_to_json(&track),
                         "state": remote(player),
@@ -356,6 +377,7 @@ fn handle_music(
                     } else {
                         player.play_queue(track.clone(), rest);
                     }
+                    sync_liked(player, &t);
                     Ok(json!({
                         "value": track_to_json(&track),
                         "state": remote(player),
@@ -462,6 +484,7 @@ fn handle_music(
                     } else {
                         player.play_queue(track.clone(), rest);
                     }
+                    sync_liked(player, &t);
                     Ok(json!({
                         "value": track_to_json(&track),
                         "state": remote(player),
@@ -470,8 +493,51 @@ fn handle_music(
                 None => Err("В понравившихся нет треков.".into()),
             }
         }
+        "play_id" => {
+            // Клик по треку в списке «Очередь»/«Недавно играло»: ядро шлёт
+            // {"id": <ID>, "title": ..., "author": ...}. Ищем трек в плеере
+            // (current/queue/recent) и ставим его играть.
+            let id = args.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+            if id.is_empty() {
+                return Err("Не указан id трека.".into());
+            }
+            // После `unqueue` трек уже изъят из очереди — проверяем и его.
+            let track = player.take_removed().or_else(|| player.take_by_id(&id));
+            match track {
+                Some(track) => {
+                    player.play(track.clone());
+                    if current_token(token, data_dir).is_empty() {
+                        let msg = ensure_token(creds, token, data_dir);
+                        if !msg.is_empty() {
+                            return Err(msg);
+                        }
+                    }
+                    let t = current_token(token, data_dir);
+                    sync_liked(player, &t);
+                    Ok(json!({
+                        "value": track_to_json(&track),
+                        "state": remote(player),
+                    }))
+                }
+                None => Err("Трек не найден.".into()),
+            }
+        }
+        "unqueue" => {
+            // Убрать трек из очереди по индексу (UI «Очередь» → «Убрать» / клик).
+            // Удалённый трек сохраняется в `removed` для последующего play_id.
+            match args.get("index").and_then(Value::as_u64) {
+                Some(i) => {
+                    if player.unqueue(i as usize) {
+                        Ok(json!({"value": true, "state": remote(player)}))
+                    } else {
+                        Err("Неверный номер в очереди.".into())
+                    }
+                }
+                None => Err("Не указан номер в очереди.".into()),
+            }
+        }
         "enqueue" | "prev" | "repeat"
-        | "play_playlist" | "play_id" | "propose" | "respond" | "unqueue" => {
+        | "play_playlist" | "propose" | "respond" => {
             Err("неизвестная команда".into())
         }
         _ => Err(format!("неизвестная команда: {}", op)),

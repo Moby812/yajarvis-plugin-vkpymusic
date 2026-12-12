@@ -50,6 +50,9 @@ pub struct Player {
     paused: AtomicBool,
     /// Момент старта текущего трека для подсчёта позиции (op "state").
     started_at: Mutex<Option<Instant>>,
+    /// Позиция (сек) на момент паузы. Пока пауза активна, `pos()` возвращает
+    /// это значение вместо 0 — иначе полоска прогресса сбрасывается в начало.
+    paused_pos: Mutex<f64>,
     /// Поколение воспроизведения: растёт на каждом play(). Фоновый поток
     /// сбрасывает состояние только если поколение актуально — иначе старый поток
     /// обнулил бы состояние нового трека.
@@ -63,6 +66,14 @@ pub struct Player {
     /// Недавно проигранные треки («недавно играло»), свежие — в начале.
     /// Ограничено `RECENT_MAX`, чтобы кеш не рос бесконечно.
     recent: Mutex<VecDeque<Track>>,
+    /// Трек, удалённый из очереди через `unqueue`. UI при клике по треку в
+    /// «Очереди» сначала шлёт `unqueue`, потом `play_id` — сохранённый здесь
+    /// трек позволяет `play_id` найти и проиграть его после удаления.
+    removed: Mutex<Option<Track>>,
+    /// Лайки по id трека (персистентные в рамках работы плагина). Нужно, чтобы
+    /// при повторном включении трека сердечко в плеере снова было закрашено,
+    /// а не сбрасывалось в false при каждом play_at.
+    likes: Mutex<HashMap<String, bool>>,
 }
 
 /// Максимум треков в списке «недавно играло» (в веб-панели ~12).
@@ -76,10 +87,13 @@ impl Player {
             aplay_pid: AtomicU32::new(0),
             paused: AtomicBool::new(false),
             started_at: Mutex::new(None),
+            paused_pos: Mutex::new(0.0),
             generation: AtomicU32::new(0),
             cache: Mutex::new(HashMap::new()),
             queue: Mutex::new(VecDeque::new()),
             recent: Mutex::new(VecDeque::new()),
+            removed: Mutex::new(None),
+            likes: Mutex::new(HashMap::new()),
         })
     }
 
@@ -92,8 +106,13 @@ impl Player {
         self.current.lock().unwrap().clone()
     }
 
-    /// Обновить состояние лайка текущего трека.
+    /// Обновить состояние лайка текущего трека и сохранить в персистентную
+    /// карту по id, чтобы при повторном включении трека сердечко осталось.
     pub fn set_liked(&self, liked: bool) {
+        let id = self.now.lock().unwrap().id.clone();
+        if !id.is_empty() {
+            self.likes.lock().unwrap().insert(id, liked);
+        }
         self.now.lock().unwrap().liked = liked;
     }
 
@@ -107,6 +126,9 @@ impl Player {
         self.stop();
         *self.current.lock().unwrap() = Some(track.clone());
         let gen_id = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        // Восстанавливаем статус лайка по id трека, чтобы при повторном
+        // включении сердечко в плеере не сбрасывалось.
+        let liked = self.likes.lock().unwrap().get(&track.id).copied().unwrap_or(false);
         *self.now.lock().unwrap() = Now {
             id: track.id.clone(),
             artist: track.artist.clone(),
@@ -115,7 +137,7 @@ impl Player {
             cover: track.cover.clone(),
             playing: true,
             paused: false,
-            liked: false,
+            liked,
         };
         // Позиция должна сразу показывать offset, поэтому стартуем «в прошлом».
         let offset = offset_secs.max(0.0);
@@ -197,17 +219,60 @@ impl Player {
         self.recent.lock().unwrap().iter().take(limit).cloned().collect()
     }
 
+    /// Найти трек по id (в «сейчас», очереди и недавно играло). Используется
+    /// для op `play_id` — клика по треку в списке очереди/истории. Если трек
+    /// нашёлся в очереди, вынимаем его оттуда.
+    pub fn take_by_id(&self, id: &str) -> Option<Track> {
+        // Текущий трек (переключаем на него заново).
+        if let Some(t) = self.current.lock().unwrap().as_ref() {
+            if t.id == id {
+                return Some(t.clone());
+            }
+        }
+        // Очередь: вынимаем найденный трек.
+        {
+            let mut q = self.queue.lock().unwrap();
+            if let Some(pos) = q.iter().position(|t| t.id == id) {
+                return q.remove(pos);
+            }
+        }
+        // Недавно играло.
+        self.recent.lock().unwrap().iter().find(|t| t.id == id).cloned()
+    }
+
     /// Очистить очередь (при остановке/смене воспроизведения).
     pub fn clear_queue(&self) {
         self.queue.lock().unwrap().clear();
     }
 
-    /// Текущая позиция в секундах. После паузы придерживаем значение,
-    /// чтобы ядро не показывало скачок позиции при опросе "state".
+    /// Удалить трек из очереди по индексу. Возвращает true, если удалён.
+    /// Удалённый трек сохраняется в `removed`, чтобы op `play_id` (клик по
+    /// треку в «Очереди») смог его найти и проиграть после удаления.
+    pub fn unqueue(&self, index: usize) -> bool {
+        let mut q = self.queue.lock().unwrap();
+        if index < q.len() {
+            let removed = q.remove(index);
+            *self.removed.lock().unwrap() = removed;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Взять трек, удалённый последним через `unqueue` (для `play_id`).
+    pub fn take_removed(&self) -> Option<Track> {
+        self.removed.lock().unwrap().take()
+    }
+
+    /// Текущая позиция в секундах. После паузы возвращаем зафиксированную
+    /// позицию (`paused_pos`), чтобы ядро не сбрасывало полоску в начало.
     pub fn pos(&self) -> f64 {
         let n = self.now.lock().unwrap();
-        if !n.playing || n.paused {
+        if !n.playing {
             return 0.0;
+        }
+        if n.paused {
+            return *self.paused_pos.lock().unwrap();
         }
         let start = self.started_at.lock().unwrap();
         match *start {
@@ -239,9 +304,12 @@ impl Player {
         if pid == 0 {
             return false;
         }
+        // Фиксируем позицию на момент паузы, чтобы полоска не уехала в начало.
+        let pos = self.pos();
         signal(pid as i32, libc::SIGSTOP);
         self.paused.store(true, Ordering::SeqCst);
         self.now.lock().unwrap().paused = true;
+        *self.paused_pos.lock().unwrap() = pos;
         true
     }
 
@@ -254,6 +322,12 @@ impl Player {
         signal(pid as i32, libc::SIGCONT);
         self.paused.store(false, Ordering::SeqCst);
         self.now.lock().unwrap().paused = false;
+        // Ставим «момент старта» так, чтобы позиция продолжилась с места
+        // остановки: started_at = now - paused_pos. Иначе полоска отсчитала бы
+        // заново от нуля.
+        let paused = self.paused_pos.lock().unwrap().clone();
+        *self.started_at.lock().unwrap() =
+            Some(Instant::now() - std::time::Duration::from_secs_f64(paused));
         true
     }
 
@@ -299,25 +373,18 @@ impl Player {
             return Ok(());
         }
 
-        let (mut child, stdin) = spawn_aplay()?;
+        let mut sink = AplaySink::spawn(&self.aplay_pid)?;
         if current() {
-            let _ = child.kill();
-            let _ = child.wait();
+            drop(sink);
+            self.clear_pid(gen_id);
             return Ok(());
         }
-        self.aplay_pid.store(child.id(), Ordering::SeqCst);
 
-        let mut w = BufWriter::new(stdin);
-        write_pcm(&mut w, &decoded.pcm, decoded.sample_rate, offset_secs, &current)
+        write_pcm(&mut sink, &decoded.pcm, decoded.sample_rate, offset_secs, &current)
             .map_err(|e| format!("запись в aplay: {e}"))?;
-        drop(w);
+        drop(sink);
 
-        if self.generation.load(Ordering::SeqCst) == gen_id {
-            self.aplay_pid.store(0, Ordering::SeqCst);
-        }
-        let _ = child.kill();
-        let _ = child.wait();
-
+        self.clear_pid(gen_id);
         self.finish_track(gen_id);
         Ok(())
     }
@@ -348,15 +415,13 @@ impl Player {
         // Сколько секунд пропустить внутри первого сегмента.
         let skip_in_first = offset - start_seg as f64 * seg_dur;
 
-        let (mut child, stdin) = spawn_aplay()?;
+        let mut sink = AplaySink::spawn(&self.aplay_pid)?;
         if current() {
-            let _ = child.kill();
-            let _ = child.wait();
+            drop(sink);
+            self.clear_pid(gen_id);
             return Ok(());
         }
-        self.aplay_pid.store(child.id(), Ordering::SeqCst);
 
-        let mut w = BufWriter::new(stdin);
         let mut seg = start_seg;
         while seg < total {
             if current() {
@@ -373,22 +438,26 @@ impl Player {
                 decode_mp3(&audio)?
             };
             let start_secs = if seg == start_seg { skip_in_first } else { 0.0 };
-            if let Err(e) = write_pcm(&mut w, &pcm, sample_rate, start_secs, &current) {
+            if let Err(e) = write_pcm(&mut sink, &pcm, sample_rate, start_secs, &current) {
                 eprintln!("vkpymusic: запись в aplay: {e}");
                 break;
             }
             seg += 1;
         }
-        drop(w);
+        drop(sink);
 
+        self.clear_pid(gen_id);
+        self.finish_track(gen_id);
+        Ok(())
+    }
+
+    /// Обнулить PID aplay, но только если поколение актуально (именно этот
+    /// поток владел aplay). Иначе PID мог уже принадлежать следующему потоку —
+    /// затирать его нельзя.
+    fn clear_pid(&self, gen_id: u32) {
         if self.generation.load(Ordering::SeqCst) == gen_id {
             self.aplay_pid.store(0, Ordering::SeqCst);
         }
-        let _ = child.kill();
-        let _ = child.wait();
-
-        self.finish_track(gen_id);
-        Ok(())
     }
 
     /// По завершении трека: если в очереди есть следующий — играем его,
@@ -447,10 +516,62 @@ impl Player {
     }
 }
 
-/// Ресемплировать моно PCM s16 до OUT_RATE и записать в aplay. `start_secs` —
-/// с какой позиции начать (перемотка). `cancel` — проверка отмены (поколение).
-fn write_pcm<W: Write>(
-    w: &mut W,
+/// Потоковый вывод в aplay с автоматическим перезапуском при разрыве канала
+/// (broken pipe). aplay — отдельный процесс: если ALSA отказывается принять звук
+/// или карту перехватило другое устройство/процесс, запись в его stdin падает
+/// с EPIPE. Тогда мы гасим старый aplay, запускаем новый и продолжаем писать
+/// с места разрыва, чтобы плеер не «зависал» и не молчал до конца трека.
+struct AplaySink<'a> {
+    child: Child,
+    w: BufWriter<ChildStdin>,
+    pid: &'a AtomicU32,
+}
+
+impl<'a> AplaySink<'a> {
+    fn spawn(pid: &'a AtomicU32) -> Result<Self, String> {
+        let (child, stdin) = spawn_aplay()?;
+        pid.store(child.id(), Ordering::SeqCst);
+        Ok(AplaySink {
+            child,
+            w: BufWriter::new(stdin),
+            pid,
+        })
+    }
+
+    /// Записать все байты; при EPIPE перезапустить aplay и попробовать ещё раз.
+    fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        match self.w.write_all(bytes) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {
+                eprintln!("vkpymusic: aplay закрыт (broken pipe), перезапускаю");
+                self.restart();
+                self.w.write_all(bytes)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.w.flush()
+    }
+
+    fn restart(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Ok((child, stdin)) = spawn_aplay() {
+            self.child = child;
+            self.w = BufWriter::new(stdin);
+            self.pid.store(self.child.id(), Ordering::SeqCst);
+        }
+    }
+}
+
+/// Ресемплировать моно PCM s16 до OUT_RATE и записать в aplay через `sink`.
+/// `start_secs` — с какой позиции начать (перемотка). `cancel` — проверка
+/// отмены (поколение). Разрыв канала (broken pipe) обрабатывает сам `sink`,
+/// перезапуская aplay, поэтому ошибка здесь возникает только при повторном сбое.
+fn write_pcm(
+    sink: &mut AplaySink,
     acc: &[i16],
     sample_rate: usize,
     start_secs: f64,
@@ -468,7 +589,7 @@ fn write_pcm<W: Write>(
         let s = acc[src.min(acc.len() as u64 - 1) as usize];
         out_buf.extend_from_slice(&s.to_le_bytes());
         if out_buf.len() >= 8192 {
-            w.write_all(&out_buf)?;
+            sink.write_all(&out_buf)?;
             out_buf.clear();
         }
         i += 1;
@@ -477,8 +598,9 @@ fn write_pcm<W: Write>(
         }
     }
     if !out_buf.is_empty() {
-        w.write_all(&out_buf)?;
+        sink.write_all(&out_buf)?;
     }
+    sink.flush()?;
     Ok(())
 }
 

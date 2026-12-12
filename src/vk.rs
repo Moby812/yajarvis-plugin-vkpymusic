@@ -286,6 +286,32 @@ pub fn liked_music(token: &str, count: u32) -> Result<Vec<Track>, VkError> {
     Ok(items_from(&resp))
 }
 
+/// Проверить, лайкнут ли трек, по его исходным `owner_id`+`audio_id`.
+///
+/// В отличие от сверки с «Моими аудиозаписями», `likes.isLiked` проверяет
+/// именно исходную запись трека из поиска. Это надёжно, потому что при
+/// добавлении в библиотеку VK выдаёт треку другой идентификатор, и сверка по
+/// `audio_id` не находила бы совпадение.
+pub fn is_liked(token: &str, track: &Track) -> Result<bool, VkError> {
+    if track.owner_id == 0 || track.audio_id == 0 {
+        return Ok(false);
+    }
+    let resp = api_get(
+        token,
+        "likes.isLiked",
+        &[
+            ("type", "audio".to_string()),
+            ("owner_id", track.owner_id.to_string()),
+            ("item_id", track.audio_id.to_string()),
+        ],
+    )?;
+    Ok(resp
+        .get("liked")
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        != 0)
+}
+
 /// Проверка токена: имя и фамилия профиля.
 pub fn check_token(token: &str) -> Result<String, VkError> {
     let resp = api_get(token, "account.getProfileInfo", &[])?;
@@ -402,6 +428,11 @@ pub fn set_like(token: &str, track: &Track, liked: bool) -> Result<bool, VkError
         // 2) Сохранение в «Мои аудиозаписи». Это основная операция: именно она
         //    добавляет трек в «понравившиеся». Если и она запрещена — понятная
         //    ошибка вместо сырого «VK ошибка 15».
+        // Сначала проверяем, не добавлен ли трек уже (лайк уже стоит) — иначе
+        // повторный лайк добавит дубликат в «Мою музыку».
+        if let Ok(true) = is_liked(token, track) {
+            return Ok(true);
+        }
         if let Err(e) = api_get(
             token,
             "audio.add",
