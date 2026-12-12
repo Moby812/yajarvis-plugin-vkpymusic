@@ -9,7 +9,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -18,8 +18,6 @@ use crate::vk::Track;
 /// Частота вывода (48 кГц, как у ядра OUT_RATE).
 const OUT_RATE: usize = 48000;
 const MAX_BODY: u64 = 50 * 1024 * 1024;
-/// Максимум треков в кеше декодированного аудио (страховка от роста памяти).
-const CACHE_MAX: usize = 20;
 
 /// Декодированное аудио трека: моно PCM s16 и его частота дискретизации.
 struct Decoded {
@@ -70,10 +68,10 @@ pub struct Player {
     /// «Очереди» сначала шлёт `unqueue`, потом `play_id` — сохранённый здесь
     /// трек позволяет `play_id` найти и проиграть его после удаления.
     removed: Mutex<Option<Track>>,
-    /// Лайки по id трека (персистентные в рамках работы плагина). Нужно, чтобы
-    /// при повторном включении трека сердечко в плеере снова было закрашено,
-    /// а не сбрасывалось в false при каждом play_at.
-    likes: Mutex<HashMap<String, bool>>,
+    /// Максимум декодированных треков в кеше (0 — кеш отключён). По умолчанию
+    /// 1 — храним только текущий трек, чтобы не забивать память колонки
+    /// (есть колонки с ~10 МБ свободной памяти). Настраивается в settings.
+    cache_max: AtomicUsize,
 }
 
 /// Максимум треков в списке «недавно играло» (в веб-панели ~12).
@@ -93,7 +91,7 @@ impl Player {
             queue: Mutex::new(VecDeque::new()),
             recent: Mutex::new(VecDeque::new()),
             removed: Mutex::new(None),
-            likes: Mutex::new(HashMap::new()),
+            cache_max: AtomicUsize::new(1),
         })
     }
 
@@ -106,14 +104,32 @@ impl Player {
         self.current.lock().unwrap().clone()
     }
 
-    /// Обновить состояние лайка текущего трека и сохранить в персистентную
-    /// карту по id, чтобы при повторном включении трека сердечко осталось.
+    /// Обновить состояние лайка текущего трека. Статус хранится только в `Now`;
+    /// при повторном включении трека его подтягивает из VK `sync_liked`, поэтому
+    /// отдельная in-memory карта не нужна.
     pub fn set_liked(&self, liked: bool) {
-        let id = self.now.lock().unwrap().id.clone();
-        if !id.is_empty() {
-            self.likes.lock().unwrap().insert(id, liked);
-        }
         self.now.lock().unwrap().liked = liked;
+    }
+
+    /// Задать максимальное число декодированных треков в кеше (0 — кеш отключён).
+    pub fn set_cache_max(&self, n: usize) {
+        let max = n.max(0);
+        self.cache_max.store(max, Ordering::SeqCst);
+        // Если лимит уменьшили — подчищаем кеш до нужного размера.
+        if max == 0 {
+            self.cache.lock().unwrap().clear();
+        } else {
+            let mut cache = self.cache.lock().unwrap();
+            let mut extra: Vec<String> = cache.keys().cloned().collect();
+            extra.sort();
+            while cache.len() > max {
+                if let Some(k) = extra.pop() {
+                    cache.remove(&k);
+                } else {
+                    break;
+                }
+            }
+        }
     }
 
     /// Сыграть трек в фоне. Останавливает предыдущий. Возвращается сразу.
@@ -126,9 +142,9 @@ impl Player {
         self.stop();
         *self.current.lock().unwrap() = Some(track.clone());
         let gen_id = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        // Восстанавливаем статус лайка по id трека, чтобы при повторном
-        // включении сердечко в плеере не сбрасывалось.
-        let liked = self.likes.lock().unwrap().get(&track.id).copied().unwrap_or(false);
+        // Статус лайка берём из самого трека (track.liked). Для обычного поиска
+        // он false и подтягивается из VK отдельно (sync_liked); для «моих лайков»
+        // он true и сохраняется при авто-переходе по очереди.
         *self.now.lock().unwrap() = Now {
             id: track.id.clone(),
             artist: track.artist.clone(),
@@ -137,7 +153,7 @@ impl Player {
             cover: track.cover.clone(),
             playing: true,
             paused: false,
-            liked,
+            liked: track.liked,
         };
         // Позиция должна сразу показывать offset, поэтому стартуем «в прошлом».
         let offset = offset_secs.max(0.0);
@@ -505,13 +521,21 @@ impl Player {
             decode_mp3(&body)?
         };
 
-        // Кладём в кеш (с ограничением размера — вытесняем старые).
-        let mut cache = self.cache.lock().unwrap();
-        if cache.len() >= CACHE_MAX && !cache.contains_key(&track.id) {
-            cache.clear();
-        }
+        // Кладём в кеш, соблюдая настраиваемый лимит `cache_max` (0 — кеш
+        // отключён). При переполнении вытесняем лишние, оставляя последние.
+        let max = self.cache_max.load(Ordering::SeqCst);
         let decoded = Arc::new(Decoded { pcm, sample_rate });
-        cache.insert(track.id.clone(), Arc::clone(&decoded));
+        if max > 0 {
+            let mut cache = self.cache.lock().unwrap();
+            if cache.len() >= max && !cache.contains_key(&track.id) {
+                // Удаляем самый старый ключ (порядок вставки в HashMap не
+                // гарантирован, но на практике достаточно освободить место).
+                if let Some(oldest) = cache.keys().next().cloned() {
+                    cache.remove(&oldest);
+                }
+            }
+            cache.insert(track.id.clone(), Arc::clone(&decoded));
+        }
         Ok(decoded)
     }
 }

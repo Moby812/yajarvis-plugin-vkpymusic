@@ -26,8 +26,10 @@ pub struct VkPlugin {
 
 impl VkPlugin {
     pub fn new(settings: &Map<String, Value>) -> VkPlugin {
+        let player = Player::new();
+        player.set_cache_max(cache_max_from(settings));
         VkPlugin {
-            player: Player::new(),
+            player,
             data_dir: auth::data_dir(),
             token: Arc::new(Mutex::new(resolve_initial_token(settings))),
             creds: Arc::new(Mutex::new(Creds::from_settings(settings))),
@@ -54,6 +56,15 @@ impl VkPlugin {
             .and_then(Value::as_bool)
             .unwrap_or(true);
         self.talk_enabled.store(on, Ordering::SeqCst);
+        self.player.set_cache_max(cache_max_from(settings));
+    }
+}
+
+/// Прочитать лимит кеша декодированных треков из настроек (по умолчанию 1).
+fn cache_max_from(settings: &Map<String, Value>) -> usize {
+    match settings.get("cache_tracks").and_then(Value::as_u64) {
+        Some(n) => n.min(20) as usize,
+        None => 1,
     }
 }
 
@@ -472,6 +483,12 @@ fn handle_music(
             if tracks.is_empty() {
                 return Err("В понравившихся пока нет треков.".into());
             }
+            // Все треки из «Моих аудиозаписей» — «понравившиеся» по определению.
+            // Помечаем каждый, чтобы признак сохранялся при авто-переходе по
+            // очереди, а не только у первого трека.
+            for tr in tracks.iter_mut() {
+                tr.liked = true;
+            }
             if tracks.len() > 1 {
                 shuffle_tracks(&mut tracks);
             }
@@ -484,7 +501,6 @@ fn handle_music(
                     } else {
                         player.play_queue(track.clone(), rest);
                     }
-                    sync_liked(player, &t);
                     Ok(json!({
                         "value": track_to_json(&track),
                         "state": remote(player),

@@ -97,6 +97,7 @@ Field order in the settings (in the YaJarvis panel):
 - `login` (text) — VK login (with the password).
 - `password` (password) — VK password.
 - `otp_code` (password) — sign-in confirmation code (the last 4 digits of the number VK will call on the first music request, or SMS/app code). Filled only for login+password auth with 2FA enabled.
+- `cache_tracks` (number, default 1) — how many decoded tracks to keep in memory for instant seeking/replay. `0` — don't cache (for speakers with ~10 MB of free memory). Set above the `pause_on_talk` setting.
 - `pause_on_talk` (bool, enabled by default) — pause music while Jarvis is talking. Without it Jarvis's reply is inaudible over the music.
 - `token` (password, at the very bottom) — ready VK audio token, an alternative to the login+password pair.
 

@@ -22,6 +22,10 @@ pub struct Track {
     pub audio_id: i64,
     /// Жанр трека (VK `genre_id`), нужен для фильтрации по жанру.
     pub genre: i64,
+    /// «Понравившийся» ли трек (в «Моих аудиозаписях»). Несётся в самом треке,
+    /// чтобы статус сохранялся при авто-переходе по очереди, а не только для
+    /// первого трека.
+    pub liked: bool,
 }
 
 /// Ошибка VK API, чтобы вернуть понятный ответ модели.
@@ -377,6 +381,7 @@ fn track_from(v: &Value) -> Option<Track> {
         owner_id,
         audio_id,
         genre: v.get("genre_id").and_then(Value::as_i64).unwrap_or(0),
+        liked: false,
     })
 }
 
