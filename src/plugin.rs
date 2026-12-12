@@ -483,6 +483,12 @@ fn handle_music(
             if tracks.is_empty() {
                 return Err("В понравившихся пока нет треков.".into());
             }
+            // Все треки из «Моих аудиозаписей» — «понравившиеся» по определению.
+            // Помечаем каждый, чтобы признак сохранялся при авто-переходе по
+            // очереди, а не только у первого трека.
+            for tr in tracks.iter_mut() {
+                tr.liked = true;
+            }
             if tracks.len() > 1 {
                 shuffle_tracks(&mut tracks);
             }
@@ -495,10 +501,6 @@ fn handle_music(
                     } else {
                         player.play_queue(track.clone(), rest);
                     }
-                    // Трек уже в «Моих аудиозаписях» = «понравившийся» по
-                    // определению. Не проверяем через likes.isLiked (он про
-                    // явный лайк и может быть false) — сразу помечаем лайк.
-                    player.set_liked(true);
                     Ok(json!({
                         "value": track_to_json(&track),
                         "state": remote(player),

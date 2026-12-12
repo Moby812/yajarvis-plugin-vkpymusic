@@ -142,8 +142,9 @@ impl Player {
         self.stop();
         *self.current.lock().unwrap() = Some(track.clone());
         let gen_id = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        // Статус лайка сбрасывается в false при каждом play; реальный статус
-        // подтягивается из VK отдельно (sync_liked). In-memory карты нет.
+        // Статус лайка берём из самого трека (track.liked). Для обычного поиска
+        // он false и подтягивается из VK отдельно (sync_liked); для «моих лайков»
+        // он true и сохраняется при авто-переходе по очереди.
         *self.now.lock().unwrap() = Now {
             id: track.id.clone(),
             artist: track.artist.clone(),
@@ -152,7 +153,7 @@ impl Player {
             cover: track.cover.clone(),
             playing: true,
             paused: false,
-            liked: false,
+            liked: track.liked,
         };
         // Позиция должна сразу показывать offset, поэтому стартуем «в прошлом».
         let offset = offset_secs.max(0.0);
