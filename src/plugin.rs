@@ -495,7 +495,10 @@ fn handle_music(
                     } else {
                         player.play_queue(track.clone(), rest);
                     }
-                    sync_liked(player, &t);
+                    // Трек уже в «Моих аудиозаписях» = «понравившийся» по
+                    // определению. Не проверяем через likes.isLiked (он про
+                    // явный лайк и может быть false) — сразу помечаем лайк.
+                    player.set_liked(true);
                     Ok(json!({
                         "value": track_to_json(&track),
                         "state": remote(player),
