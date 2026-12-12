@@ -26,8 +26,10 @@ pub struct VkPlugin {
 
 impl VkPlugin {
     pub fn new(settings: &Map<String, Value>) -> VkPlugin {
+        let player = Player::new();
+        player.set_cache_max(cache_max_from(settings));
         VkPlugin {
-            player: Player::new(),
+            player,
             data_dir: auth::data_dir(),
             token: Arc::new(Mutex::new(resolve_initial_token(settings))),
             creds: Arc::new(Mutex::new(Creds::from_settings(settings))),
@@ -54,6 +56,15 @@ impl VkPlugin {
             .and_then(Value::as_bool)
             .unwrap_or(true);
         self.talk_enabled.store(on, Ordering::SeqCst);
+        self.player.set_cache_max(cache_max_from(settings));
+    }
+}
+
+/// Прочитать лимит кеша декодированных треков из настроек (по умолчанию 1).
+fn cache_max_from(settings: &Map<String, Value>) -> usize {
+    match settings.get("cache_tracks").and_then(Value::as_u64) {
+        Some(n) => n.min(20) as usize,
+        None => 1,
     }
 }
 
