@@ -354,15 +354,28 @@ fn track_from(v: &Value) -> Option<Track> {
     })
 }
 
+/// Признак того, что VK-ошибка — это «доступ запрещён» (код 15).
+/// На такие треки VK не даёт лайкнуть/сохранить, и это не сбой, а ограничение
+/// конкретного трека (сообщество, эксклюзив, недоступность для токена).
+fn is_access_denied(e: &VkError) -> bool {
+    e.0.contains("ошибка 15")
+        || e.0.contains("error 15")
+        || e.0.to_lowercase().contains("access denied")
+}
+
 /// Поставить или убрать лайк треку через VK API.
 ///
 /// Используем оба механизма сразу:
 /// - `likes.add` / `likes.delete` (`type=audio`) — собственно лайк;
 /// - `audio.add` — добавление в «Мои аудиозаписи» (для него нужен доступ к
-///   аудио в токене). `audio.add` можно вызвать только при лайке; при снятии
-///   лайка его не трогаем (VK не удаляет из «Моих аудиозаписей» по `likes.delete`).
+///   аудио в токене). Именно `audio.add` попадает в «понравившиеся».
 ///
-/// Возвращает новое состояние лайка (`true` — лайк стоит) и сообщение.
+/// VK по-разному разрешает лайкать треки из очереди: на часть прав нет
+/// (access denied). Это не сбой, поэтому на такие треки не падаем сырой
+/// ошибкой, а даём понятное сообщение. Если `likes.add` запрещён, но
+/// `audio.add` прошёл — лайк всё равно считается поставленным.
+///
+/// Возвращает новое состояние лайка (`true` — лайк стоит).
 pub fn set_like(token: &str, track: &Track, liked: bool) -> Result<bool, VkError> {
     if track.owner_id == 0 || track.audio_id == 0 {
         return Err(VkError(
@@ -372,8 +385,9 @@ pub fn set_like(token: &str, track: &Track, liked: bool) -> Result<bool, VkError
     let owner = track.owner_id.to_string();
     let item = track.audio_id.to_string();
     if liked {
-        // 1) Лайк.
-        let _ = api_get(
+        // 1) Лайк. Access denied не пробрасываем — всё равно пробуем сохранить
+        //    в «Мои аудиозаписи»; другие ошибки — это настоящий сбой.
+        match api_get(
             token,
             "likes.add",
             &[
@@ -381,19 +395,31 @@ pub fn set_like(token: &str, track: &Track, liked: bool) -> Result<bool, VkError
                 ("owner_id", owner.clone()),
                 ("item_id", item.clone()),
             ],
-        )?;
-        // 2) Сохранение в «Мои аудиозаписи» — игнорируем ошибку, если нет прав.
-        let _ = api_get(
+        ) {
+            Err(e) if !is_access_denied(&e) => return Err(e),
+            _ => {}
+        }
+        // 2) Сохранение в «Мои аудиозаписи». Это основная операция: именно она
+        //    добавляет трек в «понравившиеся». Если и она запрещена — понятная
+        //    ошибка вместо сырого «VK ошибка 15».
+        if let Err(e) = api_get(
             token,
             "audio.add",
             &[
                 ("audio_id", item.clone()),
                 ("owner_id", owner.clone()),
             ],
-        );
+        ) {
+            if is_access_denied(&e) {
+                return Err(VkError(
+                    "VK не позволяет сохранить этот трек (доступ запрещён).".into(),
+                ));
+            }
+            return Err(e);
+        }
         Ok(true)
     } else {
-        let _ = api_get(
+        api_get(
             token,
             "likes.delete",
             &[
