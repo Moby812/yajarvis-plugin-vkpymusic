@@ -5,7 +5,7 @@
 //! `curl_cffi` с `impersonate="chrome110"`. Плагин делает то же самое, но бандлит
 //! бинарь `curl_chrome110` и вызывает его для всех запросов к oauth и API аудио.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// User-Agent мобильного VK-клиента, как в TokenReceiver (VkMobileClient).
 const USER_AGENT: &str =
@@ -28,20 +28,42 @@ const DEVICE_FILE: &str = "vk_device.txt";
 /// Гарантировать право на исполнение для curl_chrome110 и curl-impersonate.
 /// Некоторые zip-установщики плагинов не сохраняют exec-бит, и запуск падает
 /// с "Permission denied (os error 13)". Поэтому выставляем его перед каждым запуском.
+///
+/// `bin` — путь к каталогу бандла (`<data>/../curl-impersonate`). Внутри лежат
+/// два файла: обёртка `curl_chrome110` и сам бинарь `curl-impersonate`.
+///
+/// ВАЖНО: раньше здесь вызывался `canonicalize(bin)` и результат трактовался как
+/// файл-обёртка. Если `bin` — каталог (а это штатная раскладка плагина), то
+/// `canonicalize` возвращает сам каталог, и `Command::new` пытался запустить
+/// каталог: «Permission denied (os error 13)». Теперь ищем исполняемые файлы
+/// внутри каталога, а если передан файл — работаем с ним и его соседом.
 #[cfg(unix)]
 fn ensure_executable(bin: &Path) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
 
-    let wrapper = std::fs::canonicalize(bin)
+    let path = std::fs::canonicalize(bin)
         .map_err(|e| format!("не найден бандл curl-impersonate: {e}"))?;
-    let parent = wrapper
-        .parent()
-        .ok_or_else(|| "нет каталога бандла".to_string())?;
 
-    // Сам бинарь curl-impersonate — в том же каталоге, что и обёртка.
-    let imp = parent.join("curl-impersonate");
+    // Каталог бандла: передан каталог — берём его, передан файл — его каталог.
+    let dir = if path.is_dir() {
+        path
+    } else {
+        path.parent()
+            .ok_or_else(|| "нет каталога бандла".to_string())?
+            .to_path_buf()
+    };
 
-    for f in [&wrapper, &imp] {
+    // Оба файла бандла: обёртка и сам бинарь. Отсутствие хотя бы одного — ошибка:
+    // без бинаря обёртка всё равно не запустится, а понятное сообщение лучше
+    // «Permission denied».
+    let files = [dir.join("curl_chrome110"), dir.join("curl-impersonate")];
+    for f in &files {
+        if !f.is_file() {
+            return Err(format!("в бандле нет файла {}", f.display()));
+        }
+    }
+
+    for f in &files {
         let mut perm = std::fs::metadata(f)
             .map_err(|e| format!("метаданные {}: {e}", f.display()))?
             .permissions();
@@ -163,6 +185,23 @@ fn random_device_id() -> String {
     format!("{}:{}", android_id, gcm)
 }
 
+/// Путь, который нужно передать в `Command::new`.
+///
+/// `imp` — каталог бандла (`<data>/../curl-impersonate`), но может прийти и
+/// файл-обёртка. Если это каталог, запускаем бинарь `curl-impersonate` внутри
+/// него; иначе — переданный путь как есть.
+///
+/// Регрессия: раньше путь не разрешался и в `Command::new` попадал каталог —
+/// ядро пыталось выполнить его и падало с «Permission denied (os error 13)»,
+/// из-за чего не работал ни один запрос к VK.
+fn resolve_exe(imp: &Path) -> PathBuf {
+    if imp.is_dir() {
+        imp.join("curl-impersonate")
+    } else {
+        imp.to_path_buf()
+    }
+}
+
 /// Общая обёртка запуска curl-impersonate с отпечатком Chrome 110.
 fn run_curl(
     imp: &Path,
@@ -170,7 +209,8 @@ fn run_curl(
     custom_headers: bool,
     url: &str,
 ) -> Result<Vec<u8>, String> {
-    let mut cmd = std::process::Command::new(imp);
+    let exe = resolve_exe(imp);
+    let mut cmd = std::process::Command::new(&exe);
     cmd.arg("--silent")
         // -k: статический musl-бинарь не встраивает корневые CA-сертификаты, а на
         // колонке системного CA-бандла нет — curl падает с exit 77 (CURLE_SSL_CACERT_BADFILE).
@@ -245,4 +285,38 @@ fn run_curl(
     }
 
     Ok(output.stdout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    /// Регрессия: `run_curl` должен запускать ФАЙЛ бандла, а не каталог.
+    ///
+    /// Раньше в `Command::new` попадал каталог `<data>/../curl-impersonate`, и
+    /// любой запрос к VK падал с «Permission denied (os error 13)»: ядро
+    /// пыталось выполнить каталог. Тест фиксирует, что путь резолвится в файл.
+    #[test]
+    fn resolves_bundle_dir_to_executable() {
+        let dir = std::env::temp_dir().join(format!("vkpymusic-curl-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Каталог бандла с двумя файлами, как в релизном архиве.
+        let wrapper = dir.join("curl_chrome110");
+        let binary = dir.join("curl-impersonate");
+        std::fs::write(&wrapper, b"#!/bin/sh\n").unwrap();
+        std::fs::write(&binary, b"#!/bin/sh\n").unwrap();
+
+        // Передан каталог — запускать нужно файл внутри, а не сам каталог.
+        let resolved = resolve_exe(&dir);
+        assert_eq!(resolved, binary);
+        assert!(resolved.is_file(), "должен резолвиться в файл, а не в каталог");
+
+        // Передан файл — возвращается он сам.
+        assert_eq!(resolve_exe(&binary), binary);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

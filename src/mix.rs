@@ -22,11 +22,23 @@ use std::collections::HashSet;
 
 /// Эндпоинт внутреннего API: методы каталога и миксов работают только по POST.
 const INTERNAL_BASE: &str = "https://api.vk.ru/method/";
-/// Версия внутреннего клиента. С 5.x музыкальные методы не работают.
-const INTERNAL_V: &str = "8.154";
+/// Версия API для запросов микса.
+///
+/// Проверено живыми запросами: токен, который плагин получает через
+/// `oauth.vk.com/token` (VkMobileClient), **принимается на 5.131 и отвергается
+/// на 8.154** (ошибка 1117 «Access token has expired»). На 5.131 каталог и
+/// `audio.getStreamMixAudios` работают, поэтому используем его.
+///
+/// 8.154 из документации VK Музыки рассчитана на токены Android-клиента
+/// VK Музыка, а не на токены сторонних приложений.
+const INTERNAL_V: &str = "5.131";
 /// Сколько разделов каталога просматривать в поисках микса.
 const MAX_SECTIONS: usize = 6;
-/// Порция треков микса за один запрос (VK обычно отдаёт 10–30).
+/// Порция треков микса за один запрос.
+///
+/// ВАЖНО: VK игнорирует этот параметр и отдаёт по 3–5 треков на порцию
+/// (`append`), а начиная с `append=2` отвечает ошибкой 10 (internal error).
+/// Поэтому одного микса не хватает на очередь — см. `fetch_filled`.
 pub const MIX_BATCH: u32 = 25;
 
 /// Сколько треков стараемся держать в очереди, пока играет микс.
@@ -393,30 +405,71 @@ pub fn fetch_page(token: &str, mix_id: &str, append: u32, count: u32) -> Result<
 
 /// Загрузить порцию микса, добирая её до `target` треков.
 ///
-/// VK не обязан соблюдать `count`: в ответе может прийти 2–3 записи (или
-/// меньше, если часть недоступна по региону/подписке). Тогда очередь из трёх
-/// треков заканчивается почти сразу и подкачка срабатывает на каждом переходе.
-/// Поэтому продолжаем запрашивать следующие `append`-порции, пока не наберём
-/// `target` уникальных треков или VK не начнёт отдавать пусто/дубликаты.
+/// Что показали живые запросы к VK:
+///  - `count` игнорируется: микс всегда отдаёт 3–5 треков на порцию;
+///  - `append` работает только как 0 и 1, дальше VK отвечает ошибкой 10
+///    (internal error) — то есть с одного микса набрать 20 треков невозможно.
 ///
-/// Возвращает `(треки, следующий append)`. Второе значение — номер порции, с
-/// которого продолжать подкачку: важно вернуть его, а не `append + 1`, потому
-/// что добор мог уйти на несколько порций вперёд.
+/// Поэтому добор двухступенчатый: сначала берём порции микса, пока VK отдаёт,
+/// затем добираем остаток из `audio.getRecommendations` — это тоже персональные
+/// рекомендации пользователя (проверено: отдаёт 25 треков за запрос), и они
+/// логично продолжают микс.
+///
+/// Возвращает `(треки, следующий append)`.
 pub fn fetch_filled(
     token: &str,
     mix_id: &str,
     append: u32,
     target: usize,
 ) -> Result<(Vec<Track>, u32), VkError> {
-    fill_from(append, target, |page, ask| {
+    // Шаг 1 — сам микс. Ошибка 10 означает «порции кончились», а не сбой:
+    // накопленное сохраняем и переходим к добору из рекомендаций.
+    let (mut out, next) = fill_from(append, target, |page, ask| {
         fetch_page(token, mix_id, page, ask)
-    })
+    })?;
+
+    // Шаг 2 — рекомендации, если микс не дал нужного размера очереди.
+    if out.len() < target {
+        let need = target - out.len();
+        if let Ok(extra) = recommendations(token, need as u32) {
+            let mut seen: HashSet<String> = out.iter().map(|t| t.id.clone()).collect();
+            for t in extra {
+                if out.len() >= target {
+                    break;
+                }
+                if seen.insert(t.id.clone()) {
+                    out.push(t);
+                }
+            }
+        }
+    }
+
+    Ok((out, next))
+}
+
+/// Ошибка 10 — внутренняя ошибка VK. Для микса это штатный признак того, что
+/// порции закончились (проверено: `append` >= 2 всегда даёт её).
+fn is_internal_error(e: &VkError) -> bool {
+    e.0.contains("ошибка 10") || e.0.contains("error 10")
+}
+
+/// Персональные рекомендации пользователя (`audio.getRecommendations`).
+///
+/// Резервный источник для добора очереди микса: отдаёт по 25 треков за запрос
+/// и работает на том же токене, что и микс.
+pub fn recommendations(token: &str, count: u32) -> Result<Vec<Track>, VkError> {
+    let resp = api_post(token, "audio.getRecommendations", &[("count", count.to_string())])?;
+    Ok(tracks_from(&resp))
 }
 
 /// Ядро добора, отделённое от сети ради тестов.
 ///
 /// `fetch(page, ask)` загружает одну порцию (`ask` — сколько просим).
 /// Возвращает накопленные треки и номер следующей порции.
+///
+/// Ошибка 10 (внутренняя ошибка VK) считается **концом порций**, а не сбоем:
+/// для микса это штатное поведение (`append` >= 2 всегда даёт её), и терять
+/// уже набранные треки нельзя. Прочие ошибки пробрасываются.
 fn fill_from<F>(append: u32, target: usize, fetch: F) -> Result<(Vec<Track>, u32), VkError>
 where
     F: Fn(u32, u32) -> Result<Vec<Track>, VkError>,
@@ -432,7 +485,12 @@ where
         }
         // Просим с запасом: часть треков отфильтруется (нет потока, дубликат).
         let ask = (need as u32).saturating_mul(2).max(MIX_BATCH.min(need as u32));
-        let page = fetch(next, ask)?;
+        let page = match fetch(next, ask) {
+            Ok(v) => v,
+            // Порции кончились — отдаём то, что уже набрали.
+            Err(e) if is_internal_error(&e) => break,
+            Err(e) => return Err(e),
+        };
         if page.is_empty() {
             // Поток исчерпан или VK не даёт больше — дальше просить нечего.
             return Ok((out, next));
@@ -878,6 +936,34 @@ mod tests {
         .unwrap();
         assert_eq!(tracks.len(), 2, "дубликаты не должны накапливаться");
         assert_eq!(calls.borrow().len(), 2, "вторая порция дубликатов — стоп");
+    }
+
+    /// Ошибка 10 от VK — штатный конец порций микса, а не сбой: накопленное
+    /// сохраняется, добор завершается без ошибки.
+    #[test]
+    fn internal_error_is_treated_as_end_of_pages() {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let (tracks, next) = fill_from(0, 20, |append, _ask| {
+            calls.borrow_mut().push(append);
+            match append {
+                // VK отдаёт 3 трека на порциях 0 и 1...
+                0 | 1 => Ok((0..3).map(|i| fake_track(&format!("t{append}_{i}"))).collect()),
+                // ...а дальше — ошибка 10.
+                _ => Err(VkError("VK ошибка 10: internal error".into())),
+            }
+        })
+        .unwrap();
+        assert_eq!(tracks.len(), 6, "накопленное не должно теряться");
+        assert_eq!(next, 2, "следующая порция — после успешных");
+    }
+
+    /// Ошибка, отличная от 10, остаётся ошибкой (её не глотаем).
+    #[test]
+    fn real_error_propagates() {
+        let r = fill_from(0, 20, |_append, _ask| {
+            Err(VkError("VK ошибка 5: авторизация не удалась".into()))
+        });
+        assert!(r.is_err(), "ошибка авторизации должна пробрасываться");
     }
 
     fn fake_track(id: &str) -> Track {
