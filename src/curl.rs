@@ -290,7 +290,6 @@ fn run_curl(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     /// Регрессия: `run_curl` должен запускать ФАЙЛ бандла, а не каталог.
     ///

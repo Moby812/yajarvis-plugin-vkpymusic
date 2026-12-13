@@ -30,6 +30,9 @@ pub struct VkPlugin {
 
 impl VkPlugin {
     pub fn new(settings: &Map<String, Value>) -> VkPlugin {
+        // Разово прибираем aplay, оставшиеся от прошлого запуска: если плагин
+        // падал, его процессы могли пережить родителя и накопиться.
+        crate::player::reap_orphan_aplay();
         let player = Player::new();
         player.set_cache_max(cache_max_from(settings));
         VkPlugin {

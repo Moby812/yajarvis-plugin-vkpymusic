@@ -455,7 +455,10 @@ impl Player {
         *self.started_at.lock().unwrap() = None;
         let pid = self.aplay_pid.swap(0, Ordering::SeqCst);
         if pid != 0 {
-            signal(pid as i32, libc::SIGTERM);
+            // Одного SIGTERM мало: aplay, застрявший в ALSA, его не обрабатывает
+            // и остаётся висеть — так накапливались десятки процессов. Поэтому
+            // гасим с эскалацией до SIGKILL (см. `kill_pid`).
+            kill_pid(pid);
         }
         let mut n = self.now.lock().unwrap();
         n.playing = false;
@@ -725,8 +728,16 @@ impl<'a> AplaySink<'a> {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {
                 eprintln!("vkpymusic: aplay закрыт (broken pipe), перезапускаю");
-                self.restart();
-                self.w.write_all(bytes)
+                // Если перезапуск не удался — возвращаем ошибку, а не пишем в
+                // мёртвый пайп: иначе вызов повторялся бы бесконечно, каждый раз
+                // печатая «перезапускаю» и оставляя процесс-зомби.
+                match self.restart() {
+                    Ok(()) => self.w.write_all(bytes),
+                    Err(e) => Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        format!("не удалось перезапустить aplay: {e}"),
+                    )),
+                }
             }
             Err(e) => Err(e),
         }
@@ -736,15 +747,67 @@ impl<'a> AplaySink<'a> {
         self.w.flush()
     }
 
-    fn restart(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        if let Ok((child, stdin)) = spawn_aplay() {
-            self.child = child;
-            self.w = BufWriter::new(stdin);
-            self.pid.store(self.child.id(), Ordering::SeqCst);
+    /// Перезапустить aplay. При неудаче `self.pid` обнуляется, чтобы `stop()`
+    /// и пауза не пытались управлять уже убитым процессом.
+    fn restart(&mut self) -> Result<(), String> {
+        kill_child(&mut self.child);
+        let (child, stdin) = match spawn_aplay() {
+            Ok(v) => v,
+            Err(e) => {
+                // Нового процесса нет — старый уже убит. Сбрасываем PID, иначе
+                // он указывал бы на несуществующий/чужой процесс.
+                self.pid.store(0, Ordering::SeqCst);
+                return Err(e);
+            }
+        };
+        self.child = child;
+        self.w = BufWriter::new(stdin);
+        self.pid.store(self.child.id(), Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+impl Drop for AplaySink<'_> {
+    /// Гарантированно погасить aplay при выходе из области видимости.
+    ///
+    /// Без этого процесс оставался жить: `drop(sink)` закрывал только stdin, а
+    /// зависший в ALSA aplay так и висел. Именно отсюда копились десятки
+    /// процессов в системе.
+    fn drop(&mut self) {
+        kill_child(&mut self.child);
+        // PID обнуляем только если он всё ещё наш: за время воспроизведения
+        // его мог перезаписать новый поток.
+        if self.pid.load(Ordering::SeqCst) == self.child.id() {
+            self.pid.store(0, Ordering::SeqCst);
         }
     }
+}
+
+/// Надёжно завершить процесс aplay: SIGTERM → пауза → SIGKILL → wait().
+///
+/// `SIGTERM` одного недостаточно: aplay, застрявший в блокирующем вызове ALSA
+/// (типичная ситуация при конфликте за звуковое устройство), сигнал не
+/// обрабатывает и продолжает висеть. Поэтому через короткую паузу добиваем
+/// `SIGKILL`, а `wait()` переподхватывает процесс, чтобы не оставался зомби.
+fn kill_child(child: &mut Child) {
+    // Уже завершился — только переподхватываем.
+    if let Ok(Some(_)) = child.try_wait() {
+        return;
+    }
+    let pid = child.id();
+    signal(pid as i32, libc::SIGTERM);
+
+    // Даём шанс завершиться штатно (до ~150 мс), проверяя каждые 15 мс.
+    for _ in 0..10 {
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        if let Ok(Some(_)) = child.try_wait() {
+            return;
+        }
+    }
+
+    // Не отреагировал — добиваем.
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// Ресемплировать моно PCM s16 до OUT_RATE и записать в aplay через `sink`.
@@ -793,6 +856,102 @@ fn signal(pid: i32, sig: libc::c_int) {
 }
 #[cfg(not(unix))]
 fn signal(_pid: i32, _sig: libc::c_int) {}
+
+/// Погасить aplay по PID с эскалацией: SIGTERM → пауза → SIGKILL.
+///
+/// Используется в `stop()`, где есть только PID (без `Child`), поэтому
+/// переподхват зомби здесь не сделать — этим занимается `kill_child`.
+/// Процесс, которого уже нет, игнорируется (`kill` вернёт ошибку).
+fn kill_pid(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    signal(pid as i32, libc::SIGTERM);
+    for _ in 0..10 {
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        if !pid_alive(pid) {
+            return;
+        }
+    }
+    signal(pid as i32, libc::SIGKILL);
+}
+
+/// Жив ли процесс (сигнал 0 не доставляет сигнал, только проверяет).
+///
+/// Зомби (завершившийся, но не переподхваченный родителем) считается мёртвым:
+/// он не потребляет память и не держит ALSA, а `kill` на нём ничего не сделает.
+#[cfg(unix)]
+fn pid_alive(pid: u32) -> bool {
+    if unsafe { libc::kill(pid as i32, 0) } != 0 {
+        return false;
+    }
+    // Состояние `Z` в /proc/<pid>/stat — зомби.
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{}/stat", pid)) else {
+        // /proc может быть недоступен — доверяем kill(0).
+        return true;
+    };
+    let state = stat
+        .rsplit_once(')')
+        .and_then(|(_, rest)| rest.trim().chars().next());
+    state != Some('Z')
+}
+#[cfg(not(unix))]
+fn pid_alive(_pid: u32) -> bool {
+    false
+}
+
+/// Прибрать осиротевшие `aplay`, оставшиеся от предыдущего запуска плагина.
+///
+/// Когда плагин падал/перезапускался, его aplay-процессы могли пережить
+/// родителя и накопиться. `PR_SET_PDEATHSIG` защищает только от штатного
+/// завершения, поэтому при старте делаем разовую уборку: завершаем aplay,
+/// которые читают тот же raw-поток (наши, по аргументам командной строки),
+/// но не чужие процессы (например, aplay самого ядра).
+#[cfg(unix)]
+pub fn reap_orphan_aplay() {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return;
+    };
+    let me = std::process::id();
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let Some(pid) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        if pid == me {
+            continue;
+        }
+        // Командная строка процесса: /proc/<pid>/cmdline (разделители — NUL).
+        let Ok(raw) = std::fs::read(format!("/proc/{}/cmdline", pid)) else {
+            continue;
+        };
+        let cmd = String::from_utf8_lossy(&raw).replace('\0', " ");
+        if !cmd.contains("aplay") || !cmd.contains("-t raw") {
+            continue;
+        }
+        // Наш формат: -f S16_LE -r 48000 -c 1. Чужой aplay сюда не попадёт.
+        if !(cmd.contains("S16_LE") && cmd.contains("48000")) {
+            continue;
+        }
+        // Родитель не мы — значит процесс осиротел (предыдущий запуск плагина).
+        let ppid = std::fs::read_to_string(format!("/proc/{}/stat", pid))
+            .ok()
+            .and_then(|s| {
+                // Формат: pid (comm) state ppid ...; comm может содержать пробелы
+                // и скобки, поэтому берём поле после последней ')'.
+                let tail = s.rsplit_once(')')?.1.trim();
+                tail.split_whitespace().nth(1)?.parse::<u32>().ok()
+            });
+        if ppid == Some(me) {
+            continue;
+        }
+        eprintln!("vkpymusic: убираю осиротевший aplay (pid {pid})");
+        signal(pid as i32, libc::SIGKILL);
+    }
+}
+
+#[cfg(not(unix))]
+pub fn reap_orphan_aplay() {}
 
 fn spawn_aplay() -> Result<(Child, ChildStdin), String> {
     let mut cmd = Command::new(if Path::new("/usr/bin/aplay").exists() {
@@ -1136,5 +1295,71 @@ mod tests {
         assert!(p.refill());
         assert!(p.refill());
         assert_eq!(*calls.lock().unwrap(), vec![1, 3]);
+    }
+
+    /// Запустить долгоживущий процесс, изображающий зависший aplay.
+    #[cfg(unix)]
+    fn spawn_stubborn() -> Child {
+        let mut cmd = Command::new("sh");
+        // Игнорируем SIGTERM — как aplay, застрявший в ALSA.
+        cmd.arg("-c").arg("trap '' TERM; sleep 60");
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        cmd.spawn().expect("не удалось запустить тестовый процесс")
+    }
+
+    /// `kill_child` обязан добить процесс, который игнорирует SIGTERM.
+    ///
+    /// Регрессия: раньше `stop()`/`restart()` полагались только на SIGTERM,
+    /// а aplay, зависший в ALSA, его не обрабатывает — процессы копились.
+    #[cfg(unix)]
+    #[test]
+    fn kill_child_escalates_to_sigkill() {
+        let mut child = spawn_stubborn();
+        let pid = child.id();
+        assert!(pid_alive(pid), "процесс должен быть жив до убийства");
+
+        kill_child(&mut child);
+
+        // После kill_child процесс переподхвачен: try_wait отдаёт статус.
+        let status = child.try_wait().expect("try_wait");
+        assert!(status.is_some(), "процесс должен быть завершён и переподхвачен");
+        assert!(!pid_alive(pid), "процесс не должен оставаться живым");
+    }
+
+    /// `kill_child` не падает на уже завершённом процессе.
+    #[cfg(unix)]
+    #[test]
+    fn kill_child_handles_finished_process() {
+        let mut child = Command::new("true")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("не удалось запустить true");
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        kill_child(&mut child); // не должно паниковать
+    }
+
+    /// `kill_pid` добивает процесс, игнорирующий SIGTERM (путь `stop()`).
+    #[cfg(unix)]
+    #[test]
+    fn kill_pid_escalates() {
+        let child = spawn_stubborn();
+        let pid = child.id();
+        // Не держим Child — имитируем stop(), где есть только PID.
+        std::mem::forget(child);
+        assert!(pid_alive(pid));
+
+        kill_pid(pid);
+
+        // Даём ядру время переподхватить процесс (у нас он теперь сирота).
+        for _ in 0..20 {
+            if !pid_alive(pid) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!pid_alive(pid), "процесс должен быть убит");
     }
 }
