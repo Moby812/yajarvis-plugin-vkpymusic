@@ -82,11 +82,11 @@ fn tools() -> Vec<Value> {
         json!({
             "type": "function",
             "name": "vk_search",
-            "description": "Ищет музыку в ВКонтакте и возвращает короткий список найденных треков (без воспроизведения).",
+            "description": "Ищет музыку в ВКонтакте по названию песни или исполнителю и возвращает короткий список найденных треков (без воспроизведения). Не используй для «моего микса»: «микс» без названия жанра или исполнителя — это персональная подборка, её включает play_music с запросом «мой микс».",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "Название песни или исполнитель"}
+                    "query": {"type": "string", "description": "Название песни или исполнитель. Не передавай сюда «микс»/«мой микс»."}
                 },
                 "required": ["query"]
             }
@@ -170,6 +170,15 @@ impl Plugin for VkPlugin {
                         "что играет" | "какая музыка" => {
                             Ok(json!(status(&player)))
                         }
+                        // «включи мой микс», «мой микс», «включи микс», «микс».
+                        //
+                        // ВАЖНО: быстрая команда вызывается с таймаутом 2 с
+                        // (plugins/mod.rs → command_outcome), а микс делает
+                        // несколько сетевых запросов к VK. Поэтому здесь только
+                        // явные формулировки, а полноценное включение — через
+                        // op `play`/`play_playlist` (там таймаут 70 с). Если
+                        // микс не успел, ядро откатится к модели, и та вызовет
+                        // play_music с «мой микс».
                         "включи мой микс" | "мой микс" | "включи микс" | "микс" => {
                             let msg = ensure_token(&creds, &token, &data_dir);
                             if !msg.is_empty() {
@@ -205,15 +214,25 @@ impl Plugin for VkPlugin {
                     let args = &params["arguments"];
                     let result = match name {
                         "vk_search" => {
-                            let msg = ensure_token(&creds, &token, &data_dir);
-                            if !msg.is_empty() {
-                                msg
+                            let q = args["query"].as_str().unwrap_or("");
+                            // «микс» — это не название трека, а персональная
+                            // подборка VK. Поиск по такому запросу вернул бы
+                            // случайные треки со словом «микс» в названии,
+                            // поэтому направляем модель в play_music.
+                            if mix::mix_hint(q).is_some() {
+                                "«Микс» — это не название трека, а персональная подборка ВКонтакте. \
+                                 Чтобы её включить, вызови play_music с query «мой микс»."
+                                    .to_string()
                             } else {
-                                let t = current_token(&token, &data_dir);
-                                let q = args["query"].as_str().unwrap_or("");
-                                match vk::search(&t, q, 5) {
-                                    Ok(tracks) => vk::format_tracks(&tracks, 5),
-                                    Err(e) => e.to_string(),
+                                let msg = ensure_token(&creds, &token, &data_dir);
+                                if !msg.is_empty() {
+                                    msg
+                                } else {
+                                    let t = current_token(&token, &data_dir);
+                                    match vk::search(&t, q, 5) {
+                                        Ok(tracks) => vk::format_tracks(&tracks, 5),
+                                        Err(e) => e.to_string(),
+                                    }
                                 }
                             }
                         }
