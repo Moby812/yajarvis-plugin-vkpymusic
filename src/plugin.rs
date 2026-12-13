@@ -6,12 +6,13 @@
 //! обновлять токен после ввода СМС-кода.
 
 use crate::auth::{self, AuthErr, Creds};
+use crate::mix;
 use crate::player::Player;
 use crate::talk::TalkWatcher;
 use crate::vk::{self, Track};
 use jarvis_plugin_sdk::{Map, Plugin, Response, Value, json};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 const NO_TOKEN: &str = "Не получен VK токен для аудио. Укажите логин и пароль в настройках (или готовый токен) и проверьте токен командой «проверь вк токен».";
@@ -22,6 +23,9 @@ pub struct VkPlugin {
     token: Arc<Mutex<String>>,
     creds: Arc<Mutex<Creds>>,
     talk_enabled: Arc<AtomicBool>,
+    /// Сколько треков «Моего микса» набирать в очередь (настройка `mix_queue`).
+    /// Меняется на лету через `configure`, поэтому в `AtomicUsize`.
+    mix_queue: Arc<AtomicUsize>,
 }
 
 impl VkPlugin {
@@ -39,6 +43,7 @@ impl VkPlugin {
                     .and_then(Value::as_bool)
                     .unwrap_or(true),
             )),
+            mix_queue: Arc::new(AtomicUsize::new(mix_queue_from(settings))),
         }
     }
 
@@ -57,6 +62,7 @@ impl VkPlugin {
             .unwrap_or(true);
         self.talk_enabled.store(on, Ordering::SeqCst);
         self.player.set_cache_max(cache_max_from(settings));
+        self.mix_queue.store(mix_queue_from(settings), Ordering::SeqCst);
     }
 }
 
@@ -65,6 +71,19 @@ fn cache_max_from(settings: &Map<String, Value>) -> usize {
     match settings.get("cache_tracks").and_then(Value::as_u64) {
         Some(n) => n.min(20) as usize,
         None => 1,
+    }
+}
+
+/// Сколько треков «Моего микса» набирать в очередь (настройка `mix_queue`).
+///
+/// VK отдаёт микс порциями и часто меньше запрошенного, поэтому плагин добирает
+/// порции, пока не наберёт этот размер. 0 и слишком большие значения
+/// ограничиваем: 1 — минимум (иначе очередь всегда пуста), 50 — потолок, чтобы
+/// не заваливать колонку запросами к VK и памятью.
+fn mix_queue_from(settings: &Map<String, Value>) -> usize {
+    match settings.get("mix_queue").and_then(Value::as_u64) {
+        Some(n) => (n as usize).clamp(1, 50),
+        None => mix::MIX_QUEUE_TARGET,
     }
 }
 
@@ -81,11 +100,11 @@ fn tools() -> Vec<Value> {
         json!({
             "type": "function",
             "name": "vk_search",
-            "description": "Ищет музыку в ВКонтакте и возвращает короткий список найденных треков (без воспроизведения).",
+            "description": "Ищет музыку в ВКонтакте по названию песни или исполнителю и возвращает короткий список найденных треков (без воспроизведения). Не используй для «моего микса»: «микс» без названия жанра или исполнителя — это персональная подборка, её включает play_music с запросом «мой микс».",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "Название песни или исполнитель"}
+                    "query": {"type": "string", "description": "Название песни или исполнитель. Не передавай сюда «микс»/«мой микс»."}
                 },
                 "required": ["query"]
             }
@@ -130,12 +149,16 @@ impl Plugin for VkPlugin {
         let token = Arc::clone(&self.token);
         let creds = Arc::clone(&self.creds);
         let data_dir = self.data_dir.clone();
+        // Размер очереди микса читаем на каждый запрос: настройку можно
+        // поменять в панели, не перезапуская плагин.
+        let mix_queue = Arc::clone(&self.mix_queue);
 
         Box::pin(async move {
             match method.as_str() {
                 "command" => {
                     let text = params.as_str().unwrap_or("");
                     eprintln!("vkpymusic: command <<< {:?}", text);
+                    let mix_queue = mix_queue.load(Ordering::SeqCst);
                     // «вк код <число>» — ввод кода двухфакторного подтверждения VK.
                     if let Some(code) = text.strip_prefix("вк код ") {
                         let code = code.trim();
@@ -149,7 +172,7 @@ impl Plugin for VkPlugin {
                     }
                     match text {
                         "стоп музыка" | "останови музыку" => {
-                            player.stop();
+                            player.stop_and_clear();
                             Ok(json!("Остановил музыку."))
                         }
                         "пауза" => {
@@ -168,6 +191,29 @@ impl Plugin for VkPlugin {
                         }
                         "что играет" | "какая музыка" => {
                             Ok(json!(status(&player)))
+                        }
+                        // «включи мой микс», «мой микс», «включи микс», «микс».
+                        //
+                        // ВАЖНО: быстрая команда вызывается с таймаутом 2 с
+                        // (plugins/mod.rs → command_outcome), а микс делает
+                        // несколько сетевых запросов к VK. Поэтому здесь только
+                        // явные формулировки, а полноценное включение — через
+                        // op `play`/`play_playlist` (там таймаут 70 с). Если
+                        // микс не успел, ядро откатится к модели, и та вызовет
+                        // play_music с «мой микс».
+                        "включи мой микс" | "мой микс" | "включи микс" | "микс" => {
+                            let msg = ensure_token(&creds, &token, &data_dir);
+                            if !msg.is_empty() {
+                                return Ok(json!(msg));
+                            }
+                            let t = current_token(&token, &data_dir);
+                            match play_mix(&player, &t, mix_queue) {
+                                Ok((found, track)) => Ok(json!(format!(
+                                    "Включил {}: {} - {}.",
+                                    found.title, track.artist, track.title
+                                ))),
+                                Err(e) => Ok(json!(e)),
+                            }
                         }
                         "проверь вк токен" | "статус вк музыки" => {
                             let msg = ensure_token(&creds, &token, &data_dir);
@@ -190,15 +236,25 @@ impl Plugin for VkPlugin {
                     let args = &params["arguments"];
                     let result = match name {
                         "vk_search" => {
-                            let msg = ensure_token(&creds, &token, &data_dir);
-                            if !msg.is_empty() {
-                                msg
+                            let q = args["query"].as_str().unwrap_or("");
+                            // «микс» — это не название трека, а персональная
+                            // подборка VK. Поиск по такому запросу вернул бы
+                            // случайные треки со словом «микс» в названии,
+                            // поэтому направляем модель в play_music.
+                            if mix::mix_hint(q).is_some() {
+                                "«Микс» — это не название трека, а персональная подборка ВКонтакте. \
+                                 Чтобы её включить, вызови play_music с query «мой микс»."
+                                    .to_string()
                             } else {
-                                let t = current_token(&token, &data_dir);
-                                let q = args["query"].as_str().unwrap_or("");
-                                match vk::search(&t, q, 5) {
-                                    Ok(tracks) => vk::format_tracks(&tracks, 5),
-                                    Err(e) => e.to_string(),
+                                let msg = ensure_token(&creds, &token, &data_dir);
+                                if !msg.is_empty() {
+                                    msg
+                                } else {
+                                    let t = current_token(&token, &data_dir);
+                                    match vk::search(&t, q, 5) {
+                                        Ok(tracks) => vk::format_tracks(&tracks, 5),
+                                        Err(e) => e.to_string(),
+                                    }
                                 }
                             }
                         }
@@ -231,7 +287,8 @@ impl Plugin for VkPlugin {
                 "music" => {
                     let op = params.get("op").and_then(Value::as_str).unwrap_or("");
                     let args = params.get("args").cloned().unwrap_or(Value::Null);
-                    match handle_music(op, &args, &player, &token, &creds, &data_dir) {
+                    let mix_queue = mix_queue.load(Ordering::SeqCst);
+                    match handle_music(op, &args, &player, &token, &creds, &data_dir, mix_queue) {
                         Ok(v) => Ok(v),
                         Err(e) => Err(e),
                     }
@@ -339,6 +396,7 @@ fn handle_music(
     token: &Arc<Mutex<String>>,
     creds: &Arc<Mutex<Creds>>,
     data_dir: &std::path::Path,
+    mix_queue: usize,
 ) -> Result<Value, String> {
     match op {
         "play" => {
@@ -354,6 +412,21 @@ fn handle_music(
             // Алгоритм: сначала ищем по жанру (если запрос — известный жанр
             // вроде «джаз», «рок-н-ролл»), а если жанр не дал результатов —
             // проваливаемся в обычный поиск по группе/названию ниже.
+            // Особый случай — «мой микс» / «микс»: это не поисковый запрос, а
+            // персональная бесконечная подборка VK (см. `play_mix`).
+            if mix::mix_hint(query).is_some() {
+                match play_mix(player, &t, mix_queue) {
+                    Ok((found, track)) => {
+                        sync_liked(player, &t);
+                        return Ok(json!({
+                            "value": track_to_json(&track),
+                            "state": remote(player),
+                            "mix": found.title,
+                        }));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
             if vk::genre_id(query).is_some() {
                 let tracks =
                     vk::genre_tracks(&t, query, 44, 44).map_err(|e| e.to_string())?;
@@ -406,8 +479,7 @@ fn handle_music(
             Ok(json!({"value": true, "state": remote(player)}))
         }
         "stop" => {
-            player.clear_queue();
-            player.stop();
+            player.stop_and_clear();
             Ok(json!({"value": true, "state": remote(player)}))
         }
         "next" | "related" => {
@@ -552,8 +624,45 @@ fn handle_music(
                 None => Err("Не указан номер в очереди.".into()),
             }
         }
-        "enqueue" | "prev" | "repeat"
-        | "play_playlist" | "propose" | "respond" => {
+        "play_playlist" => {
+            // Контракт ядра (music.rs → Music::play_playlist): args = {query,
+            // shuffle, queue}, ответ читается так:
+            //   track = v["track"] (или сам v), playlist = v["playlist"].
+            // У VK-музыки единственный «плейлист» такого рода — персональный
+            // микс, поэтому любой запрос здесь ведёт в «Мой микс».
+            //
+            // ВАЖНО: именно этот путь (как и op "play") обновляет плеер ядра —
+            // ядро само берёт поле `state` из ответа и перерисовывает панель.
+            // Отдельный инструмент vk_mix этого не делал: музыка играла, а
+            // ядро о ней не знало, и в плеере Джарвиса было пусто.
+            let name = args
+                .get("query")
+                .or_else(|| args.get("name"))
+                .or_else(|| args.get("title"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let msg = ensure_token(creds, token, data_dir);
+            if !msg.is_empty() {
+                return Err(msg);
+            }
+            let t = current_token(token, data_dir);
+            match play_mix(player, &t, mix_queue) {
+                Ok((found, track)) => {
+                    sync_liked(player, &t);
+                    Ok(json!({
+                        // `track` — ключ, который читает ядро для заголовка.
+                        "value": track_to_json(&track),
+                        "track": track_to_json(&track),
+                        "playlist": found.title,
+                        "state": remote(player),
+                        "name": if name.is_empty() { found.title.clone() } else { name.to_string() },
+                    }))
+                }
+                Err(e) => Err(e),
+            }
+        }
+        "enqueue" | "prev" | "repeat" | "propose" | "respond" => {
             Err("неизвестная команда".into())
         }
         _ => Err(format!("неизвестная команда: {}", op)),
@@ -571,6 +680,56 @@ fn track_to_json(t: &Track) -> Value {
         "Art": t.cover,
         "art": t.cover,
     })
+}
+
+/// Включить «Мой микс» VK — бесконечную персональную подборку.
+///
+/// Микс не является обычным плейлистом: VK отдаёт его порциями
+/// (`audio.getStreamMixAudios` с `append` = 0, 1, 2, ...). Поэтому первый трек
+/// играет сразу, остальные первой порции встают в очередь, а следующие порции
+/// плеер подгружает сам, когда очередь заканчивается (`Player::play_stream`).
+///
+/// Возвращает `Err` с понятным сообщением, если микс недоступен: например,
+/// токен получен для публичного API и внутренние методы его не принимают.
+fn play_mix(
+    player: &Arc<Player>,
+    token: &str,
+    queue_size: usize,
+) -> Result<(mix::Mix, Track), String> {
+    let found = mix::find_my_mix(token).map_err(|e| {
+        let msg = e.to_string();
+        if msg.contains("ошибка 5") || msg.contains("error 5") {
+            "VK не принял токен для внутреннего API микса. Войдите заново («проверь вк токен») или вставьте токен из приложения VK Музыка.".to_string()
+        } else {
+            format!("Не удалось получить «Мой микс»: {}", msg)
+        }
+    })?;
+
+    // VK часто отдаёт меньше запрошенного (иногда 2–3 трека), поэтому первую
+    // порцию добираем до размера из настроек: иначе очередь кончается сразу.
+    // `queue_size` уже ограничен в `mix_queue_from`.
+    let (mut page, next_append) = mix::fetch_filled(token, &found.id, 0, queue_size)
+        .map_err(|e| format!("Не удалось получить треки микса: {}", e))?;
+    if page.is_empty() {
+        return Err("VK вернул пустой микс. Попробуйте позже.".to_string());
+    }
+
+    let first = page.remove(0);
+    let rest = page;
+
+    // Подкачка следующих порций. Клонируем токен и mix_id: замыкание живёт в
+    // плеере до остановки и не должно зависеть от наших `Arc<Mutex<..>>`.
+    // Стартуем с `next_append`: добор первой порции мог уйти вперёд.
+    let mix_id = found.id.clone();
+    let tk = token.to_string();
+    player.play_stream_from(first.clone(), rest, next_append, move |append| {
+        // Следующие порции тоже добираем — по той же причине, что и первую.
+        mix::fetch_filled(&tk, &mix_id, append, queue_size)
+            .map(|(tracks, next)| (tracks, Some(next)))
+            .map_err(|e| e.to_string())
+    });
+
+    Ok((found, first))
 }
 
 /// Перемешать треки в случайном порядке (in-place) без внешних зависимостей
@@ -668,5 +827,50 @@ fn submit_code(
             Ok("Токен получен и сохранён.".to_string())
         }
         Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn settings(v: Value) -> Map<String, Value> {
+        v.as_object().cloned().unwrap_or_default()
+    }
+
+    /// Размер очереди микса берётся из настройки `mix_queue`.
+    #[test]
+    fn mix_queue_reads_setting() {
+        assert_eq!(mix_queue_from(&settings(json!({"mix_queue": 30}))), 30);
+        assert_eq!(mix_queue_from(&settings(json!({"mix_queue": 1}))), 1);
+        assert_eq!(mix_queue_from(&settings(json!({"mix_queue": 50}))), 50);
+    }
+
+    /// Без настройки — значение по умолчанию.
+    #[test]
+    fn mix_queue_defaults_when_absent() {
+        assert_eq!(mix_queue_from(&settings(json!({}))), mix::MIX_QUEUE_TARGET);
+        // Нечисловое значение тоже даёт значение по умолчанию, а не панику.
+        assert_eq!(
+            mix_queue_from(&settings(json!({"mix_queue": "много"}))),
+            mix::MIX_QUEUE_TARGET
+        );
+    }
+
+    /// 0 и завышенные значения ограничиваются: очередь из 0 треков бессмысленна,
+    /// а сотни — лишние запросы к VK и память.
+    #[test]
+    fn mix_queue_is_clamped() {
+        assert_eq!(mix_queue_from(&settings(json!({"mix_queue": 0}))), 1);
+        assert_eq!(mix_queue_from(&settings(json!({"mix_queue": 999}))), 50);
+    }
+
+    /// Ограничение кеша треков осталось прежним (настройка над новой).
+    #[test]
+    fn cache_max_unchanged() {
+        assert_eq!(cache_max_from(&settings(json!({"cache_tracks": 5}))), 5);
+        assert_eq!(cache_max_from(&settings(json!({"cache_tracks": 99}))), 20);
+        assert_eq!(cache_max_from(&settings(json!({}))), 1);
     }
 }

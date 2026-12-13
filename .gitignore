@@ -24,3 +24,6 @@ main.py
 config_vk.ini
 runner.py
 songs.txt
+
+# Идентификатор установки для внутреннего API VK (создаётся на колонке)
+vk_device.txt

@@ -39,6 +39,23 @@ pub struct Now {
     pub liked: bool,
 }
 
+/// Источник бесконечной очереди: когда очередь подходит к концу, плеер сам
+/// запрашивает следующую порцию треков.
+///
+/// Нужен для «Моего микса» VK: это не фиксированный плейлист, а поток, который
+/// VK формирует порциями (`append` = 0, 1, 2, ...). Без подкачки музыка
+/// закончилась бы через 25 треков.
+pub struct Refill {
+    /// Номер следующей порции (VK `append`).
+    pub append: u32,
+    /// Догрузить следующую порцию. `Ok(пусто)` — поток исчерпан.
+    ///
+    /// Возвращает треки и, опционально, номер следующей порции. Второе значение
+    /// нужно, когда загрузчик сам делает несколько запросов (добор): без него
+    /// плеер продолжил бы с `append + 1` и пропустил уже забранные порции.
+    pub load: Box<dyn Fn(u32) -> Result<(Vec<Track>, Option<u32>), String> + Send>,
+}
+
 pub struct Player {
     now: Mutex<Now>,
     /// Текущий трек (для перемотки). None — ничего не играет/не выбрано.
@@ -72,6 +89,10 @@ pub struct Player {
     /// 1 — храним только текущий трек, чтобы не забивать память колонки
     /// (есть колонки с ~10 МБ свободной памяти). Настраивается в settings.
     cache_max: AtomicUsize,
+    /// Бесконечный источник треков (микс). `None` — обычная конечная очередь.
+    refill: Mutex<Option<Refill>>,
+    /// Идёт догрузка порции — защита от параллельных запросов.
+    refilling: AtomicBool,
 }
 
 /// Максимум треков в списке «недавно играло» (в веб-панели ~12).
@@ -92,6 +113,8 @@ impl Player {
             recent: Mutex::new(VecDeque::new()),
             removed: Mutex::new(None),
             cache_max: AtomicUsize::new(1),
+            refill: Mutex::new(None),
+            refilling: AtomicBool::new(false),
         })
     }
 
@@ -134,6 +157,8 @@ impl Player {
 
     /// Сыграть трек в фоне. Останавливает предыдущий. Возвращается сразу.
     pub fn play(self: &Arc<Self>, track: Track) {
+        // Одиночный трек — конечное воспроизведение, подкачка микса не нужна.
+        self.clear_refill();
         self.play_at(track, 0.0);
     }
 
@@ -201,13 +226,120 @@ impl Player {
     /// Играть очередь треков: первый сразу, остальные — в очередь.
     /// `first` — первый трек, `rest` — последующие (например, популярное артиста).
     pub fn play_queue(self: &Arc<Self>, first: Track, rest: Vec<Track>) {
+        // Конечная очередь — источник микса отключаем.
+        self.clear_refill();
         *self.queue.lock().unwrap() = rest.into();
         self.play_at(first, 0.0);
     }
 
+    /// Играть бесконечный поток: первый трек сразу, остальные — в очередь, а
+    /// когда очередь кончится, `load` подгрузит следующую порцию.
+    ///
+    /// `load` получает номер порции (VK `append`) и возвращает треки. Пустой
+    /// результат означает конец потока — подкачка отключается.
+    pub fn play_stream<F>(self: &Arc<Self>, first: Track, rest: Vec<Track>, load: F)
+    where
+        F: Fn(u32) -> Result<Vec<Track>, String> + Send + 'static,
+    {
+        self.play_stream_from(first, rest, 1, move |append| {
+            load(append).map(|tracks| (tracks, None))
+        });
+    }
+
+    /// Как `play_stream`, но с явным номером следующей порции.
+    ///
+    /// Нужен, когда первая порция была добрана несколькими запросами: тогда
+    /// подкачка должна стартовать не с 1, а с фактически следующего `append`.
+    pub fn play_stream_from<F>(
+        self: &Arc<Self>,
+        first: Track,
+        rest: Vec<Track>,
+        next_append: u32,
+        load: F,
+    ) where
+        F: Fn(u32) -> Result<(Vec<Track>, Option<u32>), String> + Send + 'static,
+    {
+        *self.refill.lock().unwrap() = Some(Refill {
+            append: next_append,
+            load: Box::new(load),
+        });
+        self.refilling.store(false, Ordering::SeqCst);
+        *self.queue.lock().unwrap() = rest.into();
+        self.play_at(first, 0.0);
+    }
+
+    /// Отключить бесконечную подкачку (обычная очередь, стоп).
+    pub fn clear_refill(&self) {
+        *self.refill.lock().unwrap() = None;
+        self.refilling.store(false, Ordering::SeqCst);
+    }
+
+    /// Активен ли бесконечный источник.
+    pub fn has_refill(&self) -> bool {
+        self.refill.lock().unwrap().is_some()
+    }
+
+    /// Подгрузить следующую порцию бесконечного потока в конец очереди.
+    ///
+    /// Вызывается, когда очередь опустела. Возвращает `true`, если в очередь
+    /// что-то добавилось. Ошибка сети не считается концом потока: номер порции
+    /// не сдвигается, поэтому следующий вызов повторит попытку.
+    pub fn refill(&self) -> bool {
+        // Защита от параллельных вызовов: подкачка идёт в фоновом потоке
+        // воспроизведения, но `next()` из UI может прийти одновременно.
+        if self.refilling.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        // Загрузчик — `Fn`, поэтому его можно вызвать прямо под замком: это
+        // исключает гонку с `clear_refill()` (источник не исчезнет посреди
+        // сетевого запроса). Замок держится только на время одной порции.
+        let (append, loaded) = {
+            let guard = self.refill.lock().unwrap();
+            let Some(r) = guard.as_ref() else {
+                self.refilling.store(false, Ordering::SeqCst);
+                return false;
+            };
+            (r.append, (r.load)(r.append))
+        };
+
+        let (loaded, next_append) = match loaded {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("vkpymusic: догрузка очереди: {e}");
+                self.refilling.store(false, Ordering::SeqCst);
+                return false;
+            }
+        };
+
+        if loaded.is_empty() {
+            // Поток исчерпан — дальше не просим.
+            self.clear_refill();
+            return false;
+        }
+
+        {
+            let mut q = self.queue.lock().unwrap();
+            // Не добавляем треки, которые уже стоят в очереди или играют.
+            let now_id = self.now.lock().unwrap().id.clone();
+            for t in loaded {
+                if t.id == now_id || q.iter().any(|x| x.id == t.id) {
+                    continue;
+                }
+                q.push_back(t);
+            }
+        }
+        // Загрузчик мог сходить за несколько порций (добор) — тогда он вернул
+        // актуальный номер следующей. Иначе продолжаем со следующей.
+        if let Some(r) = self.refill.lock().unwrap().as_mut() {
+            r.append = next_append.unwrap_or(append + 1);
+        }
+        self.refilling.store(false, Ordering::SeqCst);
+        self.queue_len() > 0
+    }
+
     /// Включить следующий трек из очереди. false — очередь пуста/не играем.
     pub fn next(self: &Arc<Self>) -> bool {
-        let next = self.queue.lock().unwrap().pop_front();
+        let next = self.take_next();
         match next {
             Some(t) => {
                 self.play_at(t, 0.0);
@@ -218,6 +350,18 @@ impl Player {
                 false
             }
         }
+    }
+
+    /// Взять следующий трек из очереди. Если очередь пуста, но подключён
+    /// бесконечный источник (микс), подгружаем порцию и пробуем снова.
+    fn take_next(&self) -> Option<Track> {
+        if let Some(t) = self.queue.lock().unwrap().pop_front() {
+            return Some(t);
+        }
+        if self.refill() {
+            return self.queue.lock().unwrap().pop_front();
+        }
+        None
     }
 
     /// Число треков в очереди после текущего.
@@ -299,6 +443,10 @@ impl Player {
 
     /// Остановить воспроизведение.
     pub fn stop(&self) {
+        // ВАЖНО: здесь не сбрасываем `refill` — `stop()` вызывает и `play_at()`
+        // при каждой смене трека, в том числе при переходе к следующей порции
+        // микса. Сброс подкачки живёт в публичных точках входа (`play`,
+        // `play_queue`, op `stop`), см. `stop_and_clear`.
         // Увеличиваем поколение, чтобы любой идущий фоновый поток увидел
         // несоответствие поколения и завершился (прерывает наложение треков
         // при повторных перемотках). Плюс гасим текущий aplay.
@@ -312,6 +460,14 @@ impl Player {
         let mut n = self.now.lock().unwrap();
         n.playing = false;
         n.paused = false;
+    }
+
+    /// Полная остановка: гасим звук и отключаем бесконечную подкачку.
+    /// Используется командой «стоп музыка» и op `stop`.
+    pub fn stop_and_clear(&self) {
+        self.clear_refill();
+        self.clear_queue();
+        self.stop();
     }
 
     /// Пауза: SIGSTOP к aplay. false — играть нечего.
@@ -483,9 +639,10 @@ impl Player {
         if self.generation.load(Ordering::SeqCst) != gen_id {
             return;
         }
-        // Есть следующий в очереди — включаем его и выходим (состояние обновится
-        // из нового play_at; текущий трек уже доиграл).
-        let next = self.queue.lock().unwrap().pop_front();
+        // Есть следующий в очереди (или его удалось догрузить из микса) —
+        // включаем его и выходим: состояние обновится из нового play_at,
+        // текущий трек уже доиграл.
+        let next = self.take_next();
         if let Some(t) = next {
             self.play_at(t, 0.0);
             return;
@@ -837,4 +994,147 @@ fn u16_to_f64(v: u16) -> f64 {
 }
 fn u32_to_f64(v: u32) -> f64 {
     ((v as f64) - 2147483648.0) / 2147483648.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn track(id: &str) -> Track {
+        Track {
+            id: id.to_string(),
+            title: format!("T{id}"),
+            artist: "A".into(),
+            url: format!("https://cdn/{id}.m3u8"),
+            duration: 10,
+            cover: String::new(),
+            owner_id: 1,
+            audio_id: 1,
+            genre: 0,
+            liked: false,
+        }
+    }
+
+    /// Подкачка живёт, пока очередь не опустеет, и переживает смену трека:
+    /// `play_at` вызывает `stop()`, который не должен сбрасывать источник.
+    #[test]
+    fn refill_survives_track_change() {
+        let p = Player::new();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&calls);
+        p.play_stream(track("a"), vec![], move |append| {
+            seen.lock().unwrap().push(append);
+            Ok(vec![track(&format!("n{append}"))])
+        });
+        assert!(p.has_refill());
+        // Смена трека (внутри play_at вызывается stop) не должна сбрасывать источник.
+        p.play_at(track("b"), 0.0);
+        assert!(p.has_refill(), "смена трека не должна отключать подкачку");
+
+        // Первая подкачка берёт порцию 1 и ставит её в очередь.
+        assert!(p.refill());
+        assert_eq!(*calls.lock().unwrap(), vec![1]);
+        assert_eq!(p.queue_len(), 1);
+        assert_eq!(p.queue_preview(1)[0].id, "n1");
+
+        // Следующая подкачка — порция 2.
+        assert!(p.refill());
+        assert_eq!(*calls.lock().unwrap(), vec![1, 2]);
+    }
+
+    /// Пустая порция означает конец потока — подкачка отключается.
+    #[test]
+    fn empty_page_ends_stream() {
+        let p = Player::new();
+        p.play_stream(track("a"), vec![], |_| Ok(Vec::new()));
+        assert!(p.has_refill());
+        assert!(!p.refill());
+        assert!(!p.has_refill(), "пустая порция должна отключать подкачку");
+    }
+
+    /// Ошибка сети не считается концом потока: номер порции не сдвигается.
+    #[test]
+    fn error_keeps_stream_alive() {
+        let p = Player::new();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&calls);
+        p.play_stream(track("a"), vec![], move |append| {
+            seen.lock().unwrap().push(append);
+            Err("сеть недоступна".to_string())
+        });
+        assert!(!p.refill());
+        assert!(p.has_refill());
+        assert!(!p.refill());
+        // Обе попытки — одна и та же порция.
+        assert_eq!(*calls.lock().unwrap(), vec![1, 1]);
+    }
+
+    /// Полная остановка отключает подкачку, чтобы микс не догружался после «стоп».
+    #[test]
+    fn stop_and_clear_drops_refill() {
+        let p = Player::new();
+        p.play_stream(track("a"), vec![track("b")], |_| Ok(vec![track("c")]));
+        assert!(p.has_refill());
+        p.stop_and_clear();
+        assert!(!p.has_refill());
+        assert_eq!(p.queue_len(), 0);
+    }
+
+    /// Обычное воспроизведение (одиночный трек / конечная очередь) отключает
+    /// подкачку микса.
+    #[test]
+    fn plain_playback_clears_refill() {
+        let p = Player::new();
+        p.play_stream(track("a"), vec![], |_| Ok(vec![track("x")]));
+        assert!(p.has_refill());
+        p.play(track("solo"));
+        assert!(!p.has_refill());
+
+        p.play_stream(track("a"), vec![], |_| Ok(vec![track("x")]));
+        assert!(p.has_refill());
+        p.play_queue(track("q1"), vec![track("q2")]);
+        assert!(!p.has_refill());
+    }
+
+    /// Подкачка не дублирует трек, который уже играет.
+    #[test]
+    fn refill_skips_current_track() {
+        let p = Player::new();
+        p.play_stream(track("a"), vec![], |_| Ok(vec![track("a"), track("b")]));
+        assert!(p.refill());
+        let ids: Vec<String> = p.queue_preview(10).into_iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec!["b"]);
+    }
+
+    /// `play_stream_from` стартует подкачку с указанной порции, а не с 1:
+    /// так продолжается микс, у которого первая порция была добрана.
+    #[test]
+    fn play_stream_from_starts_at_given_append() {
+        let p = Player::new();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&calls);
+        p.play_stream_from(track("a"), vec![], 5, move |append| {
+            seen.lock().unwrap().push(append);
+            Ok((vec![track(&format!("n{append}"))], None))
+        });
+        assert!(p.refill());
+        assert_eq!(*calls.lock().unwrap(), vec![5]);
+    }
+
+    /// Загрузчик может вернуть следующий `append` сам (добор несколькими
+    /// запросами) — плеер обязан использовать его, иначе порции пропустятся.
+    #[test]
+    fn refill_uses_next_append_from_loader() {
+        let p = Player::new();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&calls);
+        p.play_stream_from(track("a"), vec![], 1, move |append| {
+            seen.lock().unwrap().push(append);
+            // «Сходили за порциями append и append+1», следующая — append+2.
+            Ok((vec![track(&format!("n{append}"))], Some(append + 2)))
+        });
+        assert!(p.refill());
+        assert!(p.refill());
+        assert_eq!(*calls.lock().unwrap(), vec![1, 3]);
+    }
 }
