@@ -49,7 +49,11 @@ pub struct Refill {
     /// Номер следующей порции (VK `append`).
     pub append: u32,
     /// Догрузить следующую порцию. `Ok(пусто)` — поток исчерпан.
-    pub load: Box<dyn Fn(u32) -> Result<Vec<Track>, String> + Send>,
+    ///
+    /// Возвращает треки и, опционально, номер следующей порции. Второе значение
+    /// нужно, когда загрузчик сам делает несколько запросов (добор): без него
+    /// плеер продолжил бы с `append + 1` и пропустил уже забранные порции.
+    pub load: Box<dyn Fn(u32) -> Result<(Vec<Track>, Option<u32>), String> + Send>,
 }
 
 pub struct Player {
@@ -237,8 +241,26 @@ impl Player {
     where
         F: Fn(u32) -> Result<Vec<Track>, String> + Send + 'static,
     {
+        self.play_stream_from(first, rest, 1, move |append| {
+            load(append).map(|tracks| (tracks, None))
+        });
+    }
+
+    /// Как `play_stream`, но с явным номером следующей порции.
+    ///
+    /// Нужен, когда первая порция была добрана несколькими запросами: тогда
+    /// подкачка должна стартовать не с 1, а с фактически следующего `append`.
+    pub fn play_stream_from<F>(
+        self: &Arc<Self>,
+        first: Track,
+        rest: Vec<Track>,
+        next_append: u32,
+        load: F,
+    ) where
+        F: Fn(u32) -> Result<(Vec<Track>, Option<u32>), String> + Send + 'static,
+    {
         *self.refill.lock().unwrap() = Some(Refill {
-            append: 1,
+            append: next_append,
             load: Box::new(load),
         });
         self.refilling.store(false, Ordering::SeqCst);
@@ -280,8 +302,8 @@ impl Player {
             (r.append, (r.load)(r.append))
         };
 
-        let loaded = match loaded {
-            Ok(t) => t,
+        let (loaded, next_append) = match loaded {
+            Ok(v) => v,
             Err(e) => {
                 eprintln!("vkpymusic: догрузка очереди: {e}");
                 self.refilling.store(false, Ordering::SeqCst);
@@ -306,8 +328,10 @@ impl Player {
                 q.push_back(t);
             }
         }
+        // Загрузчик мог сходить за несколько порций (добор) — тогда он вернул
+        // актуальный номер следующей. Иначе продолжаем со следующей.
         if let Some(r) = self.refill.lock().unwrap().as_mut() {
-            r.append = append + 1;
+            r.append = next_append.unwrap_or(append + 1);
         }
         self.refilling.store(false, Ordering::SeqCst);
         self.queue_len() > 0
@@ -1080,5 +1104,37 @@ mod tests {
         assert!(p.refill());
         let ids: Vec<String> = p.queue_preview(10).into_iter().map(|t| t.id).collect();
         assert_eq!(ids, vec!["b"]);
+    }
+
+    /// `play_stream_from` стартует подкачку с указанной порции, а не с 1:
+    /// так продолжается микс, у которого первая порция была добрана.
+    #[test]
+    fn play_stream_from_starts_at_given_append() {
+        let p = Player::new();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&calls);
+        p.play_stream_from(track("a"), vec![], 5, move |append| {
+            seen.lock().unwrap().push(append);
+            Ok((vec![track(&format!("n{append}"))], None))
+        });
+        assert!(p.refill());
+        assert_eq!(*calls.lock().unwrap(), vec![5]);
+    }
+
+    /// Загрузчик может вернуть следующий `append` сам (добор несколькими
+    /// запросами) — плеер обязан использовать его, иначе порции пропустятся.
+    #[test]
+    fn refill_uses_next_append_from_loader() {
+        let p = Player::new();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&calls);
+        p.play_stream_from(track("a"), vec![], 1, move |append| {
+            seen.lock().unwrap().push(append);
+            // «Сходили за порциями append и append+1», следующая — append+2.
+            Ok((vec![track(&format!("n{append}"))], Some(append + 2)))
+        });
+        assert!(p.refill());
+        assert!(p.refill());
+        assert_eq!(*calls.lock().unwrap(), vec![1, 3]);
     }
 }

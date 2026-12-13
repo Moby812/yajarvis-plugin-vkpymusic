@@ -79,8 +79,10 @@ The command «включи мой микс» (also «мой микс», «вкл
 Unlike a regular playlist, the mix has **no fixed track list**: VK serves it in batches and keeps generating it on the fly. So the plugin:
 
 1. finds the user's mix;
-2. requests the first batch of tracks (25) — the first one plays immediately, the rest go into the queue;
-3. when the queue runs out, it fetches the next batch (`append` = 1, 2, …) — music keeps playing without stopping.
+2. fills the queue up to the `mix_queue` setting (20 tracks by default) — the first one plays immediately, the rest go into the queue;
+3. when the queue runs out, it fetches the next batch — music keeps playing without stopping.
+
+VK is not obliged to honour the requested batch size and often returns 2–3 tracks instead of 25. So the plugin **tops up**: it requests further batches (`append` = 0, 1, 2, …) until it has enough tracks or VK starts returning empty pages/duplicates. This is why the queue used to contain only three tracks. How many tracks to keep is configurable (`mix_queue`, see "Plugin settings").
 
 The mix is located like this: explicit ids accepted by VK (`common`, `my_music`) are tried first, then the VK catalog ("Главная"/"Моя музыка" sections), whose blocks carry mix cards. From the cards the plugin picks "Мой микс" by title, and if no title matches — the first card.
 
@@ -108,7 +110,7 @@ The mix uses VK's **internal music API** (`api.vk.ru`, `v=8.154`, Android client
 - «включи [артист] [песня]» — play a specific song.
 - «включи [жанр]» («джаз», «рок», «классика»...) — play popular tracks of a genre as a queue.
 - «включи понравившиеся» / «любимые» — play liked tracks shuffled as a queue.
-- «включи мой микс» / «мой микс» / «включи микс» — start VK's personal endless mix.
+- «включи мой микс» / «мой микс» / «включи микс» / «микс» — start VK's personal endless mix. A bare «микс» is understood as the mix, not as a track title; genre qualifiers like «микс рока» remain a regular search.
 - «следующий» / «дальше» / «другой трек» / «переключи» — switch to the next track in the queue.
 - «поставь лайк» / «убери лайк» — like/unlike the current track.
 
@@ -120,6 +122,7 @@ Field order in the settings (in the YaJarvis panel):
 - `password` (password) — VK password.
 - `otp_code` (password) — sign-in confirmation code (the last 4 digits of the number VK will call on the first music request, or SMS/app code). Filled only for login+password auth with 2FA enabled.
 - `cache_tracks` (number, default 1) — how many decoded tracks to keep in memory for instant seeking/replay. `0` — don't cache (for speakers with ~10 MB of free memory). Set above the `pause_on_talk` setting.
+- `mix_queue` (number, default 20) — how many "My Mix" tracks to keep in the queue. VK serves the mix in batches and often less than requested, so the plugin keeps fetching batches until it reaches this number. Larger — less frequent refills but more VK requests at start; allowed range 1–50.
 - `pause_on_talk` (bool, enabled by default) — pause music while Jarvis is talking. Without it Jarvis's reply is inaudible over the music.
 - `token` (password, at the very bottom) — ready VK audio token, an alternative to the login+password pair.
 
@@ -155,6 +158,8 @@ The repository also contains the GitHub Actions workflow `.github/workflows/rele
 - Requires `aplay` on the speaker (present in the YaJarvis core).
 - Playback comes from a VK HLS link: if the link expires, the track will not play (a fresh search is needed).
 - A sound conflict with Alice/YouTube is possible during simultaneous playback.
+- "My Mix" relies on VK's **internal** music API (`v=8.154`), not the public one. VK may change it without notice — the mix would then stop starting, while the rest of the music keeps working.
+- If the token is rejected by the mix's internal API (error 5), re-signing in («проверь вк токен») or a token from the VK Music app helps.
 
 ## License
 

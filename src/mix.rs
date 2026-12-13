@@ -29,6 +29,18 @@ const MAX_SECTIONS: usize = 6;
 /// Порция треков микса за один запрос (VK обычно отдаёт 10–30).
 pub const MIX_BATCH: u32 = 25;
 
+/// Сколько треков стараемся держать в очереди, пока играет микс.
+///
+/// VK трактует `count` как пожелание и может отдать 2–3 трека вместо 25. Без
+/// добирающих запросов очередь опустеет через пару треков, и подкачка будет
+/// срабатывать на каждом переходе. Поэтому первую порцию добираем до этого
+/// размера.
+pub const MIX_QUEUE_TARGET: usize = 20;
+
+/// Максимум запросов на добор одной порции (защита от зацикливания, если VK
+/// упорно отдаёт пустоту или дубликаты).
+const MIX_FILL_ATTEMPTS: u32 = 4;
+
 /// Карточка микса из пакета `audio_stream_mixes`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mix {
@@ -377,6 +389,68 @@ pub fn fetch_page(token: &str, mix_id: &str, append: u32, count: u32) -> Result<
         ],
     )?;
     Ok(tracks_from(&resp))
+}
+
+/// Загрузить порцию микса, добирая её до `target` треков.
+///
+/// VK не обязан соблюдать `count`: в ответе может прийти 2–3 записи (или
+/// меньше, если часть недоступна по региону/подписке). Тогда очередь из трёх
+/// треков заканчивается почти сразу и подкачка срабатывает на каждом переходе.
+/// Поэтому продолжаем запрашивать следующие `append`-порции, пока не наберём
+/// `target` уникальных треков или VK не начнёт отдавать пусто/дубликаты.
+///
+/// Возвращает `(треки, следующий append)`. Второе значение — номер порции, с
+/// которого продолжать подкачку: важно вернуть его, а не `append + 1`, потому
+/// что добор мог уйти на несколько порций вперёд.
+pub fn fetch_filled(
+    token: &str,
+    mix_id: &str,
+    append: u32,
+    target: usize,
+) -> Result<(Vec<Track>, u32), VkError> {
+    fill_from(append, target, |page, ask| {
+        fetch_page(token, mix_id, page, ask)
+    })
+}
+
+/// Ядро добора, отделённое от сети ради тестов.
+///
+/// `fetch(page, ask)` загружает одну порцию (`ask` — сколько просим).
+/// Возвращает накопленные треки и номер следующей порции.
+fn fill_from<F>(append: u32, target: usize, fetch: F) -> Result<(Vec<Track>, u32), VkError>
+where
+    F: Fn(u32, u32) -> Result<Vec<Track>, VkError>,
+{
+    let mut out: Vec<Track> = Vec::new();
+    let mut next = append;
+    let mut seen = HashSet::new();
+
+    for _ in 0..MIX_FILL_ATTEMPTS {
+        let need = target.saturating_sub(out.len());
+        if need == 0 {
+            break;
+        }
+        // Просим с запасом: часть треков отфильтруется (нет потока, дубликат).
+        let ask = (need as u32).saturating_mul(2).max(MIX_BATCH.min(need as u32));
+        let page = fetch(next, ask)?;
+        if page.is_empty() {
+            // Поток исчерпан или VK не даёт больше — дальше просить нечего.
+            return Ok((out, next));
+        }
+        let before = out.len();
+        for t in page {
+            if seen.insert(t.id.clone()) {
+                out.push(t);
+            }
+        }
+        next += 1;
+        // Если порция не дала ни одного нового трека — дальше будет то же
+        // самое, прекращаем добор.
+        if out.len() == before {
+            break;
+        }
+    }
+    Ok((out, next))
 }
 
 /// Разобрать ответ `audio.getStreamMixAudios` в треки плеера.
@@ -752,6 +826,72 @@ mod tests {
             "король и шут",
         ] {
             assert!(mix_hint(q).is_none(), "не должно распознаваться: {q:?}");
+        }
+    }
+
+    /// Добор порции: VK отдаёт по 3 трека, а нужно 20 — значит несколько
+    /// запросов подряд, и следующий `append` возвращается корректно.
+    ///
+    /// Проверяем саму `fill_from` (её использует `fetch_filled`), подменив
+    /// сетевой запрос: так тест бьёт по реальной логике, а не по эмуляции.
+    #[test]
+    fn fill_from_accumulates_small_pages() {
+        let calls = std::cell::RefCell::new(Vec::new());
+        // VK игнорирует count и всегда отдаёт 3 трека.
+        let (tracks, next) = fill_from(0, MIX_QUEUE_TARGET, |append, _ask| {
+            calls.borrow_mut().push(append);
+            Ok((0..3).map(|i| fake_track(&format!("t{append}_{i}"))).collect())
+        })
+        .unwrap();
+        // Попыток не больше MIX_FILL_ATTEMPTS, каждая — следующая порция.
+        assert_eq!(calls.borrow().len(), MIX_FILL_ATTEMPTS as usize);
+        assert_eq!(*calls.borrow(), (0..MIX_FILL_ATTEMPTS).collect::<Vec<_>>());
+        assert_eq!(tracks.len(), 3 * MIX_FILL_ATTEMPTS as usize);
+        // Следующая порция — сразу после последней забранной.
+        assert_eq!(next, MIX_FILL_ATTEMPTS);
+    }
+
+    /// Пустая порция означает конец потока: добор останавливается и не
+    /// увеличивает `append` (чтобы не пропустить треки).
+    #[test]
+    fn fill_from_stops_on_empty_page() {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let (tracks, next) = fill_from(3, 20, |append, _ask| {
+            calls.borrow_mut().push(append);
+            Ok(Vec::new())
+        })
+        .unwrap();
+        assert!(tracks.is_empty());
+        assert_eq!(calls.borrow().len(), 1);
+        assert_eq!(next, 3);
+    }
+
+    /// Порция без новых треков (только дубликаты) прекращает добор.
+    #[test]
+    fn fill_from_stops_on_duplicates() {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let (tracks, _next) = fill_from(0, 20, |append, _ask| {
+            calls.borrow_mut().push(append);
+            // Каждая порция — одни и те же треки.
+            Ok(vec![fake_track("same1"), fake_track("same2")])
+        })
+        .unwrap();
+        assert_eq!(tracks.len(), 2, "дубликаты не должны накапливаться");
+        assert_eq!(calls.borrow().len(), 2, "вторая порция дубликатов — стоп");
+    }
+
+    fn fake_track(id: &str) -> Track {
+        Track {
+            id: id.to_string(),
+            title: id.to_string(),
+            artist: "A".into(),
+            url: format!("https://cdn/{id}.m3u8"),
+            duration: 10,
+            cover: String::new(),
+            owner_id: 1,
+            audio_id: 1,
+            genre: 0,
+            liked: false,
         }
     }
 }
