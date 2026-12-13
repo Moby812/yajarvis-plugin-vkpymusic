@@ -65,14 +65,34 @@ A separate `vk_play` tool is not needed: when music is requested, the model uses
 
 - **Queue and auto-advance.** If an artist/group is requested (e.g. «включи в вк группу кино»), the plugin builds a queue of up to 44 most popular tracks: the first plays immediately, the rest play in order — tracks replace each other automatically, without silence. A specific song («Кино Кукушка») plays on its own, without a queue.
 - **Genres.** The command «включи [жанр]» (jazz, rock, classical, etc.) plays popular tracks of that genre as a queue via `audio.getPopular`.
+- **My Mix.** The command «включи мой микс» starts VK's personal endless recommendation stream (see below).
 - **Seeking.** `seek` commands from the web panel and voice work across the whole track, taking the duration into account.
 - **Covers.** The playing track's poster is shown in the web panel; covers of "recently played" (up to 12 tracks) and the queue are also loaded into cache.
 - **Liked tracks.** On the command «включи понравившиеся» the plugin takes VK "My Audio", shuffles them and builds a full queue.
 - **Likes.** The like button in the panel and the voice commands «поставь/убери лайк» set a like via `likes.add` + `audio.add` (saving to "My Music") and remove it via `likes.delete`. The real like state is reflected in the web panel.
 - **Recently played.** The history of the last played tracks (up to 12) is shown in the panel and bounded in memory so the cache does not grow forever.
 
+### "My Mix" (personal recommendations)
+
+The command «включи мой микс» (also «мой микс», «включи микс») starts the personal VK mix that the VK app shows as "Мой микс".
+
+Unlike a regular playlist, the mix has **no fixed track list**: VK serves it in batches and keeps generating it on the fly. So the plugin:
+
+1. finds the user's mix;
+2. requests the first batch of tracks (25) — the first one plays immediately, the rest go into the queue;
+3. when the queue runs out, it fetches the next batch (`append` = 1, 2, …) — music keeps playing without stopping.
+
+The mix is located like this: explicit ids accepted by VK (`common`, `my_music`) are tried first, then the VK catalog ("Главная"/"Моя музыка" sections), whose blocks carry mix cards. From the cards the plugin picks "Мой микс" by title, and if no title matches — the first card.
+
+The mix uses VK's **internal music API** (`api.vk.ru`, `v=8.154`, Android client headers, POST), because the public 5.x API does not expose mixes. Note:
+
+- this is a closed interface, not a guaranteed public contract — VK may change it without notice;
+- if the token is rejected by the internal API (error 5), the plugin says so; re-signing in («проверь вк токен») or a token from the VK Music app helps;
+- refilling is disabled by regular search, "liked", genres and the «стоп музыка» command.
+
 ### Tools (for the LLM)
 - `vk_search` — search music in VK and return a list (without playback).
+- `vk_mix` — start "My Mix" (personal endless recommendation stream).
 - `vk_login` — sign in with login and password and get a token.
 - `vk_submit_code` — enter a sign-in confirmation code (SMS/app/digit phone call).
 
@@ -87,6 +107,7 @@ A separate `vk_play` tool is not needed: when music is requested, the model uses
 - «включи [артист] [песня]» — play a specific song.
 - «включи [жанр]» («джаз», «рок», «классика»...) — play popular tracks of a genre as a queue.
 - «включи понравившиеся» / «любимые» — play liked tracks shuffled as a queue.
+- «включи мой микс» / «мой микс» / «включи микс» — start VK's personal endless mix.
 - «следующий» / «дальше» / «другой трек» / «переключи» — switch to the next track in the queue.
 - «поставь лайк» / «убери лайк» — like/unlike the current track.
 

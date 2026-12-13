@@ -11,6 +11,20 @@ use std::path::Path;
 const USER_AGENT: &str =
     "VKAndroidApp/4.13.1-1206 (Android 4.4.3; SDK 19; armeabi; ; ru)";
 
+/// User-Agent Android-клиента для внутреннего музыкального API (`v=8.154`).
+///
+/// Каталог и миксы VK включаются на сервере только для «нового» Android-клиента:
+/// с публичной версией 5.x `catalog.*` отвечает ошибкой 8, а `audio.*` — пустыми
+/// списками. Помимо UA нужен заголовок `X-VK-Android-Client: new`.
+const INTERNAL_USER_AGENT: &str =
+    "VKAndroidApp/8.154 (Android 13; SDK 33; arm64-v8a; ; ru; 1080x2340)";
+
+/// `device_id` для внутреннего API: произвольный, но стабильный идентификатор
+/// установки в формате `<android_id>:<gcm_id>`. Генерируется один раз и
+/// сохраняется в рабочей папке плагина, чтобы VK не считал каждый запрос новой
+/// установкой.
+const DEVICE_FILE: &str = "vk_device.txt";
+
 /// Гарантировать право на исполнение для curl_chrome110 и curl-impersonate.
 /// Некоторые zip-установщики плагинов не сохраняют exec-бит, и запуск падает
 /// с "Permission denied (os error 13)". Поэтому выставляем его перед каждым запуском.
@@ -64,8 +78,100 @@ pub fn get_bytes(url: &str) -> Result<Vec<u8>, String> {
     let imp = dir.join("..").join("curl-impersonate");
     ensure_executable(&imp)?;
 
-    let output = std::process::Command::new(&imp)
-        .arg("--silent")
+    let output = run_curl(&imp, &[], false, url)?;
+
+    Ok(output)
+}
+
+/// Выполнить POST-запрос с телом `application/x-www-form-urlencoded`.
+///
+/// Используется для внутреннего музыкального API VK (`api.vk.ru`, `v=8.154`):
+/// эти методы принимаются только POST-ом и только с заголовками Android-клиента.
+pub fn post_form(url: &str, body: &str, headers: &[(&str, &str)]) -> Result<Vec<u8>, String> {
+    let dir = std::env::current_dir().map_err(|_| "Нет текущего каталога.".to_string())?;
+    let imp = dir.join("..").join("curl-impersonate");
+    ensure_executable(&imp)?;
+
+    let mut args: Vec<String> = vec![
+        "--request".into(),
+        "POST".into(),
+        "--header".into(),
+        "Content-Type: application/x-www-form-urlencoded".into(),
+        "--data-raw".into(),
+        body.to_string(),
+    ];
+    for (k, v) in headers {
+        args.push("--header".into());
+        args.push(format!("{}: {}", k, v));
+    }
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    run_curl(&imp, &refs, true, url)
+}
+
+/// Заголовки Android-клиента для внутреннего музыкального API.
+pub fn internal_headers(device_id: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("User-Agent", INTERNAL_USER_AGENT.to_string()),
+        ("X-VK-Android-Client", "new".to_string()),
+        ("Accept", "*/*".to_string()),
+        ("Accept-Language", "ru-RU,ru;q=0.9".to_string()),
+        ("Referer", "https://id.vk.ru".to_string()),
+        ("Origin", "https://id.vk.ru".to_string()),
+        ("X-VK-Device-Id", device_id.to_string()),
+    ]
+}
+
+/// `device_id` установки: читается из рабочей папки, при отсутствии —
+/// генерируется и сохраняется. Ошибки записи не критичны: тогда идентификатор
+/// будет жить только в пределах текущего запуска.
+pub fn device_id() -> String {
+    let dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let path = dir.join(DEVICE_FILE);
+    if let Ok(s) = std::fs::read_to_string(&path) {
+        let s = s.trim().to_string();
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    let id = random_device_id();
+    let _ = std::fs::write(&path, &id);
+    id
+}
+
+/// Сгенерировать `device_id` вида `<android_id>:<gcm_id>` без внешних
+/// зависимостей (xorshift32 от системных часов).
+fn random_device_id() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let seed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9E37_79B9);
+    let mut state = (seed as u32) | 1;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        state
+    };
+    let mut hex = String::new();
+    for _ in 0..2 {
+        hex.push_str(&format!("{:08x}", next()));
+    }
+    // android_id — 16 hex-символов; gcm_id — числовой, как в реальных клиентах.
+    let android_id = &hex[..16];
+    let gcm = (next() as u64) * 1000 + (next() as u64 % 1000);
+    format!("{}:{}", android_id, gcm)
+}
+
+/// Общая обёртка запуска curl-impersonate с отпечатком Chrome 110.
+fn run_curl(
+    imp: &Path,
+    extra: &[&str],
+    custom_headers: bool,
+    url: &str,
+) -> Result<Vec<u8>, String> {
+    let mut cmd = std::process::Command::new(imp);
+    cmd.arg("--silent")
         // -k: статический musl-бинарь не встраивает корневые CA-сертификаты, а на
         // колонке системного CA-бандла нет — curl падает с exit 77 (CURLE_SSL_CACERT_BADFILE).
         // Отключение проверки сертификата НЕ меняет TLS-отпечаток (JA3/JA4), т.к. тот
@@ -94,18 +200,27 @@ pub fn get_bytes(url: &str) -> Result<Vec<u8>, String> {
         .arg("--cert-compression")
         .arg("brotli")
         .arg("--tls-grease")
-        .arg("--tls-signed-cert-timestamps")
+        .arg("--tls-signed-cert-timestamps");
+
+    if !custom_headers {
         // Мобильные VK-заголовки (как VkMobileClient в vkpymusic) вместо десктопных.
-        .arg("-H")
-        .arg(format!("User-Agent: {USER_AGENT}"))
-        .arg("-H")
-        .arg("Accept: */*")
-        .arg("-H")
-        .arg("Accept-Language: ru-RU,ru;q=0.9")
-        .arg("-H")
-        .arg("Accept-Encoding: gzip, deflate, br")
-        .arg("-H")
-        .arg("Connection: keep-alive")
+        cmd.arg("-H")
+            .arg(format!("User-Agent: {USER_AGENT}"))
+            .arg("-H")
+            .arg("Accept: */*")
+            .arg("-H")
+            .arg("Accept-Language: ru-RU,ru;q=0.9")
+            .arg("-H")
+            .arg("Accept-Encoding: gzip, deflate, br")
+            .arg("-H")
+            .arg("Connection: keep-alive");
+    }
+
+    for a in extra {
+        cmd.arg(a);
+    }
+
+    let output = cmd
         // Собираем тело в stdout отдельно от диагностики (--fail выключен,
         // чтобы читать JSON даже при ошибках статуса).
         .arg("--output")
