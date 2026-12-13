@@ -92,9 +92,10 @@ The mix uses VK's **internal music API** (`api.vk.ru`, `v=8.154`, Android client
 
 ### Tools (for the LLM)
 - `vk_search` — search music in VK and return a list (without playback).
-- `vk_mix` — start "My Mix" (personal endless recommendation stream).
 - `vk_login` — sign in with login and password and get a token.
 - `vk_submit_code` — enter a sign-in confirmation code (SMS/app/digit phone call).
+
+> The mix is started **not by a separate tool** but by the standard `play_music` (query "мой микс"), which the core routes to our source. That way the Jarvis player shows the track and controls it — just like regular music.
 
 ### Quick voice commands
 - «стоп музыка» / «останови музыку» — stop.

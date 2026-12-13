@@ -93,15 +93,6 @@ fn tools() -> Vec<Value> {
         }),
         json!({
             "type": "function",
-            "name": "vk_mix",
-            "description": "Включает персональный «Мой микс» ВКонтакте — бесконечную подборку рекомендаций. Вызывай, когда просят включить «мой микс», «микс», «рекомендации ВК» или «включи что-нибудь по вкусу».",
-            "parameters": {
-                "type": "object",
-                "properties": {}
-            }
-        }),
-        json!({
-            "type": "function",
             "name": "vk_login",
             "description": "Входит во ВКонтакте по логину и паролю из настроек, получает токен и сохраняет его. Вызывай, если токен ещё не получен.",
             "parameters": {
@@ -223,21 +214,6 @@ impl Plugin for VkPlugin {
                                 match vk::search(&t, q, 5) {
                                     Ok(tracks) => vk::format_tracks(&tracks, 5),
                                     Err(e) => e.to_string(),
-                                }
-                            }
-                        }
-                        "vk_mix" => {
-                            let msg = ensure_token(&creds, &token, &data_dir);
-                            if !msg.is_empty() {
-                                msg
-                            } else {
-                                let t = current_token(&token, &data_dir);
-                                match play_mix(&player, &t) {
-                                    Ok((found, track)) => format!(
-                                        "Включил {}: {} - {}.",
-                                        found.title, track.artist, track.title
-                                    ),
-                                    Err(e) => e,
                                 }
                             }
                         }
@@ -606,13 +582,20 @@ fn handle_music(
             }
         }
         "play_playlist" => {
-            // Контракт ядра: воспроизведение плейлиста источника. У VK-музыки
-            // есть только один «плейлист» такого рода — персональный микс,
-            // который ядро/панель могут попросить по имени.
+            // Контракт ядра (music.rs → Music::play_playlist): args = {query,
+            // shuffle, queue}, ответ читается так:
+            //   track = v["track"] (или сам v), playlist = v["playlist"].
+            // У VK-музыки единственный «плейлист» такого рода — персональный
+            // микс, поэтому любой запрос здесь ведёт в «Мой микс».
+            //
+            // ВАЖНО: именно этот путь (как и op "play") обновляет плеер ядра —
+            // ядро само берёт поле `state` из ответа и перерисовывает панель.
+            // Отдельный инструмент vk_mix этого не делал: музыка играла, а
+            // ядро о ней не знало, и в плеере Джарвиса было пусто.
             let name = args
-                .get("name")
+                .get("query")
+                .or_else(|| args.get("name"))
                 .or_else(|| args.get("title"))
-                .or_else(|| args.get("id"))
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .trim();
@@ -625,9 +608,11 @@ fn handle_music(
                 Ok((found, track)) => {
                     sync_liked(player, &t);
                     Ok(json!({
+                        // `track` — ключ, который читает ядро для заголовка.
                         "value": track_to_json(&track),
-                        "state": remote(player),
+                        "track": track_to_json(&track),
                         "playlist": found.title,
+                        "state": remote(player),
                         "name": if name.is_empty() { found.title.clone() } else { name.to_string() },
                     }))
                 }
