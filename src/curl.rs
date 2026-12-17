@@ -119,7 +119,7 @@ pub(crate) fn get_text_limited(url: &str, seconds: u64) -> Result<String, String
 ///
 /// Используется для внутреннего музыкального API VK (`api.vk.ru`, `v=8.154`):
 /// эти методы принимаются только POST-ом и только с заголовками Android-клиента.
-pub fn post_form(url: &str, body: &str, headers: &[(&str, &str)]) -> Result<Vec<u8>, String> {
+pub(crate) fn post_form(url: &str, body: &str, headers: &[(&str, &str)], seconds: u64) -> Result<Vec<u8>, String> {
     let dir = std::env::current_dir().map_err(|_| "Нет текущего каталога.".to_string())?;
     let imp = dir.join("..").join("curl-impersonate");
     ensure_executable(&imp)?;
@@ -137,7 +137,7 @@ pub fn post_form(url: &str, body: &str, headers: &[(&str, &str)]) -> Result<Vec<
         args.push(format!("{}: {}", k, v));
     }
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    run_curl(&imp, &refs, true, url, 60)
+    run_curl(&imp, &refs, true, url, seconds)
 }
 
 /// Заголовки Android-клиента для внутреннего музыкального API.

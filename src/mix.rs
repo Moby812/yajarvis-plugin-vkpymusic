@@ -19,6 +19,7 @@
 use crate::vk::{Track, VkError};
 use serde_json::Value;
 use std::collections::HashSet;
+use std::time::{Duration, Instant};
 
 /// Эндпоинт внутреннего API: методы каталога и миксов работают только по POST.
 const INTERNAL_BASE: &str = "https://api.vk.ru/method/";
@@ -81,6 +82,14 @@ fn form(params: &[(&str, String)]) -> String {
 /// Отличие от `vk::api_get` (публичный API 5.131): другой хост, версия, метод
 /// передачи (POST), заголовки Android-клиента и обязательный `device_id`.
 fn api_post(token: &str, method: &str, params: &[(&str, String)]) -> Result<Value, VkError> {
+    api_post_before(token, method, params, None)
+}
+
+fn api_post_before(
+    token: &str, method: &str, params: &[(&str, String)], deadline: Option<Instant>,
+) -> Result<Value, VkError> {
+    let seconds = deadline.map_or(60, |d| d.saturating_duration_since(Instant::now()).as_secs());
+    if seconds == 0 { return Err(VkError("VK не успел вернуть микс.".into())); }
     let device = crate::curl::device_id();
     let mut all: Vec<(&str, String)> = vec![
         ("access_token", token.to_string()),
@@ -98,7 +107,7 @@ fn api_post(token: &str, method: &str, params: &[(&str, String)]) -> Result<Valu
         .map(|(k, v)| (*k, v.as_str()))
         .collect();
 
-    let raw = crate::curl::post_form(&format!("{}{}", INTERNAL_BASE, method), &body, &refs)
+    let raw = crate::curl::post_form(&format!("{}{}", INTERNAL_BASE, method), &body, &refs, seconds)
         .map_err(VkError)?;
     let data: Value =
         serde_json::from_str(&String::from_utf8_lossy(&raw)).map_err(|e| VkError(format!("JSON: {e}")))?;
@@ -113,7 +122,7 @@ fn api_post(token: &str, method: &str, params: &[(&str, String)]) -> Result<Valu
             .get("error_msg")
             .and_then(Value::as_str)
             .unwrap_or("неизвестно");
-        return Err(VkError(format!("VK ошибка {}: {}", code, msg)));
+        return Err(VkError(format!("VK ошибка {}: {}", code, msg.replace(token, "[скрыто]"))));
     }
     Ok(data.get("response").cloned().unwrap_or(Value::Null))
 }
@@ -337,7 +346,11 @@ pub fn find_my_mix(token: &str) -> Result<Mix, VkError> {
 /// собирает карточки `audio_stream_mixes`. Ошибки отдельных разделов не
 /// прерывают обход: VK может отдать 104 на устаревший `section_id`.
 pub fn catalog_mixes(token: &str) -> Result<Vec<Mix>, VkError> {
-    let root = api_post(token, "catalog.getAudio", &[("extended", "1".into())])?;
+    catalog_mixes_before(token, None)
+}
+
+fn catalog_mixes_before(token: &str, deadline: Option<Instant>) -> Result<Vec<Mix>, VkError> {
+    let root = api_post_before(token, "catalog.getAudio", &[("extended", "1".into())], deadline)?;
     let mut sections: Vec<String> = Vec::new();
     if let Some(catalog) = root.get("catalog") {
         if let Some(default) = catalog.get("default_section").and_then(Value::as_str) {
@@ -360,7 +373,7 @@ pub fn catalog_mixes(token: &str) -> Result<Vec<Mix>, VkError> {
         if i > 0 && !out.is_empty() {
             break;
         }
-        let env = match api_post(
+        let env = match api_post_before(
             token,
             "catalog.getSection",
             &[
@@ -368,6 +381,7 @@ pub fn catalog_mixes(token: &str) -> Result<Vec<Mix>, VkError> {
                 ("need_blocks", "1".into()),
                 ("extended", "1".into()),
             ],
+            deadline,
         ) {
             Ok(v) => v,
             Err(e) if is_unsupported(&e) => return Err(e),
@@ -391,7 +405,11 @@ pub fn catalog_mixes(token: &str) -> Result<Vec<Mix>, VkError> {
 /// содержат `audio_streams` с вариантами потока; берём `hls_ts`/`hls_range`,
 /// иначе `mp3` — ровно то, что умеет декодировать плеер плагина.
 pub fn fetch_page(token: &str, mix_id: &str, append: u32, count: u32) -> Result<Vec<Track>, VkError> {
-    let resp = api_post(
+    fetch_page_before(token, mix_id, append, count, None)
+}
+
+fn fetch_page_before(token: &str, mix_id: &str, append: u32, count: u32, deadline: Option<Instant>) -> Result<Vec<Track>, VkError> {
+    let resp = api_post_before(
         token,
         "audio.getStreamMixAudios",
         &[
@@ -399,8 +417,28 @@ pub fn fetch_page(token: &str, mix_id: &str, append: u32, count: u32) -> Result<
             ("append", append.to_string()),
             ("count", count.to_string()),
         ],
+        deadline,
     )?;
     Ok(tracks_from(&resp))
+}
+
+/// Первая порция для просмотра в штатной панели. Не меняет очередь и состояние.
+pub(crate) fn preview_my_mix(token: &str) -> Result<Vec<Track>, VkError> {
+    let deadline = Some(Instant::now() + Duration::from_secs(22));
+    let mut last_error = None;
+    for id in DIRECT_IDS {
+        match fetch_page_before(token, id, 0, MIX_BATCH, deadline) {
+            Ok(tracks) if !tracks.is_empty() => return Ok(tracks),
+            Ok(_) => {}
+            Err(e) if is_unsupported(&e) => return Err(e),
+            Err(e) => last_error = Some(e),
+        }
+    }
+    let mixes = catalog_mixes_before(token, deadline)?;
+    let Some(mix) = mixes.iter().find(|mix| looks_like_my_mix(&mix.title)).or_else(|| mixes.first()) else {
+        return Err(last_error.unwrap_or_else(|| VkError("VK не вернул «Мой микс».".into())));
+    };
+    fetch_page_before(token, &mix.id, 0, MIX_BATCH, deadline)
 }
 
 /// Загрузить порцию микса, добирая её до `target` треков.

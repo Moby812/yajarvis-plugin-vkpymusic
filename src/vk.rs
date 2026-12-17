@@ -426,6 +426,21 @@ pub(crate) fn playlist_tracks(token: &str, p: &Playlist) -> Result<LibraryPage<T
     }, playlist_track)
 }
 
+pub(crate) fn saved_audio(token: &str) -> Result<LibraryPage<Track>, VkError> {
+    let deadline = Instant::now() + LIBRARY_BUDGET;
+    let mut seen = HashSet::new();
+    read_library_pages(
+        |offset, count| library_get(token, "audio.get", &[
+            ("offset", offset.to_string()), ("count", count.to_string()),
+        ], deadline),
+        |row| {
+            let mut track = playlist_track(row)?;
+            track.liked = true;
+            seen.insert(track.id.clone()).then_some(track)
+        },
+    )
+}
+
 /// Понравившиеся треки текущего пользователя («Мои аудиозаписи»).
 /// `audio.get` без `owner_id` возвращает треки авторизованного пользователя —
 /// это те, что добавлены в «Мою музыку» через `audio.add` (т.е. лайкнутые).
@@ -635,21 +650,20 @@ pub(crate) fn track_covers(v: &Value) -> (String, String) {
     let album = v.get("album").and_then(|a| a.get("thumb")).and_then(Value::as_object);
     let extra = v.get("track_covers").and_then(Value::as_array)
         .into_iter().flatten().filter_map(Value::as_object);
-    // Альбом и track_covers могут содержать разные картинки. Сначала
-    // выбираем оригинал для плеера, потом миниатюру только из той же группы.
-    let Some((thumb, cover)) = album.into_iter().chain(extra)
-        .find_map(|thumb| cover_url(thumb).map(|cover| (thumb, cover)))
+    // Используем только URL, который увидит веб-плеер: даже соседние
+    // photo_* могут указывать на разные кадры/оформление. Если точный
+    // оригинал крупный, загрузчик уменьшит его в памяти.
+    let Some((size, cover)) = album.into_iter().chain(extra)
+        .find_map(|thumb| photos(thumb).max_by_key(|&(size, _)| size))
     else {
         return (String::new(), String::new());
     };
-    let ring = photos(thumb)
-        .map(|(size, url)| (photo_size(size, url), url))
-        .filter(|&(size, _)| size <= 1024)
-        .max_by_key(|&(size, _)| (size <= 800, size))
-        .map(|(_, url)| url.to_owned())
-        // Нет варианта этой же обложки — загрузчик уменьшит оригинал.
-        .unwrap_or_default();
-    (cover, ring)
+    let ring = if photo_size(size, cover) <= 1024 {
+        cover.to_owned()
+    } else {
+        String::new()
+    };
+    (cover.to_owned(), ring)
 }
 
 /// Отформатированный список треков для голосового ответа.
@@ -789,7 +803,7 @@ mod library_tests {
     use serde_json::json;
 
     #[test]
-    fn track_art_keeps_signed_original_and_picks_a_smaller_signed_variant() {
+    fn track_art_uses_the_same_original_even_if_a_smaller_url_exists() {
         let original = "https://cdn.example/full.jpg?size=1184x1184&sign=full";
         let small = "https://cdn.example/small.jpg?size=600x580&sign=small";
         let track = json!({"album":{"thumb":{
@@ -797,7 +811,7 @@ mod library_tests {
             "photo_1000":"https://cdn.example/almost.jpg?size=1000x1000",
             "photo_800":""
         }}});
-        assert_eq!(track_covers(&track), (original.into(), small.into()));
+        assert_eq!(track_covers(&track), (original.into(), String::new()));
         assert_eq!(track_covers(&json!({"album":{"thumb":{"photo_1200":original}}})),
             (original.into(), String::new()));
     }
@@ -819,8 +833,8 @@ mod library_tests {
         let small = "https://cdn.example/small.jpg?size=600x600";
         assert_eq!(track_covers(&json!({
             "album":{"thumb":{"photo_600":""}},
-            "track_covers":[{"photo_1200":original,"photo_600":small}]
-        })), (original.into(), small.into()));
+            "track_covers":[{"photo_600":small}, {"photo_1200":original}]
+        })), (small.into(), small.into()));
     }
 
     #[test]
