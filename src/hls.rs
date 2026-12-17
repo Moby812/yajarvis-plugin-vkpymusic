@@ -27,8 +27,8 @@ struct Playlist {
     /// Ключ AES-128 (если есть) и фиксированный IV из тега (иначе вычисляем).
     key: Option<(Vec<u8>, Option<[u8; 16]>)>,
     segments: Vec<String>,
-    /// Длительность сегмента в секундах (из EXTINF; 0 — неизвестна).
-    dur: f64,
+    /// Начальные позиции сегментов, рассчитанные по EXTINF.
+    starts: Vec<f64>,
 }
 
 /// Публичный плейлист для потокового воспроизведения по сегментам.
@@ -49,33 +49,64 @@ impl HlsPlaylist {
     }
 
     /// Длительность одного сегмента в секундах (fallback 5 сек, если EXTINF нет).
-    pub fn segment_duration(&self) -> f64 {
-        if self.inner.dur > 0.0 {
-            self.inner.dur
-        } else {
-            5.0
-        }
+    pub fn segment_start(&self, index: usize) -> f64 {
+        self.inner.starts[index]
+    }
+
+    pub fn segment_at(&self, offset: f64) -> usize {
+        self.inner.starts.partition_point(|&start| start <= offset).saturating_sub(1)
     }
 
     /// Скачать и расшифровать i-й сегмент, вернуть MPEG-TS байты.
-    pub fn load_segment(&self, i: usize) -> Result<Vec<u8>, String> {
-        let seg = self
-            .inner
-            .segments
-            .get(i)
-            .ok_or("HLS: сегмент вне плейлиста".to_string())?;
-        let data = crate::curl::get_bytes(seg)?;
+    pub fn load_segment(&self, i: usize, cancelled: &impl Fn() -> bool)
+        -> Result<Option<Vec<u8>>, SegmentError>
+    {
+        let seg = self.inner.segments.get(i)
+            .ok_or_else(|| SegmentError::Format("HLS: сегмент вне плейлиста".into()))?;
+        let Some(data) = retry_segment(
+            || crate::curl::get_hls_segment(seg),
+            cancelled,
+            std::thread::sleep,
+        ).map_err(SegmentError::Download)? else { return Ok(None); };
         match &self.inner.key {
             Some((key, fixed_iv)) => {
                 let iv = match fixed_iv {
                     Some(iv) => *iv,
                     None => seg_number_iv(i as u64),
                 };
-                decrypt_segment(&data, key, &iv)
+                decrypt_segment(&data, key, &iv).map(Some).map_err(SegmentError::Format)
             }
-            None => Ok(data),
+            None => Ok(Some(data)),
         }
     }
+}
+
+pub enum SegmentError {
+    Download(String),
+    Format(String),
+}
+
+/// Первая попытка и максимум два повтора того же сегмента. Не начинаем
+/// следующий запрос, если пользователь уже остановил, сменил или перемотал трек.
+fn retry_segment(
+    mut get: impl FnMut() -> Result<Vec<u8>, String>,
+    cancelled: &impl Fn() -> bool,
+    mut wait: impl FnMut(std::time::Duration),
+) -> Result<Option<Vec<u8>>, String> {
+    use std::time::Duration;
+    for delay in [0, 250, 750] {
+        if cancelled() { return Ok(None); }
+        if delay != 0 { wait(Duration::from_millis(delay)); }
+        if cancelled() { return Ok(None); }
+        let result = get();
+        if cancelled() { return Ok(None); }
+        match result {
+            Ok(bytes) => return Ok(Some(bytes)),
+            Err(e) if delay == 750 => return Err(e),
+            Err(_) => {}
+        }
+    }
+    unreachable!()
 }
 
 /// Полностью загрузить HLS: вернуть (stream_type, сырые байты аудио).
@@ -83,7 +114,7 @@ pub fn fetch_hls(playlist_url: &str, playlist: &[u8]) -> Result<(u8, Vec<u8>), S
     let pl = parse_playlist(playlist_url, playlist, 0)?;
     let mut ts = Vec::new();
     for (i, seg) in pl.segments.iter().enumerate() {
-        let data = crate::curl::get_bytes(seg)?;
+        let data = crate::curl::get_hls_segment(seg)?;
         let data = match &pl.key {
             Some((key, fixed_iv)) => {
                 let iv = match fixed_iv {
@@ -125,9 +156,10 @@ fn parse_playlist(url: &str, data: &[u8], depth: u32) -> Result<Playlist, String
     // Активный ключ (из последнего EXT-X-KEY), применяется ко всем следующим сегментам.
     let mut key: Option<(Vec<u8>, Option<[u8; 16]>)> = None;
     let mut segments: Vec<String> = Vec::new();
-    // Длительность сегмента (из первого EXTINF перед сегментом).
-    let mut pending_dur = 0.0f64;
-    let mut dur = 0.0f64;
+    let mut starts = Vec::new();
+    let mut elapsed = 0.0f64;
+    let mut pending_dur = None;
+    let mut default_dur = 5.0;
 
     for line in lines {
         let l = line.trim();
@@ -137,16 +169,18 @@ fn parse_playlist(url: &str, data: &[u8], depth: u32) -> Result<Playlist, String
                 .split(',')
                 .next()
                 .and_then(|d| d.trim().parse::<f64>().ok())
-                .unwrap_or(0.0);
+                .filter(|&d| d.is_finite() && d > 0.0);
         } else if l.starts_with("#EXT-X-KEY:") {
             key = parse_key(&base, l);
         } else if l.starts_with('#') {
             continue;
         } else if !l.is_empty() {
             let seg_url = join_url(&base, l);
-            if dur == 0.0 {
-                dur = pending_dur;
+            if segments.is_empty() {
+                default_dur = pending_dur.unwrap_or(default_dur);
             }
+            starts.push(elapsed);
+            elapsed += pending_dur.take().unwrap_or(default_dur);
             segments.push(seg_url);
         }
     }
@@ -154,7 +188,7 @@ fn parse_playlist(url: &str, data: &[u8], depth: u32) -> Result<Playlist, String
     if segments.is_empty() {
         return Err("в HLS-плейлисте нет сегментов".into());
     }
-    Ok(Playlist { key, segments, dur })
+    Ok(Playlist { key, segments, starts })
 }
 
 /// IV по умолчанию = номер сегмента (media sequence), 16 байт big-endian.
@@ -441,4 +475,58 @@ fn strip_pes_header(payload: &[u8]) -> Result<Vec<u8>, String> {
     let header_data_len = payload[8] as usize;
     let off = 9 + header_data_len;
     Ok(payload[off.min(payload.len())..].to_vec())
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    use std::{cell::Cell, time::Duration};
+
+    #[test]
+    fn recovered_segment_is_returned_after_one_retry() {
+        let mut calls = 0;
+        let mut waits = vec![];
+        let bytes = retry_segment(|| {
+            calls += 1;
+            if calls == 1 { Err("curl exit 7".into()) } else { Ok(vec![0x47]) }
+        }, &|| false, |delay| waits.push(delay)).unwrap();
+        assert_eq!(bytes, Some(vec![0x47]));
+        assert_eq!(calls, 2);
+        assert_eq!(waits, [Duration::from_millis(250)]);
+    }
+
+    #[test]
+    fn permanent_outage_stops_after_three_attempts() {
+        let mut calls = 0;
+        let mut waits = vec![];
+        let err = retry_segment(|| {
+            calls += 1;
+            Err("curl exit 7".into())
+        }, &|| false, |delay| waits.push(delay)).unwrap_err();
+        assert_eq!(calls, 3);
+        assert_eq!(waits, [Duration::from_millis(250), Duration::from_millis(750)]);
+        assert_eq!(err, "curl exit 7");
+    }
+
+    #[test]
+    fn cancellation_during_backoff_does_not_make_another_request() {
+        let cancelled = Cell::new(false);
+        let mut calls = 0;
+        let result = retry_segment(|| {
+            calls += 1;
+            Err("curl exit 7".into())
+        }, &|| cancelled.get(), |_| cancelled.set(true)).unwrap();
+        assert!(result.is_none());
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn resume_at_saved_position_picks_failed_segment_with_variable_durations() {
+        let pl = parse_hls("https://cdn.invalid/music.m3u8", b"#EXTM3U\n#EXTINF:4.7,\ns0.ts\n#EXTINF:6.14,\ns1.ts\n#EXTINF:5,\ns2.ts\n").unwrap();
+        let position = pl.segment_start(2);
+        assert!((position - 10.84).abs() < 0.0001);
+        assert_eq!(pl.segment_at(position), 2);
+        assert_eq!(pl.segment_at(position - 0.001), 1);
+        assert_eq!(pl.segment_at(1.0), 0);
+    }
 }

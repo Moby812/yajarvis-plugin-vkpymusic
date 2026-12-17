@@ -256,10 +256,11 @@ impl Player {
             .name("vk-play".into())
             .stack_size(512 * 1024)
             .spawn(move || {
-                if let Err(e) = Arc::clone(&me).stream(track, generation, offset) {
+                let mut retry_at = None;
+                if let Err(e) = Arc::clone(&me).stream(track, generation, offset, &mut retry_at) {
                     let _gate = me.aplay_gate.lock().unwrap();
                     if me.generation.load(Ordering::SeqCst) == generation {
-                        me.set_failed_locked(offset, resuming);
+                        me.set_failed_locked(retry_at.unwrap_or(offset), resuming || retry_at.is_some());
                         eprintln!("vkpymusic: воспроизведение: {e}");
                     }
                 }
@@ -637,13 +638,15 @@ impl Player {
     /// Отмена — по поколению: если self.generation != gen_id, поток устарел и
     /// должен остановиться (используется при повторных play/seek/stop, чтобы
     /// старые потоки не накладывали звук на новый).
-    fn stream(self: Arc<Self>, track: Track, gen_id: u32, offset_secs: f64) -> Result<(), String> {
+    fn stream(
+        self: Arc<Self>, track: Track, gen_id: u32, offset_secs: f64, retry_at: &mut Option<f64>,
+    ) -> Result<(), String> {
         let current = || self.generation.load(Ordering::SeqCst) != gen_id;
 
         // HLS-треки играем потоково: звук начинается после первого сегмента,
         // остальные докачиваются на ходу (без 10-сек паузы на полную загрузку).
         if track.url.contains("m3u8") || track.url.contains("hls") {
-            return self.stream_hls(&track.url, gen_id, offset_secs);
+            return self.stream_hls(&track.url, gen_id, offset_secs, retry_at);
         }
 
         // Обычный mp3: декодируем целиком (с кешем по id) и пишем.
@@ -672,6 +675,7 @@ impl Player {
         url: &str,
         gen_id: u32,
         offset_secs: f64,
+        retry_at: &mut Option<f64>,
     ) -> Result<(), String> {
         let current = || self.generation.load(Ordering::SeqCst) != gen_id;
 
@@ -680,15 +684,14 @@ impl Player {
             return Ok(());
         }
         let pl = crate::hls::parse_hls(url, pl_text.as_bytes())?;
-        let seg_dur = pl.segment_duration();
         let total = pl.segment_count();
         if total == 0 {
             return Err("в HLS-плейлисте нет сегментов".into());
         }
         let offset = offset_secs.max(0.0);
-        let start_seg = ((offset / seg_dur) as usize).min(total - 1);
+        let start_seg = pl.segment_at(offset);
         // Сколько секунд пропустить внутри первого сегмента.
-        let skip_in_first = offset - start_seg as f64 * seg_dur;
+        let skip_in_first = offset - pl.segment_start(start_seg);
 
         let Some(mut sink) = AplaySink::spawn(&self, gen_id, spawn_aplay)? else {
             return Ok(());
@@ -699,7 +702,17 @@ impl Player {
             if current() {
                 break;
             }
-            let ts = pl.load_segment(seg)?;
+            let ts = match pl.load_segment(seg, &current) {
+                Ok(Some(ts)) => ts,
+                Ok(None) => break,
+                Err(crate::hls::SegmentError::Download(e)) => {
+                    let pos = if seg == start_seg { offset } else { pl.segment_start(seg) };
+                    *retry_at = Some(pos);
+                    sink.mark_expected_stop();
+                    return Err(format!("HLS: сегмент {} из {} не загрузился ({e}); можно продолжить с {pos:.2} с", seg + 1, total));
+                }
+                Err(crate::hls::SegmentError::Format(e)) => return Err(e),
+            };
             if current() {
                 break;
             }
@@ -898,6 +911,15 @@ impl<'a> AplaySink<'a> {
         self.child = child;
         self.w = stdin;
         Ok(true)
+    }
+}
+
+impl AplaySink<'_> {
+    fn mark_expected_stop(&self) {
+        let mut gate = self.player.aplay_gate.lock().unwrap();
+        if !self.is_cancelled() {
+            gate.mark_expected_stop(self.child.id());
+        }
     }
 }
 

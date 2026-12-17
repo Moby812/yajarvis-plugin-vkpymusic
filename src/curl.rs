@@ -105,6 +105,14 @@ pub fn get_bytes(url: &str) -> Result<Vec<u8>, String> {
     Ok(output)
 }
 
+/// У HLS тело пригодно для декодирования только после успешной передачи.
+pub(crate) fn get_hls_segment(url: &str) -> Result<Vec<u8>, String> {
+    let dir = std::env::current_dir().map_err(|_| "Нет текущего каталога.".to_string())?;
+    let imp = dir.join("..").join("curl-impersonate");
+    ensure_executable(&imp)?;
+    run_curl_inner(&imp, &["--fail", "--connect-timeout", "3"], false, url, 8, true)
+}
+
 /// Библиотека должна ответить до тайм-аута вызова плагина.
 pub(crate) fn get_text_limited(url: &str, seconds: u64) -> Result<String, String> {
     let dir = std::env::current_dir().map_err(|_| "Нет текущего каталога.".to_string())?;
@@ -220,6 +228,17 @@ fn run_curl(
     url: &str,
     seconds: u64,
 ) -> Result<Vec<u8>, String> {
+    run_curl_inner(imp, extra, custom_headers, url, seconds, false)
+}
+
+fn run_curl_inner(
+    imp: &Path,
+    extra: &[&str],
+    custom_headers: bool,
+    url: &str,
+    seconds: u64,
+    require_complete: bool,
+) -> Result<Vec<u8>, String> {
     let exe = resolve_exe(imp);
     let mut cmd = std::process::Command::new(&exe);
     cmd.arg("--silent")
@@ -280,6 +299,11 @@ fn run_curl(
         .output()
         .map_err(|e| format!("Не удалось запустить curl-impersonate: {e}"))?;
 
+    if require_complete {
+        // Не пишем подписанную ссылку и stderr curl в журнал.
+        return checked_segment_response(output);
+    }
+
     // Если тело пустое — выводим диагностику: код возврата и stderr (иначе
     // непонятно, что вернул curl).
     if output.stdout.is_empty() {
@@ -303,9 +327,36 @@ fn run_curl(
     Ok(output.stdout)
 }
 
+fn checked_segment_response(output: std::process::Output) -> Result<Vec<u8>, String> {
+    if !output.status.success() {
+        let code = output.status.code().map_or_else(|| "сигнал".into(), |c| c.to_string());
+        return Err(format!("загрузка не завершена (curl exit {code})"));
+    }
+    if output.stdout.is_empty() {
+        return Err("CDN вернул пустой сегмент".into());
+    }
+    Ok(output.stdout)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn strict_segment_rejects_empty_or_partial_transfer() {
+        use std::{os::unix::process::ExitStatusExt, process::{ExitStatus, Output}};
+        let response = |code: i32, stdout: &[u8]| Output {
+            status: ExitStatus::from_raw(code << 8),
+            stdout: stdout.to_vec(),
+            stderr: b"private signed URL".to_vec(),
+        };
+        assert_eq!(checked_segment_response(response(7, b"")).unwrap_err(),
+                   "загрузка не завершена (curl exit 7)");
+        assert!(checked_segment_response(response(18, b"partial")).is_err());
+        assert!(checked_segment_response(response(0, b"")).is_err());
+        assert_eq!(checked_segment_response(response(0, b"complete")).unwrap(), b"complete");
+    }
 
     /// Регрессия: `run_curl` должен запускать ФАЙЛ бандла, а не каталог.
     ///
