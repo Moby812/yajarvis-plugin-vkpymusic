@@ -121,7 +121,18 @@ fn items_from(resp: &Value) -> Vec<Track> {
 
 /// Поиск треков по тексту запроса.
 pub fn search(token: &str, query: &str, count: u32) -> Result<Vec<Track>, VkError> {
-    let resp = api_get(
+    search_with(token, query, count, crate::curl::get_text)
+}
+
+pub(crate) fn search_for_player(token: &str, query: &str) -> Result<Vec<Track>, VkError> {
+    search_with(token, query, 30, |url| crate::curl::get_text_limited(url, 20))
+}
+
+fn search_with(
+    token: &str, query: &str, count: u32,
+    fetch: impl FnOnce(&str) -> Result<String, String>,
+) -> Result<Vec<Track>, VkError> {
+    let resp = api_get_with(
         token,
         "audio.search",
         &[
@@ -131,6 +142,7 @@ pub fn search(token: &str, query: &str, count: u32) -> Result<Vec<Track>, VkErro
             ("sort", "0".into()),
             ("autocomplete", "1".into()),
         ],
+        fetch,
     )?;
     Ok(items_from(&resp))
 }
@@ -392,12 +404,15 @@ pub(crate) fn saved_playlists(token: &str) -> Result<LibraryPage<Playlist>, VkEr
 }
 
 fn playlist_track(v: &Value) -> Option<Track> {
-    let mut t = track_from(v)?;
+    track_from(v).map(with_catalog_id)
+}
+
+pub(crate) fn with_catalog_id(mut t: Track) -> Track {
     if t.owner_id != 0 && t.audio_id > 0 {
         // Числовые ID аудио могут совпадать у разных владельцев.
         t.id = format!("vktrack:{}:{}", t.owner_id, t.audio_id);
     }
-    Some(t)
+    t
 }
 
 pub(crate) fn playlist_tracks(token: &str, p: &Playlist) -> Result<LibraryPage<Track>, VkError> {

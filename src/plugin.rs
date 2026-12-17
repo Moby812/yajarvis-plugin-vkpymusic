@@ -21,12 +21,15 @@ const NO_TOKEN: &str = "Не получен VK токен для аудио. У�
 
 const LIBRARY_CACHE_TTL: Duration = Duration::from_secs(180);
 const MAX_CACHED_PLAYLISTS: usize = 4;
+const MAX_CACHED_SEARCH_TRACKS: usize = 300;
+const SEARCH_TRACK_TTL: Duration = Duration::from_secs(900);
 
 #[derive(Default)]
 struct LibraryCache {
     token: String,
     listing: Option<(Instant, vk::LibraryPage<vk::Playlist>)>,
     opened: VecDeque<(String, Instant, vk::LibraryPage<Track>)>,
+    search_tracks: VecDeque<(Instant, Track)>,
 }
 
 impl LibraryCache {
@@ -43,7 +46,16 @@ impl LibraryCache {
         })
     }
 
+    fn search_track(&self, id: &str) -> Option<Track> {
+        self.search_tracks.iter()
+            .find(|(at, t)| t.id == id && at.elapsed() < SEARCH_TRACK_TTL)
+            .map(|(_, t)| t.clone())
+    }
+
     fn set_liked(&mut self, id: &str, liked: bool) {
+        for (_, track) in self.search_tracks.iter_mut().filter(|(_, t)| t.id == id) {
+            track.liked = liked;
+        }
         for (_, _, page) in &mut self.opened {
             for t in page.entries.iter_mut().filter(|t| t.id == id) {
                 t.liked = liked;
@@ -443,6 +455,39 @@ fn playlist_track_json(t: &Track) -> Value {
     json!({"ID":t.id,"Title":t.title,"Author":t.artist,"Art":t.cover,"Duration":t.duration,"Liked":t.liked})
 }
 
+fn search_player(
+    cache: &Mutex<LibraryCache>,
+    token: &str,
+    args: &Value,
+    fetch: impl FnOnce(&str, &str) -> Result<Vec<Track>, vk::VkError>,
+) -> Result<Value, String> {
+    let query = args["query"].as_str().unwrap_or("").trim();
+    if query.is_empty() {
+        return Err("Введите поисковый запрос.".into());
+    }
+    if token.is_empty() {
+        return Err(NO_TOKEN.into());
+    }
+    let tracks = fetch(token, query).map_err(|e| e.to_string())?;
+    let mut seen = std::collections::HashSet::new();
+    let mut cache = cache.lock().unwrap();
+    cache.for_token(token);
+    cache.search_tracks.retain(|(at, _)| at.elapsed() < SEARCH_TRACK_TTL);
+    let at = Instant::now();
+    let items: Vec<_> = tracks.into_iter().map(vk::with_catalog_id)
+        .filter(|t| seen.insert(t.id.clone()))
+        .map(|track| {
+            let item = playlist_track_json(&track);
+            cache.search_tracks.retain(|(_, existing)| existing.id != track.id);
+            cache.search_tracks.push_front((at, track));
+            item
+        })
+        .collect();
+    cache.search_tracks.truncate(MAX_CACHED_SEARCH_TRACKS);
+    Ok(json!({"value": {"items": items}}))
+}
+
+
 fn library_listing(
     cache: &Mutex<LibraryCache>, token: &str, refresh: bool,
 ) -> Result<vk::LibraryPage<vk::Playlist>, String> {
@@ -497,11 +542,12 @@ fn read_playlist(
     Ok(page)
 }
 
-fn known_playlist_track(cache: &Mutex<LibraryCache>, token: &str, id: &str) -> Result<Option<Track>, String> {
+fn known_catalog_track(cache: &Mutex<LibraryCache>, token: &str, id: &str) -> Result<Option<Track>, String> {
     if token.is_empty() { return Ok(None); }
     let key = {
         let mut c = cache.lock().unwrap();
         c.for_token(token);
+        if let Some(track) = c.search_track(id) { return Ok(Some(track)); }
         match c.track_origin(id) {
             Some((_, true, track)) => return Ok(Some(track.clone())),
             Some((key, false, _)) => key.to_owned(),
@@ -634,6 +680,7 @@ fn handle_music(
         }
         "state" => Ok(json!({"state": remote(player)})),
         "snapshot" => Ok(json!({"value": snapshot(player)})),
+        "search" => search_player(library, &current_token(token, data_dir), args, vk::search_for_player),
         "library" => {
             let t = current_token(token, data_dir);
             if t.is_empty() { return Err(NO_TOKEN.into()); }
@@ -683,7 +730,7 @@ fn handle_music(
             } else {
                 match cached_playback_track(player, id) {
                     Some(track) => track,
-                    None => known_playlist_track(library, &t, id)?
+                    None => known_catalog_track(library, &t, id)?
                         .ok_or_else(|| "Трек для лайка не найден.".to_string())?,
                 }
             };
@@ -751,7 +798,7 @@ fn handle_music(
             // После `unqueue` трек уже изъят из очереди — проверяем и его.
             let track = match player.take_removed(&id).or_else(|| player.take_by_id(&id)) {
                 Some(track) => Some(track),
-                None => known_playlist_track(library, &current_token(token, data_dir), &id)?,
+                None => known_catalog_track(library, &current_token(token, data_dir), &id)?,
             };
             match track {
                 Some(track) => {
@@ -833,8 +880,8 @@ fn handle_music(
             let t = current_token(token, data_dir);
             let track = match cached_playback_track(player, id) {
                 Some(track) => track,
-                None => known_playlist_track(library, &t, id)?
-                    .ok_or("Открой плейлист ещё раз, чтобы добавить трек в очередь.")?,
+                None => known_catalog_track(library, &t, id)?
+                    .ok_or("Трек не найден. Повтори поиск или открой плейлист ещё раз.")?,
             };
             player.enqueue_tracks([track]);
             Ok(json!({"value": true, "state": remote(player)}))
@@ -1099,6 +1146,7 @@ mod tests {
             token: "mock-token".into(),
             listing: Some((Instant::now(), vk::LibraryPage { entries: vec![playlist], partial: false })),
             opened: VecDeque::from([(key.clone(), Instant::now(), vk::LibraryPage { entries: vec![track], partial: false })]),
+            ..LibraryCache::default()
         });
         let call = |op, args| handle_music(op, &args, &player, &token, &creds, std::path::Path::new(""), 25, &cache);
         let list = call("library", json!({})).unwrap();
@@ -1112,6 +1160,54 @@ mod tests {
         assert!(!player.status().playing);
         call("enqueue", json!({"id":"vktrack:-1:3"})).unwrap();
         assert_eq!(player.queue_len(), 1);
+    }
+
+    #[test]
+    fn search_for_player_returns_clickable_tracks_without_changing_playback() {
+        let player = Player::new();
+        let token = Arc::new(Mutex::new("mock-token".to_owned()));
+        let creds = Arc::new(Mutex::new(Creds::from_settings(&Map::new())));
+        let cache = Mutex::new(LibraryCache::default());
+        let track = |owner_id| Track {
+            id: "3".into(), title: "Трек".into(), artist: "Артист".into(),
+            url: "https://cdn.example.com/audio?key=private".into(), duration: 10,
+            cover: "https://cdn.example.com/art.jpg".into(), owner_id, audio_id: 3,
+            genre: 0, liked: false,
+        };
+        let args = json!({"query":"  Scooter  ","type":"all"});
+        let out = search_player(&cache, "mock-token", &args, |t, q| {
+            assert_eq!(t, "mock-token");
+            assert_eq!(q, "Scooter");
+            Ok(vec![track(-1), track(-1), track(-2)])
+        }).unwrap();
+        let items = out["value"]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["ID"], "vktrack:-1:3");
+        assert_eq!(items[0]["Art"], "https://cdn.example.com/art.jpg");
+        assert_eq!(items[0]["Duration"], 10);
+        assert_eq!(items[1]["ID"], "vktrack:-2:3");
+        assert!(!out.to_string().contains("key=private"));
+        assert!(out.get("state").is_none());
+        assert!(!player.status().playing);
+        assert_eq!(player.queue_len(), 0);
+
+        let call = |op, args| handle_music(op, &args, &player, &token, &creds, std::path::Path::new(""), 25, &cache);
+        assert!(call("search", json!({"query":"   "})).unwrap_err().contains("поисковый запрос"));
+        call("enqueue", json!({"id":items[1]["ID"],"query":items[1]["ID"]})).unwrap();
+        assert_eq!(player.queue_preview(1)[0].owner_id, -2);
+        assert_eq!(known_catalog_track(&cache, "mock-token", "vktrack:-1:3").unwrap().unwrap().owner_id, -1);
+        assert!(known_catalog_track(&cache, "another-token", "vktrack:-1:3").unwrap().is_none());
+    }
+
+    #[test]
+    fn search_for_player_handles_empty_results_and_propagates_errors() {
+        let cache = Mutex::new(LibraryCache::default());
+        let args = json!({"query":"q"});
+        assert_eq!(search_player(&cache, "mock-token", &args, |_, _| Ok(vec![])).unwrap(),
+            json!({"value":{"items":[]}}));
+        assert_eq!(search_player(&cache, "mock-token", &args, |_, _| Err(vk::VkError("VK mock error".into()))).unwrap_err(),
+            "VK mock error");
+        assert_eq!(search_player(&cache, "", &args, |_, _| panic!("must not fetch without token")).unwrap_err(), NO_TOKEN);
     }
 
     /// Размер очереди микса берётся из настройки `mix_queue`.
