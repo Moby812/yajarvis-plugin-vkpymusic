@@ -33,6 +33,7 @@ pub struct Now {
     pub title: String,
     pub duration: u64,
     pub cover: String,
+    pub ring_cover: String,
     pub playing: bool,
     pub paused: bool,
     /// Поставлен ли лайк текущему треку.
@@ -83,6 +84,7 @@ impl AplayControl {
 
 pub struct Player {
     now: Mutex<Now>,
+    artwork: crate::artwork::RingArtwork,
     /// Текущий трек (для перемотки). None — ничего не играет/не выбрано.
     current: Mutex<Option<Track>>,
     /// PID дочернего aplay текущего сеанса.
@@ -129,6 +131,7 @@ impl Player {
     pub fn new() -> Arc<Player> {
         Arc::new(Player {
             now: Mutex::new(Now::default()),
+            artwork: crate::artwork::RingArtwork::default(),
             current: Mutex::new(None),
             aplay_pid: AtomicU32::new(0),
             aplay_gate: Mutex::new(AplayControl::default()),
@@ -147,7 +150,13 @@ impl Player {
     }
 
     pub fn status(&self) -> Now {
-        self.now.lock().unwrap().clone()
+        let mut now = self.now.lock().unwrap().clone();
+        if now.playing && now.ring_cover.is_empty()
+            && let Some(thumbnail) = self.artwork.current(&now.id, &now.cover)
+        {
+            now.ring_cover = thumbnail;
+        }
+        now
     }
 
     /// Текущий трек (клонируется) или None, если ничего не играет/не выбрано.
@@ -206,11 +215,15 @@ impl Player {
             title: track.title.clone(),
             duration: track.duration,
             cover: track.cover.clone(),
+            ring_cover: track.ring_cover.clone(),
             playing: true,
             paused: false,
             liked: track.liked,
         };
         self.set_start(offset);
+        self.artwork.select(crate::artwork::ArtworkKey::for_track(
+            &track.id, &track.cover, &track.ring_cover,
+        ));
 
         // Перемотка и повторный Play не дублируют трек в истории.
         {
@@ -261,6 +274,9 @@ impl Player {
         let mut n = self.now.lock().unwrap();
         n.playing = can_retry;
         n.paused = can_retry;
+        if !can_retry {
+            self.artwork.select(None);
+        }
     }
 
     fn clamp_position(secs: f64, duration: u64) -> f64 {
@@ -1339,6 +1355,7 @@ mod tests {
             url: format!("https://cdn/{id}.m3u8"),
             duration: 10,
             cover: String::new(),
+            ring_cover: String::new(),
             owner_id: 1,
             audio_id: 1,
             genre: 0,

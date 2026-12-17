@@ -365,6 +365,7 @@ fn remote(player: &Player) -> Value {
 }
 
 fn remote_state(n: &Now, pos: f64) -> Value {
+    let cover = if n.ring_cover.is_empty() { &n.cover } else { &n.ring_cover };
     json!({
         // Кнопка YaJarvis проверяет playing раньше paused.
         "playing": n.playing && !n.paused,
@@ -379,8 +380,18 @@ fn remote_state(n: &Now, pos: f64) -> Value {
         "dur": n.duration as f64,
         "pos": pos,
         // Основной статус нужен YaJarvis для палитры; отдельный snapshot не обязателен.
-        "cover": (!n.cover.trim().is_empty()).then_some(n.cover.as_str()),
+        "cover": (!cover.trim().is_empty()).then_some(cover.as_str()),
         "status": format_status(n),
+    })
+}
+
+fn snapshot_track(n: &Now) -> Value {
+    // Ядро берёт track.art до верхнего cover для палитры.
+    // Веб-плеер нормализует Thumb до Art раньше, чем проверяет track.art.
+    json!({
+        "ID": n.id, "Title": n.title, "Author": n.artist,
+        "Thumb": n.cover,
+        "art": (!n.ring_cover.is_empty()).then_some(n.ring_cover.as_str()),
     })
 }
 
@@ -406,11 +417,7 @@ fn snapshot(player: &Player) -> Value {
         "playing": n.playing,
         "paused": n.paused,
         "loading": false,
-        "track": {
-            "ID": n.id,
-            "Title": n.title,
-            "Author": n.artist,
-        },
+        "track": snapshot_track(&n),
         "pos": player.pos(),
         "dur": n.duration as f64,
         "next": next,
@@ -1107,6 +1114,18 @@ mod tests {
     }
 
     #[test]
+    fn ring_and_web_player_get_different_cover_sizes() {
+        let art = "https://cdn.example.com/full.jpg?size=1184x1184";
+        let mini = "https://cdn.example.com/mini.jpg?size=600x600";
+        let n = Now { id: "track-1".into(), cover: art.into(), ring_cover: mini.into(), playing: true, ..Now::default() };
+        assert_eq!(remote_state(&n, 0.0)["cover"], mini);
+        let row = snapshot_track(&n);
+        assert!(row.get("Art").is_none());
+        assert_eq!(row["art"], mini);
+        assert_eq!(row["Thumb"], art);
+    }
+
+    #[test]
     fn only_explicit_mix_aliases_route_to_mix() {
         assert!(is_mix_playlist("Мой микс"));
         assert!(!is_mix_playlist("Рок из моей медиатеки"));
@@ -1118,7 +1137,7 @@ mod tests {
         let t = Track {
             id: "vktrack:-1:3".into(), title: "Трек".into(), artist: "Артист".into(),
             url: "https://cdn.example.com/audio?key=private".into(), duration: 10,
-            cover: "https://cdn.example.com/art.jpg".into(), owner_id: -1, audio_id: 3,
+            cover: "https://cdn.example.com/art.jpg".into(), ring_cover: String::new(), owner_id: -1, audio_id: 3,
             genre: 0, liked: false,
         };
         let row = playlist_track_json(&t);
@@ -1139,7 +1158,7 @@ mod tests {
         let track = Track {
             id: "vktrack:-1:3".into(), title: "Трек".into(), artist: "Артист".into(),
             url: "https://cdn.example.com/audio?key=private".into(), duration: 10,
-            cover: String::new(), owner_id: -1, audio_id: 3, genre: 0, liked: false,
+            cover: String::new(), ring_cover: String::new(), owner_id: -1, audio_id: 3, genre: 0, liked: false,
         };
         let key = playlist.key();
         let cache = Mutex::new(LibraryCache {
@@ -1171,7 +1190,7 @@ mod tests {
         let track = |owner_id| Track {
             id: "3".into(), title: "Трек".into(), artist: "Артист".into(),
             url: "https://cdn.example.com/audio?key=private".into(), duration: 10,
-            cover: "https://cdn.example.com/art.jpg".into(), owner_id, audio_id: 3,
+            cover: "https://cdn.example.com/art.jpg".into(), ring_cover: String::new(), owner_id, audio_id: 3,
             genre: 0, liked: false,
         };
         let args = json!({"query":"  Scooter  ","type":"all"});

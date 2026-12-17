@@ -17,6 +17,7 @@ pub struct Track {
     pub duration: u64,
     /// URL обложки трека (пустая строка, если недоступна).
     pub cover: String,
+    pub ring_cover: String,
     /// Владелец трека (VK `owner_id`), нужен для лайков/сохранения.
     pub owner_id: i64,
     /// ID аудиозаписи (VK `id`), нужен для лайков/сохранения.
@@ -507,20 +508,7 @@ fn track_from(v: &Value) -> Option<Track> {
     } else {
         format!("{}|{}", artist, title)
     };
-    // Обложка трека: VK отдаёт её в альбоме (`album.thumb.photo_...`) либо в
-    // списке `track_covers`. Забираем наибольшую доступную версию.
-    let cover = v
-        .get("album")
-        .and_then(|a| a.get("thumb"))
-        .and_then(Value::as_object)
-        .or_else(|| {
-            v.get("track_covers")
-                .and_then(Value::as_array)
-                .and_then(|c| c.first())
-                .and_then(Value::as_object)
-        })
-        .and_then(cover_url)
-        .unwrap_or_default();
+    let (cover, ring_cover) = track_covers(v);
     Some(Track {
         id,
         title,
@@ -528,6 +516,7 @@ fn track_from(v: &Value) -> Option<Track> {
         url,
         duration: v.get("duration").and_then(Value::as_u64).unwrap_or(0),
         cover,
+        ring_cover,
         owner_id,
         audio_id,
         genre: v.get("genre_id").and_then(Value::as_i64).unwrap_or(0),
@@ -619,21 +608,48 @@ pub fn set_like(token: &str, track: &Track, liked: bool) -> Result<bool, VkError
 }
 
 /// Выбрать наибольший из вариантов обложки `photo_<размер>` (чем больше ключ, тем больше фото).
+fn photos(thumb: &Map<String, Value>) -> impl Iterator<Item = (u64, &str)> {
+    thumb.iter().filter_map(|(key, value)| {
+        let size = key.strip_prefix("photo_")?.parse::<u64>().ok()?;
+        let url = value.as_str()?;
+        (size > 0 && !url.trim().is_empty()).then_some((size, url))
+    })
+}
+
 fn cover_url(thumb: &Map<String, Value>) -> Option<String> {
-    let mut best: Option<(u64, String)> = None;
-    for (k, val) in thumb {
-        if let Some(size) = k
-            .strip_prefix("photo_")
-            .and_then(|s| s.parse::<u64>().ok())
-        {
-            if let Some(url) = val.as_str() {
-                if best.as_ref().map(|(s, _)| size > *s).unwrap_or(true) {
-                    best = Some((size, url.to_string()));
-                }
-            }
-        }
-    }
-    best.map(|(_, url)| url)
+    photos(thumb).max_by_key(|&(size, _)| size).map(|(_, url)| url.to_owned())
+}
+
+// Параметр размера может отличаться от имени поля. Подписанный URL не меняем.
+fn photo_size(field_size: u64, url: &str) -> u64 {
+    url.split_once('?')
+        .and_then(|(_, query)| query.split('#').next())
+        .and_then(|query| query.split('&').find_map(|part| part.strip_prefix("size=")))
+        .and_then(|size| size.split_once('x'))
+        .and_then(|(w, h)| Some(w.parse::<u64>().ok()?.max(h.parse::<u64>().ok()?)))
+        .filter(|&size| size > 0)
+        .unwrap_or(field_size)
+}
+
+pub(crate) fn track_covers(v: &Value) -> (String, String) {
+    let album = v.get("album").and_then(|a| a.get("thumb")).and_then(Value::as_object);
+    let extra = v.get("track_covers").and_then(Value::as_array)
+        .into_iter().flatten().filter_map(Value::as_object);
+    // Альбом и track_covers могут содержать разные картинки. Сначала
+    // выбираем оригинал для плеера, потом миниатюру только из той же группы.
+    let Some((thumb, cover)) = album.into_iter().chain(extra)
+        .find_map(|thumb| cover_url(thumb).map(|cover| (thumb, cover)))
+    else {
+        return (String::new(), String::new());
+    };
+    let ring = photos(thumb)
+        .map(|(size, url)| (photo_size(size, url), url))
+        .filter(|&(size, _)| size <= 1024)
+        .max_by_key(|&(size, _)| (size <= 800, size))
+        .map(|(_, url)| url.to_owned())
+        // Нет варианта этой же обложки — загрузчик уменьшит оригинал.
+        .unwrap_or_default();
+    (cover, ring)
 }
 
 /// Отформатированный список треков для голосового ответа.
@@ -771,6 +787,41 @@ pub fn token_from(settings: &Map<String, Value>) -> Option<String> {
 mod library_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn track_art_keeps_signed_original_and_picks_a_smaller_signed_variant() {
+        let original = "https://cdn.example/full.jpg?size=1184x1184&sign=full";
+        let small = "https://cdn.example/small.jpg?size=600x580&sign=small";
+        let track = json!({"album":{"thumb":{
+            "photo_1184":original,"photo_600":original,"photo_720":small,
+            "photo_1000":"https://cdn.example/almost.jpg?size=1000x1000",
+            "photo_800":""
+        }}});
+        assert_eq!(track_covers(&track), (original.into(), small.into()));
+        assert_eq!(track_covers(&json!({"album":{"thumb":{"photo_1200":original}}})),
+            (original.into(), String::new()));
+    }
+
+    #[test]
+    fn ring_does_not_use_a_different_artwork_if_original_needs_resize() {
+        let album = "https://cdn.example/album.jpg?size=1200x1200";
+        let alternate = "https://cdn.example/different.jpg?size=600x600";
+        let track = json!({
+            "album":{"thumb":{"photo_1200":album}},
+            "track_covers":[{"photo_600":alternate}]
+        });
+        assert_eq!(track_covers(&track), (album.into(), String::new()));
+    }
+
+    #[test]
+    fn track_covers_are_still_used_when_album_art_is_missing() {
+        let original = "https://cdn.example/full.jpg?size=1200x1200";
+        let small = "https://cdn.example/small.jpg?size=600x600";
+        assert_eq!(track_covers(&json!({
+            "album":{"thumb":{"photo_600":""}},
+            "track_covers":[{"photo_1200":original,"photo_600":small}]
+        })), (original.into(), small.into()));
+    }
 
     #[test]
     fn playlist_identity_and_private_key_are_separate() {

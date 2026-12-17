@@ -17,7 +17,7 @@
 //!  4. `audio.getStreamMixAudios(mix_id, append, count)` — порция треков.
 
 use crate::vk::{Track, VkError};
-use serde_json::{Map, Value};
+use serde_json::Value;
 use std::collections::HashSet;
 
 /// Эндпоинт внутреннего API: методы каталога и миксов работают только по POST.
@@ -567,18 +567,7 @@ fn track_from(v: &Value) -> Option<Track> {
     } else {
         format!("{}|{}", artist, title)
     };
-    let cover = v
-        .get("album")
-        .and_then(|a| a.get("thumb"))
-        .and_then(Value::as_object)
-        .or_else(|| {
-            v.get("track_covers")
-                .and_then(Value::as_array)
-                .and_then(|c| c.first())
-                .and_then(Value::as_object)
-        })
-        .and_then(best_photo)
-        .unwrap_or_default();
+    let (cover, ring_cover) = crate::vk::track_covers(v);
     Some(Track {
         id,
         title,
@@ -586,6 +575,7 @@ fn track_from(v: &Value) -> Option<Track> {
         url,
         duration: v.get("duration").and_then(Value::as_u64).unwrap_or(0),
         cover,
+        ring_cover,
         owner_id,
         audio_id,
         genre: v.get("genre_id").and_then(Value::as_i64).unwrap_or(0),
@@ -643,21 +633,6 @@ fn stream_url(v: &Value) -> String {
 }
 
 /// Наибольший вариант обложки `photo_<размер>`.
-fn best_photo(thumb: &Map<String, Value>) -> Option<String> {
-    let mut best: Option<(u64, String)> = None;
-    for (k, val) in thumb {
-        if let Some(size) = k
-            .strip_prefix("photo_")
-            .and_then(|s| s.parse::<u64>().ok())
-            && let Some(url) = val.as_str()
-            && best.as_ref().map(|(s, _)| size > *s).unwrap_or(true)
-        {
-            best = Some((size, url.to_string()));
-        }
-    }
-    best.map(|(_, url)| url)
-}
-
 /// Разобрать запрос пользователя вида «мой микс» / «микс дня».
 ///
 /// Возвращает `Some(остаток)` для запросов, которые нужно вести в микс: пустая
@@ -974,6 +949,7 @@ mod tests {
             url: format!("https://cdn/{id}.m3u8"),
             duration: 10,
             cover: String::new(),
+            ring_cover: String::new(),
             owner_id: 1,
             audio_id: 1,
             genre: 0,
