@@ -3,6 +3,7 @@
 
 use serde_json::{Map, Value};
 use std::collections::HashSet;
+use std::time::{Duration, Instant};
 
 const BASE: &str = "https://api.vk.com/method/";
 const V: &str = "5.131";
@@ -71,11 +72,18 @@ pub(crate) fn urlencode(s: &str) -> String {
 /// (curl_cffi impersonate="chrome110"): иначе VK отвечает «неподдерживаемое
 /// приложение».
 fn api_get(token: &str, method: &str, params: &[(&str, String)]) -> Result<Value, VkError> {
+    api_get_with(token, method, params, crate::curl::get_text)
+}
+
+fn api_get_with(
+    token: &str, method: &str, params: &[(&str, String)],
+    fetch: impl FnOnce(&str) -> Result<String, String>,
+) -> Result<Value, VkError> {
     let mut q = query(params);
     q.push_str(&format!("&access_token={}", urlencode(token)));
     let url = format!("{}{}?{}", BASE, method, q);
 
-    let body = crate::curl::get_text(&url).map_err(VkError)?;
+    let body = fetch(&url).map_err(VkError)?;
     let data: Value = serde_json::from_str(&body).map_err(|e| VkError(format!("JSON: {e}")))?;
 
     if let Some(err) = data.get("error") {
@@ -88,7 +96,13 @@ fn api_get(token: &str, method: &str, params: &[(&str, String)]) -> Result<Value
             .get("error_msg")
             .and_then(Value::as_str)
             .unwrap_or("неизвестно");
-        return Err(VkError(format!("VK ошибка {}: {}", code, msg)));
+        let mut safe = msg.to_owned();
+        for secret in std::iter::once(token).chain(
+            params.iter().filter(|(k, _)| *k == "access_key").map(|(_, v)| v.as_str())
+        ).filter(|s| !s.is_empty()) {
+            safe = safe.replace(secret, "[скрыто]").replace(&urlencode(secret), "[скрыто]");
+        }
+        return Err(VkError(format!("VK ошибка {}: {}", code, safe)));
     }
     Ok(data.get("response").cloned().unwrap_or(Value::Null))
 }
@@ -273,6 +287,127 @@ pub fn user_music(token: &str, user_id: &str, count: u32) -> Result<Vec<Track>, 
         ],
     )?;
     Ok(items_from(&resp))
+}
+
+const LIBRARY_PAGE_SIZE: usize = 100;
+const LIBRARY_MAX_ITEMS: usize = 600;
+const LIBRARY_BUDGET: Duration = Duration::from_secs(22);
+
+#[derive(Clone)]
+pub(crate) struct Playlist {
+    owner: i64,
+    id: i64,
+    access_key: String,
+    pub(crate) title: String,
+    pub(crate) author: String,
+    pub(crate) cover: String,
+    pub(crate) count: Option<u64>,
+}
+
+impl Playlist {
+    pub(crate) fn key(&self) -> String {
+        format!("vkpl:{}:{}", self.owner, self.id)
+    }
+
+    fn item_args(&self) -> Vec<(&'static str, String)> {
+        let mut args = vec![("owner_id", self.owner.to_string()), ("playlist_id", self.id.to_string())];
+        if !self.access_key.is_empty() {
+            args.push(("access_key", self.access_key.clone()));
+        }
+        args
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct LibraryPage<T> {
+    pub(crate) entries: Vec<T>,
+    pub(crate) partial: bool,
+}
+
+fn number(v: &Value) -> Option<i64> {
+    v.as_i64().or_else(|| v.as_str()?.parse().ok())
+}
+
+pub(crate) fn playlist_from(v: &Value) -> Option<Playlist> {
+    let owner = v.get("owner_id").and_then(number).filter(|n| *n != 0)?;
+    let id = v.get("id").or_else(|| v.get("playlist_id")).and_then(number).filter(|n| *n >= 0)?;
+    let title = v.get("title").and_then(Value::as_str)?.trim();
+    if title.is_empty() { return None; }
+    let cover = ["photo", "thumb", "cover"]
+        .iter()
+        .filter_map(|k| v.get(k))
+        .find_map(|p| p.as_object().and_then(cover_url).or_else(|| p.as_str().map(str::to_owned)))
+        .unwrap_or_default();
+    Some(Playlist {
+        owner, id, cover,
+        title: title.into(),
+        access_key: v.get("access_key").and_then(Value::as_str).unwrap_or("").into(),
+        author: v.get("author").and_then(Value::as_str).unwrap_or("").into(),
+        count: v.get("count").and_then(number).and_then(|n| u64::try_from(n).ok()),
+    })
+}
+
+fn library_get(
+    token: &str, method: &str, params: &[(&str, String)], deadline: Instant,
+) -> Result<Value, VkError> {
+    let left = deadline.saturating_duration_since(Instant::now()).as_secs();
+    if left == 0 { return Err(VkError("VK не успел вернуть медиатеку.".into())); }
+    api_get_with(token, method, params, |url| crate::curl::get_text_limited(url, left))
+}
+
+fn read_library_pages<T>(
+    mut fetch: impl FnMut(usize, usize) -> Result<Value, VkError>,
+    mut decode: impl FnMut(&Value) -> Option<T>,
+) -> Result<LibraryPage<T>, VkError> {
+    let mut offset = 0;
+    let mut entries = Vec::new();
+    loop {
+        let count = LIBRARY_PAGE_SIZE.min(LIBRARY_MAX_ITEMS - offset);
+        let response = fetch(offset, count)?;
+        let rows = response.get("items").and_then(Value::as_array).or_else(|| response.as_array())
+            .ok_or_else(|| VkError("VK вернул неизвестный формат списка.".into()))?;
+        let visible = rows.len().min(count);
+        entries.extend(rows.iter().take(visible).filter_map(&mut decode));
+        offset += visible;
+        let total = response.get("count").and_then(number).and_then(|n| usize::try_from(n).ok());
+        let more = visible != 0 && (rows.len() > count || total.map_or(visible == count, |n| offset < n));
+        if !more || offset == LIBRARY_MAX_ITEMS {
+            return Ok(LibraryPage { entries, partial: more });
+        }
+    }
+}
+
+pub(crate) fn saved_playlists(token: &str) -> Result<LibraryPage<Playlist>, VkError> {
+    let deadline = Instant::now() + LIBRARY_BUDGET;
+    let user = library_get(token, "users.get", &[], deadline)?
+        .as_array().and_then(|v| v.first()).and_then(|v| v.get("id")).and_then(number)
+        .filter(|n| *n > 0).ok_or_else(|| VkError("VK не вернул ID текущего пользователя.".into()))?;
+    let mut seen = HashSet::new();
+    read_library_pages(
+        |offset, count| library_get(token, "audio.getPlaylists", &[
+            ("owner_id", user.to_string()), ("offset", offset.to_string()), ("count", count.to_string()),
+        ], deadline),
+        |row| playlist_from(row).filter(|p| seen.insert(p.key())),
+    )
+}
+
+fn playlist_track(v: &Value) -> Option<Track> {
+    let mut t = track_from(v)?;
+    if t.owner_id != 0 && t.audio_id > 0 {
+        // Числовые ID аудио могут совпадать у разных владельцев.
+        t.id = format!("vktrack:{}:{}", t.owner_id, t.audio_id);
+    }
+    Some(t)
+}
+
+pub(crate) fn playlist_tracks(token: &str, p: &Playlist) -> Result<LibraryPage<Track>, VkError> {
+    let deadline = Instant::now() + LIBRARY_BUDGET;
+    read_library_pages(|offset, count| {
+        let mut args = p.item_args();
+        args.push(("offset", offset.to_string()));
+        args.push(("count", count.to_string()));
+        library_get(token, "audio.get", &args, deadline)
+    }, playlist_track)
 }
 
 /// Понравившиеся треки текущего пользователя («Мои аудиозаписи»).
@@ -616,4 +751,54 @@ pub fn token_from(settings: &Map<String, Value>) -> Option<String> {
         .and_then(Value::as_str)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+}
+#[cfg(test)]
+mod library_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn playlist_identity_and_private_key_are_separate() {
+        let p = playlist_from(&json!({
+            "owner_id":-123,"id":"45","title":"Альбом","count":12,"access_key":"private",
+            "photo":{"photo_300":"https://cdn.example.com/art.jpg"}
+        })).unwrap();
+        assert_eq!(p.key(), "vkpl:-123:45");
+        assert_eq!(p.count, Some(12));
+        assert_eq!(p.cover, "https://cdn.example.com/art.jpg");
+        assert_eq!(p.item_args(), vec![
+            ("owner_id", "-123".into()), ("playlist_id", "45".into()), ("access_key", "private".into())
+        ]);
+    }
+
+    #[test]
+    fn library_paginates_short_pages_using_the_server_count() {
+        let mut offsets = Vec::new();
+        let p = read_library_pages(|offset, _| {
+            offsets.push(offset);
+            Ok(match offset {
+                0 => json!({"count":4,"items":[1,2]}),
+                2 => json!({"count":4,"items":[3,4]}),
+                _ => panic!("unexpected offset"),
+            })
+        }, Value::as_u64).unwrap();
+        assert_eq!(p.entries, [1,2,3,4]);
+        assert_eq!(offsets, [0,2]);
+        assert!(!p.partial);
+    }
+
+    #[test]
+    fn library_does_not_confuse_empty_with_unrecognized_response() {
+        let empty = read_library_pages(|_, _| Ok(json!({"count":0,"items":[]})), Value::as_u64).unwrap();
+        assert!(empty.entries.is_empty() && !empty.partial);
+        assert!(read_library_pages(|_, _| Ok(json!({"unexpected":[] })), Value::as_u64).is_err());
+    }
+
+    #[test]
+    fn same_audio_id_for_different_owners_does_not_collide() {
+        let track = |owner| playlist_track(&json!({
+            "owner_id":owner,"id":5,"title":"Title","url":"https://cdn.example.com/track.mp3"
+        })).unwrap();
+        assert_ne!(track(-1).id, track(1).id);
+    }
 }

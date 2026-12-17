@@ -11,11 +11,46 @@ use crate::player::{Now, Player};
 use crate::talk::TalkWatcher;
 use crate::vk::{self, Track};
 use jarvis_plugin_sdk::{Map, Plugin, Response, Value, json};
+use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 const NO_TOKEN: &str = "Не получен VK токен для аудио. Укажите логин и пароль в настройках (или готовый токен) и проверьте токен командой «проверь вк токен».";
+
+const LIBRARY_CACHE_TTL: Duration = Duration::from_secs(180);
+const MAX_CACHED_PLAYLISTS: usize = 4;
+
+#[derive(Default)]
+struct LibraryCache {
+    token: String,
+    listing: Option<(Instant, vk::LibraryPage<vk::Playlist>)>,
+    opened: VecDeque<(String, Instant, vk::LibraryPage<Track>)>,
+}
+
+impl LibraryCache {
+    fn for_token(&mut self, token: &str) {
+        if self.token != token {
+            *self = Self { token: token.to_owned(), ..Self::default() };
+        }
+    }
+
+    fn track_origin(&self, id: &str) -> Option<(&str, bool, &Track)> {
+        self.opened.iter().find_map(|(key, at, page)| {
+            page.entries.iter().find(|t| t.id == id)
+                .map(|t| (key.as_str(), at.elapsed() < LIBRARY_CACHE_TTL, t))
+        })
+    }
+
+    fn set_liked(&mut self, id: &str, liked: bool) {
+        for (_, _, page) in &mut self.opened {
+            for t in page.entries.iter_mut().filter(|t| t.id == id) {
+                t.liked = liked;
+            }
+        }
+    }
+}
 
 pub struct VkPlugin {
     player: Arc<Player>,
@@ -23,6 +58,7 @@ pub struct VkPlugin {
     token: Arc<Mutex<String>>,
     creds: Arc<Mutex<Creds>>,
     talk_enabled: Arc<AtomicBool>,
+    library: Arc<Mutex<LibraryCache>>,
     /// Сколько треков «Моего микса» набирать в очередь (настройка `mix_queue`).
     /// Меняется на лету через `configure`, поэтому в `AtomicUsize`.
     mix_queue: Arc<AtomicUsize>,
@@ -40,6 +76,7 @@ impl VkPlugin {
             data_dir: auth::data_dir(),
             token: Arc::new(Mutex::new(resolve_initial_token(settings))),
             creds: Arc::new(Mutex::new(Creds::from_settings(settings))),
+            library: Arc::new(Mutex::new(LibraryCache::default())),
             talk_enabled: Arc::new(AtomicBool::new(
                 settings
                     .get("pause_on_talk")
@@ -151,6 +188,7 @@ impl Plugin for VkPlugin {
         let token = Arc::clone(&self.token);
         let creds = Arc::clone(&self.creds);
         let data_dir = self.data_dir.clone();
+        let library = Arc::clone(&self.library);
         // Размер очереди микса читаем на каждый запрос: настройку можно
         // поменять в панели, не перезапуская плагин.
         let mix_queue = Arc::clone(&self.mix_queue);
@@ -290,7 +328,7 @@ impl Plugin for VkPlugin {
                     let op = params.get("op").and_then(Value::as_str).unwrap_or("");
                     let args = params.get("args").cloned().unwrap_or(Value::Null);
                     let mix_queue = mix_queue.load(Ordering::SeqCst);
-                    match handle_music(op, &args, &player, &token, &creds, &data_dir, mix_queue) {
+                    match handle_music(op, &args, &player, &token, &creds, &data_dir, mix_queue, &library) {
                         Ok(v) => Ok(v),
                         Err(e) => Err(e),
                     }
@@ -396,6 +434,90 @@ fn sync_liked(player: &Arc<Player>, token: &str) {
     }
 }
 
+fn playlist_json(p: &vk::Playlist) -> Value {
+    json!({"ID":p.key(),"Title":p.title,"Author":p.author,"Thumb":p.cover,"Count":p.count})
+}
+
+fn playlist_track_json(t: &Track) -> Value {
+    // Только метаданные: URL потока остаётся внутри плагина.
+    json!({"ID":t.id,"Title":t.title,"Author":t.artist,"Art":t.cover,"Duration":t.duration,"Liked":t.liked})
+}
+
+fn library_listing(
+    cache: &Mutex<LibraryCache>, token: &str, refresh: bool,
+) -> Result<vk::LibraryPage<vk::Playlist>, String> {
+    {
+        let mut c = cache.lock().unwrap();
+        c.for_token(token);
+        if !refresh {
+            if let Some((at, page)) = &c.listing {
+                if at.elapsed() < LIBRARY_CACHE_TTL { return Ok(page.clone()); }
+            }
+        }
+    }
+    let page = vk::saved_playlists(token).map_err(|e| format!("Не удалось получить плейлисты VK: {e}"))?;
+    let mut c = cache.lock().unwrap();
+    c.for_token(token);
+    c.listing = Some((Instant::now(), page.clone()));
+    Ok(page)
+}
+
+fn find_playlist(cache: &Mutex<LibraryCache>, token: &str, key: &str, name: &str) -> Result<vk::Playlist, String> {
+    let list = library_listing(cache, token, false)?.entries;
+    if !key.is_empty() {
+        return list.into_iter().find(|p| p.key() == key).ok_or_else(|| "Плейлист VK не найден. Обнови список плейлистов.".into());
+    }
+    let name = name.to_lowercase();
+    let mut found = list.into_iter().filter(|p| p.title.to_lowercase() == name);
+    let first = found.next().ok_or_else(|| "Плейлист с таким названием не найден.".to_string())?;
+    if found.next().is_some() { return Err("Найдено несколько плейлистов с этим названием. Выбери нужный в плеере.".into()); }
+    Ok(first)
+}
+
+fn read_playlist(
+    cache: &Mutex<LibraryCache>, token: &str, playlist: &vk::Playlist, refresh: bool,
+) -> Result<vk::LibraryPage<Track>, String> {
+    let key = playlist.key();
+    {
+        let mut c = cache.lock().unwrap();
+        c.for_token(token);
+        if !refresh {
+            if let Some((_, _, page)) = c.opened.iter()
+                .find(|(id, at, _)| id == &key && at.elapsed() < LIBRARY_CACHE_TTL)
+            { return Ok(page.clone()); }
+        }
+    }
+    let page = vk::playlist_tracks(token, playlist)
+        .map_err(|e| format!("Не удалось открыть «{}»: {e}", playlist.title))?;
+    let mut c = cache.lock().unwrap();
+    c.for_token(token);
+    c.opened.retain(|(id, _, _)| id != &key);
+    c.opened.push_front((key, Instant::now(), page.clone()));
+    c.opened.truncate(MAX_CACHED_PLAYLISTS);
+    Ok(page)
+}
+
+fn known_playlist_track(cache: &Mutex<LibraryCache>, token: &str, id: &str) -> Result<Option<Track>, String> {
+    if token.is_empty() { return Ok(None); }
+    let key = {
+        let mut c = cache.lock().unwrap();
+        c.for_token(token);
+        match c.track_origin(id) {
+            Some((_, true, track)) => return Ok(Some(track.clone())),
+            Some((key, false, _)) => key.to_owned(),
+            None => return Ok(None),
+        }
+    };
+    let playlist = find_playlist(cache, token, &key, "")?;
+    Ok(read_playlist(cache, token, &playlist, true)?.entries.into_iter().find(|t| t.id == id))
+}
+
+fn cached_playback_track(player: &Player, id: &str) -> Option<Track> {
+    player.current_track().filter(|t| t.id == id)
+        .or_else(|| player.queue_preview(player.queue_len()).into_iter().find(|t| t.id == id))
+        .or_else(|| player.recent_tracks(12).into_iter().find(|t| t.id == id))
+}
+
 /// Обработать RPC-запрос "music" от ядра (контракт provides: ["music"]).
 fn handle_music(
     op: &str,
@@ -405,6 +527,7 @@ fn handle_music(
     creds: &Arc<Mutex<Creds>>,
     data_dir: &std::path::Path,
     mix_queue: usize,
+    library: &Mutex<LibraryCache>,
 ) -> Result<Value, String> {
     match op {
         "play" => {
@@ -511,6 +634,24 @@ fn handle_music(
         }
         "state" => Ok(json!({"state": remote(player)})),
         "snapshot" => Ok(json!({"value": snapshot(player)})),
+        "library" => {
+            let t = current_token(token, data_dir);
+            if t.is_empty() { return Err(NO_TOKEN.into()); }
+            let page = library_listing(library, &t, args["refresh"] == true)?;
+            let playlists: Vec<_> = page.entries.iter().map(playlist_json).collect();
+            // Запрос списка не должен менять активный источник или сеанс воспроизведения.
+            Ok(json!({"value": {"signed_in":true,"playlists":playlists,"partial":page.partial}}))
+        }
+        "playlist_items" => {
+            let key = args["id"].as_str().unwrap_or("").trim();
+            if key.is_empty() { return Err("Не указан ID плейлиста VK.".into()); }
+            let t = current_token(token, data_dir);
+            if t.is_empty() { return Err(NO_TOKEN.into()); }
+            let playlist = find_playlist(library, &t, key, "")?;
+            let page = read_playlist(library, &t, &playlist, args["refresh"] == true)?;
+            let tracks: Vec<_> = page.entries.iter().map(playlist_track_json).collect();
+            Ok(json!({"value":{"playlist":playlist_json(&playlist),"tracks":tracks,"partial":page.partial}}))
+        }
         "seek" => {
             // Контракт ядра: {"delta": <сек>, "abs": <bool>}.
             // abs=true — delta это абсолютная позиция; abs=false — относительный
@@ -536,11 +677,21 @@ fn handle_music(
                 return Err(msg);
             }
             let t = current_token(token, data_dir);
-            let track = player
-                .current_track()
-                .ok_or_else(|| "Сейчас ничего не играет.".to_string())?;
+            let id = args["id"].as_str().unwrap_or("").trim();
+            let track = if id.is_empty() {
+                player.current_track().ok_or_else(|| "Сейчас ничего не играет.".to_string())?
+            } else {
+                match cached_playback_track(player, id) {
+                    Some(track) => track,
+                    None => known_playlist_track(library, &t, id)?
+                        .ok_or_else(|| "Трек для лайка не найден.".to_string())?,
+                }
+            };
             let new_liked = vk::set_like(&t, &track, liked).map_err(|e| e.to_string())?;
-            player.set_liked(new_liked);
+            if player.current_track().is_some_and(|cur| cur.id == track.id) {
+                player.set_liked(new_liked);
+            }
+            library.lock().unwrap().set_liked(&track.id, new_liked);
             Ok(json!({
                 "value": true,
                 "liked": new_liked,
@@ -598,7 +749,10 @@ fn handle_music(
                 return Err("Не указан id трека.".into());
             }
             // После `unqueue` трек уже изъят из очереди — проверяем и его.
-            let track = player.take_removed().or_else(|| player.take_by_id(&id));
+            let track = match player.take_removed(&id).or_else(|| player.take_by_id(&id)) {
+                Some(track) => Some(track),
+                None => known_playlist_track(library, &current_token(token, data_dir), &id)?,
+            };
             match track {
                 Some(track) => {
                     player.play(track.clone());
@@ -633,46 +787,59 @@ fn handle_music(
             }
         }
         "play_playlist" => {
-            // Контракт ядра (music.rs → Music::play_playlist): args = {query,
-            // shuffle, queue}, ответ читается так:
-            //   track = v["track"] (или сам v), playlist = v["playlist"].
-            // У VK-музыки единственный «плейлист» такого рода — персональный
-            // микс, поэтому любой запрос здесь ведёт в «Мой микс».
-            //
-            // ВАЖНО: именно этот путь (как и op "play") обновляет плеер ядра —
-            // ядро само берёт поле `state` из ответа и перерисовывает панель.
-            // Отдельный инструмент vk_mix этого не делал: музыка играла, а
-            // ядро о ней не знало, и в плеере Джарвиса было пусто.
-            let name = args
-                .get("query")
-                .or_else(|| args.get("name"))
-                .or_else(|| args.get("title"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim();
+            let key = args["id"].as_str().unwrap_or("").trim();
+            let name = ["query", "name", "title"].iter().filter_map(|k| args[*k].as_str())
+                .map(str::trim).find(|s| !s.is_empty()).unwrap_or("");
+            if key.is_empty() && name.is_empty() { return Err("Не указан плейлист VK.".into()); }
             let msg = ensure_token(creds, token, data_dir);
-            if !msg.is_empty() {
-                return Err(msg);
-            }
+            if !msg.is_empty() { return Err(msg); }
             let t = current_token(token, data_dir);
-            match play_mix(player, &t, mix_queue) {
-                Ok((found, track)) => {
-                    sync_liked(player, &t);
-                    Ok(json!({
-                        // `track` — ключ, который читает ядро для заголовка.
-                        "value": track_to_json(&track),
-                        "track": track_to_json(&track),
-                        "playlist": found.title,
-                        "state": remote(player),
-                        "name": if name.is_empty() { found.title.clone() } else { name.to_string() },
-                    }))
-                }
-                Err(e) => Err(e),
+            if key.is_empty() && is_mix_playlist(name) {
+                let (found, track) = play_mix(player, &t, mix_queue)?;
+                sync_liked(player, &t);
+                return Ok(json!({
+                    "value": track_to_json(&track), "track": track_to_json(&track),
+                    "playlist": found.title, "state": remote(player),
+                }));
             }
+            let playlist = find_playlist(library, &t, key, name)?;
+            let mut tracks = read_playlist(library, &t, &playlist, false)?.entries;
+            if tracks.is_empty() { return Err("В плейлисте нет доступных треков.".into()); }
+            if let Some(index) = args["index"].as_u64() {
+                let i = usize::try_from(index).map_err(|_| "Неверная позиция в плейлисте.")?;
+                if i >= tracks.len() { return Err("Неверная позиция в плейлисте.".into()); }
+                tracks.drain(..i);
+            } else if args["shuffle"] == true {
+                shuffle_tracks(&mut tracks);
+            }
+            let first = tracks.remove(0);
+            let mut queued = false;
+            if args["queue"] == true && player.status().playing {
+                tracks.insert(0, first.clone());
+                player.enqueue_tracks(tracks);
+                queued = true;
+            } else {
+                player.play_queue(first.clone(), tracks);
+                sync_liked(player, &t);
+            }
+            Ok(json!({
+                "value": track_to_json(&first), "track": track_to_json(&first),
+                "playlist": playlist.title, "queued": queued, "state": remote(player),
+            }))
         }
-        "enqueue" | "prev" | "repeat" | "propose" | "respond" => {
-            Err("неизвестная команда".into())
+        "enqueue" => {
+            let id = ["id", "query"].iter().filter_map(|k| args[*k].as_str())
+                .map(str::trim).find(|s| !s.is_empty()).ok_or("Не указан трек VK.")?;
+            let t = current_token(token, data_dir);
+            let track = match cached_playback_track(player, id) {
+                Some(track) => track,
+                None => known_playlist_track(library, &t, id)?
+                    .ok_or("Открой плейлист ещё раз, чтобы добавить трек в очередь.")?,
+            };
+            player.enqueue_tracks([track]);
+            Ok(json!({"value": true, "state": remote(player)}))
         }
+        "prev" | "repeat" | "propose" | "respond" => Err("неизвестная команда".into()),
         _ => Err(format!("неизвестная команда: {}", op)),
     }
 }
@@ -688,6 +855,11 @@ fn track_to_json(t: &Track) -> Value {
         "Art": t.cover,
         "art": t.cover,
     })
+}
+
+fn is_mix_playlist(name: &str) -> bool {
+    matches!(name.to_lowercase().replace('ё', "е").as_str(),
+        "мой микс" | "микс" | "включи мой микс" | "включи микс" | "мой микс vk" | "мой микс вк")
 }
 
 /// Включить «Мой микс» VK — бесконечную персональную подборку.
@@ -885,6 +1057,61 @@ mod tests {
         assert_eq!(state["cur"]["ID"], "track-1");
         assert_eq!(state["playing"], true);
         assert!(remote_state(&Now::default(), 0.0)["cover"].is_null());
+    }
+
+    #[test]
+    fn only_explicit_mix_aliases_route_to_mix() {
+        assert!(is_mix_playlist("Мой микс"));
+        assert!(!is_mix_playlist("Рок из моей медиатеки"));
+        assert!(!is_mix_playlist("vkpl:-1:42"));
+    }
+
+    #[test]
+    fn playlist_track_for_ui_does_not_contain_stream_url() {
+        let t = Track {
+            id: "vktrack:-1:3".into(), title: "Трек".into(), artist: "Артист".into(),
+            url: "https://cdn.example.com/audio?key=private".into(), duration: 10,
+            cover: "https://cdn.example.com/art.jpg".into(), owner_id: -1, audio_id: 3,
+            genre: 0, liked: false,
+        };
+        let row = playlist_track_json(&t);
+        assert_eq!(row["ID"], t.id);
+        assert_eq!(row["Art"], t.cover);
+        assert!(row.get("Url").is_none());
+        assert!(!row.to_string().contains("private"));
+    }
+
+    #[test]
+    fn library_rpc_matches_jarvis_without_switching_playback() {
+        let token = Arc::new(Mutex::new("mock-token".to_owned()));
+        let creds = Arc::new(Mutex::new(Creds::from_settings(&Map::new())));
+        let player = Player::new();
+        let playlist = vk::playlist_from(&json!({
+            "owner_id":-2,"id":18,"title":"Saved","count":1,"access_key":"keep-private"
+        })).unwrap();
+        let track = Track {
+            id: "vktrack:-1:3".into(), title: "Трек".into(), artist: "Артист".into(),
+            url: "https://cdn.example.com/audio?key=private".into(), duration: 10,
+            cover: String::new(), owner_id: -1, audio_id: 3, genre: 0, liked: false,
+        };
+        let key = playlist.key();
+        let cache = Mutex::new(LibraryCache {
+            token: "mock-token".into(),
+            listing: Some((Instant::now(), vk::LibraryPage { entries: vec![playlist], partial: false })),
+            opened: VecDeque::from([(key.clone(), Instant::now(), vk::LibraryPage { entries: vec![track], partial: false })]),
+        });
+        let call = |op, args| handle_music(op, &args, &player, &token, &creds, std::path::Path::new(""), 25, &cache);
+        let list = call("library", json!({})).unwrap();
+        assert_eq!(list["value"]["playlists"][0]["ID"], key);
+        assert!(list.get("state").is_none());
+        assert!(!list.to_string().contains("keep-private"));
+        let items = call("playlist_items", json!({"id":key})).unwrap();
+        assert_eq!(items["value"]["tracks"][0]["ID"], "vktrack:-1:3");
+        assert!(items.get("state").is_none());
+        assert!(!items.to_string().contains("key=private"));
+        assert!(!player.status().playing);
+        call("enqueue", json!({"id":"vktrack:-1:3"})).unwrap();
+        assert_eq!(player.queue_len(), 1);
     }
 
     /// Размер очереди микса берётся из настройки `mix_queue`.

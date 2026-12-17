@@ -100,9 +100,19 @@ pub fn get_bytes(url: &str) -> Result<Vec<u8>, String> {
     let imp = dir.join("..").join("curl-impersonate");
     ensure_executable(&imp)?;
 
-    let output = run_curl(&imp, &[], false, url)?;
+    let output = run_curl(&imp, &[], false, url, 60)?;
 
     Ok(output)
+}
+
+/// Библиотека должна ответить до тайм-аута вызова плагина.
+pub(crate) fn get_text_limited(url: &str, seconds: u64) -> Result<String, String> {
+    let dir = std::env::current_dir().map_err(|_| "Нет текущего каталога.".to_string())?;
+    let imp = dir.join("..").join("curl-impersonate");
+    ensure_executable(&imp)?;
+    let bytes = run_curl(&imp, &[], false, url, seconds)?;
+    if bytes.is_empty() { return Err("VK не прислал ответ за отведённое время.".into()); }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Выполнить POST-запрос с телом `application/x-www-form-urlencoded`.
@@ -127,7 +137,7 @@ pub fn post_form(url: &str, body: &str, headers: &[(&str, &str)]) -> Result<Vec<
         args.push(format!("{}: {}", k, v));
     }
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    run_curl(&imp, &refs, true, url)
+    run_curl(&imp, &refs, true, url, 60)
 }
 
 /// Заголовки Android-клиента для внутреннего музыкального API.
@@ -208,6 +218,7 @@ fn run_curl(
     extra: &[&str],
     custom_headers: bool,
     url: &str,
+    seconds: u64,
 ) -> Result<Vec<u8>, String> {
     let exe = resolve_exe(imp);
     let mut cmd = std::process::Command::new(&exe);
@@ -219,7 +230,7 @@ fn run_curl(
         .arg("--insecure")
         .arg("--location")
         .arg("--max-time")
-        .arg("60")
+        .arg(seconds.max(1).to_string())
         // TLS/HTTP2-отпечаток Chrome 110 (как в обёртке curl_chrome110)
         .arg("--ciphers")
         .arg("TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-RSA-AES128-SHA:ECDHE-RSA-AES256-SHA:AES128-GCM-SHA256:AES256-GCM-SHA384:AES128-SHA:AES256-SHA")
@@ -277,11 +288,16 @@ fn run_curl(
             .code()
             .map(|c| c.to_string())
             .unwrap_or_else(|| "?".into());
-        let err = String::from_utf8_lossy(&output.stderr);
-        eprintln!(
-            "vkpymusic: curl пустой ответ (exit {code}), url={url}\nstderr: {}",
-            err.trim()
-        );
+        if url.contains("access_token=") || url.contains("access_key=") {
+            // URL и stderr запроса к VK не должны утечь в диагностику.
+            eprintln!("vkpymusic: curl пустой ответ VK (exit {code})");
+        } else {
+            let err = String::from_utf8_lossy(&output.stderr);
+            eprintln!(
+                "vkpymusic: curl пустой ответ (exit {code}), url={url}\nstderr: {}",
+                err.trim()
+            );
+        }
     }
 
     Ok(output.stdout)

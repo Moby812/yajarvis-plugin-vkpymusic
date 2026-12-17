@@ -480,8 +480,14 @@ impl Player {
     }
 
     /// Взять трек, удалённый последним через `unqueue` (для `play_id`).
-    pub fn take_removed(&self) -> Option<Track> {
-        self.removed.lock().unwrap().take()
+    pub fn take_removed(&self, id: &str) -> Option<Track> {
+        let mut removed = self.removed.lock().unwrap();
+        if removed.as_ref().is_some_and(|track| track.id == id) { removed.take() } else { None }
+    }
+
+    /// Добавление из медиатеки не сбрасывает текущий трек или очередь.
+    pub fn enqueue_tracks(&self, tracks: impl IntoIterator<Item = Track>) {
+        self.queue.lock().unwrap().extend(tracks);
     }
 
     /// Текущая позиция в секундах. После паузы возвращаем зафиксированную
