@@ -7,7 +7,7 @@
 
 use crate::auth::{self, AuthErr, Creds};
 use crate::mix;
-use crate::player::Player;
+use crate::player::{Now, Player};
 use crate::talk::TalkWatcher;
 use crate::vk::{self, Track};
 use jarvis_plugin_sdk::{Map, Plugin, Response, Value, json};
@@ -52,8 +52,7 @@ impl VkPlugin {
 
     /// Запустить фоновый наблюдатель паузы на разговор.
     pub fn start_talk_watcher(&self) {
-        let enabled = self.talk_enabled.load(Ordering::SeqCst);
-        TalkWatcher::new(enabled, Arc::clone(&self.player)).spawn();
+        TalkWatcher::new(Arc::clone(&self.talk_enabled), Arc::clone(&self.player)).spawn();
     }
 
     fn settings_changed(&self, settings: &Map<String, Value>) {
@@ -312,9 +311,13 @@ impl Plugin for VkPlugin {
 
 /// Ответ музыкального провайдера: текущее состояние (Remote) по контракту ядра.
 fn remote(player: &Player) -> Value {
-    let n = player.status();
+    remote_state(&player.status(), player.pos())
+}
+
+fn remote_state(n: &Now, pos: f64) -> Value {
     json!({
-        "playing": n.playing,
+        // Кнопка YaJarvis проверяет playing раньше paused.
+        "playing": n.playing && !n.paused,
         "active": n.playing,
         "paused": n.paused,
         "repeat": false,
@@ -324,8 +327,10 @@ fn remote(player: &Player) -> Value {
             "Author": n.artist,
         },
         "dur": n.duration as f64,
-        "pos": player.pos(),
-        "status": status(player),
+        "pos": pos,
+        // Основной статус нужен YaJarvis для палитры; отдельный snapshot не обязателен.
+        "cover": (!n.cover.trim().is_empty()).then_some(n.cover.as_str()),
+        "status": format_status(n),
     })
 }
 
@@ -474,12 +479,12 @@ fn handle_music(
             }
         }
         "pause" => {
-            player.pause();
-            Ok(json!({"value": true, "state": remote(player)}))
+            let applied = player.pause();
+            Ok(json!({"value": applied, "state": remote(player)}))
         }
         "resume" => {
-            player.resume();
-            Ok(json!({"value": true, "state": remote(player)}))
+            let applied = player.resume();
+            Ok(json!({"value": applied, "state": remote(player)}))
         }
         "stop" => {
             player.stop_and_clear();
@@ -758,7 +763,10 @@ fn shuffle_tracks(tracks: &mut [Track]) {
 }
 
 fn status(player: &Player) -> String {
-    let n = player.status();
+    format_status(&player.status())
+}
+
+fn format_status(n: &Now) -> String {
     if !n.playing {
         "Сейчас ничего не играет.".to_string()
     } else if n.paused {
@@ -840,6 +848,43 @@ mod tests {
 
     fn settings(v: Value) -> Map<String, Value> {
         v.as_object().cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn remote_reports_pause_without_losing_the_active_track() {
+        let mut track = Now {
+            id: "track-1".into(),
+            playing: true,
+            ..Now::default()
+        };
+        let playing = remote_state(&track, 12.0);
+        assert_eq!(playing["playing"], true);
+        assert_eq!(playing["active"], true);
+        assert_eq!(playing["paused"], false);
+
+        track.paused = true;
+        let paused = remote_state(&track, 12.0);
+        assert_eq!(paused["playing"], false);
+        assert_eq!(paused["active"], true);
+        assert_eq!(paused["paused"], true);
+        assert_eq!(paused["cur"]["ID"], "track-1");
+        assert_eq!(paused["pos"], 12.0);
+
+        let idle = remote_state(&Now::default(), 0.0);
+        assert_eq!(idle["playing"], false);
+        assert_eq!(idle["active"], false);
+        assert_eq!(idle["paused"], false);
+    }
+
+    #[test]
+    fn remote_exposes_cover_without_snapshot() {
+        let cover = "https://cdn.example.com/art.jpg?size=1200x1200&sign=sample";
+        let track = Now { id: "track-1".into(), cover: cover.into(), playing: true, ..Now::default() };
+        let state = remote_state(&track, 5.0);
+        assert_eq!(state["cover"], cover);
+        assert_eq!(state["cur"]["ID"], "track-1");
+        assert_eq!(state["playing"], true);
+        assert!(remote_state(&Now::default(), 0.0)["cover"].is_null());
     }
 
     /// Размер очереди микса берётся из настройки `mix_queue`.

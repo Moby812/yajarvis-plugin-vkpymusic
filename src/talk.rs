@@ -1,10 +1,11 @@
 //! Пауза музыки на время разговора Джарвиса: чтение журнала ядра, классификация меток
 //! и пауза/возобновление плеера. Модель — talk.rs плагина Spotify (строка лога без времени).
 
-use crate::player::Player;
-use std::io::{Read, Seek, SeekFrom};
+use crate::player::{Player, TalkPause};
+use std::fs::{File, Metadata};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use std::time::{Duration, Instant};
 
 /// Если конца разговора не видно дольше этого — считать разговор оконченным.
@@ -16,6 +17,7 @@ enum Mark {
     Start,
     End,
     EndAfterAnswer,
+    EndAfterTool,
 }
 
 /// Сообщение строки лога без префикса времени `ГГГГ/ММ/ДД ЧЧ:ММ:СС `.
@@ -39,6 +41,9 @@ fn classify(line: &str) -> Option<Mark> {
     if m.starts_with("Джарвис: активация") {
         return Some(Mark::Start);
     }
+    if m.starts_with("разговор: завершён после подтверждения инструмента") {
+        return Some(Mark::EndAfterTool);
+    }
     if (m.starts_with("разговор: тишина") && m.contains("окончен"))
         || m.starts_with("Джарвис: разговор прерван")
         || m.starts_with("разговор не открылся")
@@ -61,74 +66,148 @@ fn classify(line: &str) -> Option<Mark> {
     None
 }
 
-/// Наблюдатель журнала: ставит паузу на время разговора и возобновляет после.
+/// Многобайтный текст и даже одна строка могут приходить в нескольких чтениях.
+#[derive(Default)]
+struct LogLines {
+    bytes: Vec<u8>,
+    oversized: bool,
+}
+
+impl LogLines {
+    fn push(&mut self, data: &[u8], mut on_mark: impl FnMut(Mark)) {
+        for &b in data {
+            if b == b'\n' {
+                if !self.oversized {
+                    if let Ok(line) = std::str::from_utf8(&self.bytes) {
+                        if let Some(mark) = classify(line.trim_end_matches('\r')) {
+                            on_mark(mark);
+                        }
+                    }
+                }
+                self.bytes.clear();
+                self.oversized = false;
+            } else if self.bytes.len() < 16 * 1024 {
+                self.bytes.push(b);
+            } else {
+                self.oversized = true;
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn file_id(meta: &Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn file_id(_meta: &Metadata) -> Option<(u64, u64)> {
+    None
+}
+
+struct LogCursor {
+    path: PathBuf,
+    id: Option<(u64, u64)>,
+    offset: u64,
+    lines: LogLines,
+}
+
+impl LogCursor {
+    fn poll(&mut self, mut on_mark: impl FnMut(Mark)) -> io::Result<()> {
+        let mut f = File::open(&self.path)?;
+        let meta = f.metadata()?;
+        let id = file_id(&meta);
+        if id != self.id || meta.len() < self.offset {
+            self.id = id;
+            self.offset = 0;
+            self.lines = LogLines::default();
+        }
+        let count = meta.len().saturating_sub(self.offset).min(64 * 1024);
+        if count == 0 {
+            return Ok(());
+        }
+        f.seek(SeekFrom::Start(self.offset))?;
+        let mut chunk = [0; 4096];
+        let mut input = f.take(count);
+        loop {
+            let n = input.read(&mut chunk)?;
+            if n == 0 { break; }
+            self.offset += n as u64;
+            self.lines.push(&chunk[..n], &mut on_mark);
+        }
+        Ok(())
+    }
+}
+
+/// Наблюдатель журнала: пауза во время разговора и возобновление после него.
 pub struct TalkWatcher {
-    enabled: bool,
+    enabled: Arc<AtomicBool>,
     player: Arc<Player>,
 }
 
 impl TalkWatcher {
-    pub fn new(enabled: bool, player: Arc<Player>) -> TalkWatcher {
+    pub fn new(enabled: Arc<AtomicBool>, player: Arc<Player>) -> TalkWatcher {
         TalkWatcher { enabled, player }
     }
 
-    /// Запустить фоновый опрос журнала.
     pub fn spawn(self) {
-        if !self.enabled {
-            return;
-        }
-        let player = self.player;
         std::thread::Builder::new()
             .name("vk-talk".into())
             .stack_size(128 * 1024)
             .spawn(move || {
-                let Some(log) = find_log() else {
-                    return; // журнала нет — пауза на разговор недоступна
-                };
-                let mut pos = file_len(&log);
-                let mut paused_by_us = false;
-                let mut last_start: Option<Instant> = None;
+                let mut cursor = find_log(true);
+                let mut ticket = None;
+                let mut last_start = None;
+                let mut log_failed = false;
                 loop {
                     std::thread::sleep(POLL_EVERY);
-                    if let Ok(mut f) = std::fs::File::open(&log) {
-                        let size = f.metadata().map(|m| m.len()).unwrap_or(0);
-                        if size < pos {
-                            pos = 0; // файл пересоздан
-                        }
-                        if size > pos {
-                            let _ = f.seek(SeekFrom::Start(pos));
-                            let mut buf = String::new();
-                            let _ = f.read_to_string(&mut buf);
-                            pos = size;
-                            for line in buf.lines() {
-                                match classify(line) {
-                                    Some(Mark::Start) => {
-                                        last_start = Some(Instant::now());
-                                        if !paused_by_us && player.pause_if_playing() {
-                                            paused_by_us = true;
-                                        }
+                    let enabled = self.enabled.load(Ordering::SeqCst);
+                    if !enabled && ticket.is_some() {
+                        finish_pause(&self.player, &mut ticket, "отключена настройка");
+                        last_start = None;
+                    }
+                    if cursor.is_none() {
+                        cursor = find_log(false);
+                    }
+                    if let Some(log) = cursor.as_mut() {
+                        let outcome = log.poll(|mark| {
+                            if !enabled { return; }
+                            match mark {
+                                Mark::Start => {
+                                    last_start = Some(Instant::now());
+                                    let next = self.player.pause_for_talk();
+                                    if let Some(next) = next.filter(|next| ticket != Some(*next)) {
+                                        eprintln!("vkpymusic: автопауза: закрыт прежний вывод pid={}; поколение={}", next.pid, next.generation);
                                     }
-                                    Some(Mark::End | Mark::EndAfterAnswer) => {
-                                        last_start = None;
-                                        if paused_by_us {
-                                            player.resume_if_paused();
-                                            paused_by_us = false;
-                                        }
-                                    }
-                                    None => {}
+                                    ticket = next;
+                                }
+                                Mark::End | Mark::EndAfterAnswer | Mark::EndAfterTool => {
+                                    last_start = None;
+                                    let reason = match mark {
+                                        Mark::End => "конец разговора",
+                                        Mark::EndAfterAnswer => "ответ передан",
+                                        Mark::EndAfterTool => "инструмент подтверждён",
+                                        _ => unreachable!(),
+                                    };
+                                    finish_pause(&self.player, &mut ticket, reason);
                                 }
                             }
-                        }
-                        // Страховка: разговор завис дольше лимита.
-                        if let Some(ts) = last_start {
-                            if ts.elapsed() > FAILSAFE {
-                                last_start = None;
-                                if paused_by_us {
-                                    player.resume_if_paused();
-                                    paused_by_us = false;
+                        });
+                        match outcome {
+                            Ok(()) => log_failed = false,
+                            Err(e) => {
+                                if !log_failed {
+                                    eprintln!("vkpymusic: автопауза: не читается журнал YaJarvis: {e}");
+                                    log_failed = true;
                                 }
+                                if e.kind() == io::ErrorKind::NotFound { cursor = None; }
                             }
                         }
+                    }
+                    if last_start.is_some_and(|ts| ts.elapsed() >= FAILSAFE) {
+                        last_start = None;
+                        finish_pause(&self.player, &mut ticket, "тайм-аут");
                     }
                 }
             })
@@ -136,14 +215,69 @@ impl TalkWatcher {
     }
 }
 
-fn find_log() -> Option<PathBuf> {
-    let candidates = [
-        PathBuf::from("/tmp/jarvisd/jarvisd.log"),
-        PathBuf::from("/data/opt/jarvisd/jarvisd.log"),
-    ];
-    candidates.into_iter().find(|p| p.exists())
+fn finish_pause(player: &Arc<Player>, ticket: &mut Option<TalkPause>, reason: &str) {
+    let Some(t) = ticket.take() else {
+        eprintln!("vkpymusic: автостарт: {reason}, собственной паузы нет");
+        return;
+    };
+    let pid = t.pid;
+    let generation = t.generation;
+    let result = match player.resume_after_talk(t) {
+        Ok(true) => "запущено продолжение с сохранённой позиции".to_string(),
+        Ok(false) => "пауза уже не принадлежит этому сеансу".to_string(),
+        Err(e) => format!("не удалось запустить продолжение: {e}"),
+    };
+    eprintln!("vkpymusic: автостарт: {reason}; pid={pid} поколение={generation}; {result}");
 }
 
-fn file_len(p: &Path) -> u64 {
-    std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)
+fn find_log(at_end: bool) -> Option<LogCursor> {
+    ["/tmp/jarvisd/jarvisd.log", "/data/opt/jarvisd/jarvisd.log"]
+        .into_iter()
+        .find_map(|path| {
+            let meta = std::fs::metadata(Path::new(path)).ok()?;
+            Some(LogCursor {
+                path: PathBuf::from(path),
+                id: file_id(&meta),
+                offset: if at_end { meta.len() } else { 0 },
+                lines: LogLines::default(),
+            })
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_both_observed_end_markers() {
+        assert_eq!(
+            classify("2026/12/17 13:46:25 разговор: тишина 3 с — окончен"),
+            Some(Mark::End)
+        );
+        assert_eq!(
+            classify("2026/12/17 13:46:09 разговор: завершён после подтверждения инструмента"),
+            Some(Mark::EndAfterTool)
+        );
+        assert_eq!(classify("разговор: готов"), None);
+    }
+
+    #[test]
+    fn reads_complete_utf8_lines_across_poll_boundaries() {
+        let source = "Джарвис: активация (двойное касание)\r\nразговор: тишина 3 с — окончен\n";
+        let mut lines = LogLines::default();
+        let mut received = Vec::new();
+        for b in source.as_bytes().chunks(1) {
+            lines.push(b, |m| received.push(m));
+        }
+        assert_eq!(received, [Mark::Start, Mark::End]);
+    }
+
+    #[test]
+    fn skips_long_noise_without_losing_next_marker() {
+        let mut lines = LogLines::default();
+        let mut received = Vec::new();
+        lines.push(&vec![b'x'; 20000], |m| received.push(m));
+        lines.push("\nразговор: завершён после подтверждения инструмента\n".as_bytes(), |m| received.push(m));
+        assert_eq!(received, [Mark::EndAfterTool]);
+    }
 }

@@ -2,13 +2,13 @@
 //! ресемплинг и вывод в ALSA через `aplay`, как это делает ядро (audio.rs).
 //!
 //! Трек играет в фоновом потоке, чтобы вызов инструмента вернулся быстро.
-//! Пауза/возобновление — через SIGSTOP/SIGCONT к процессу aplay.
+//! Пауза закрывает aplay, возобновление запускает его с сохранённой позиции.
 
 use minimp3::{Decoder, Frame as Mp3Frame};
 use std::collections::{HashMap, VecDeque};
-use std::io::{BufWriter, Write};
+use std::io::{self, Read, Write};
 use std::path::Path;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStderr, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -56,12 +56,39 @@ pub struct Refill {
     pub load: Box<dyn Fn(u32) -> Result<(Vec<Track>, Option<u32>), String> + Send>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct TalkPause {
+    pub(crate) generation: u32,
+    pub(crate) pid: u32,
+    serial: u64,
+}
+
+#[derive(Default)]
+struct AplayControl {
+    serial: u64,
+    talk_pause: Option<TalkPause>,
+    /// Флаг принадлежит конкретному дочернему процессу, а не переиспользуемому PID.
+    stderr_stop: Option<(u32, Arc<AtomicBool>)>,
+}
+
+impl AplayControl {
+    fn mark_expected_stop(&mut self, pid: u32) {
+        if self.stderr_stop.as_ref().is_some_and(|(owner, _)| *owner == pid) {
+            if let Some((_, flag)) = self.stderr_stop.take() {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+}
+
 pub struct Player {
     now: Mutex<Now>,
     /// Текущий трек (для перемотки). None — ничего не играет/не выбрано.
     current: Mutex<Option<Track>>,
-    /// PID процесса aplay (для SIGSTOP/SIGCONT).
+    /// PID дочернего aplay текущего сеанса.
     aplay_pid: AtomicU32,
+    /// Сериализует отмену, запуск и смену владельца aplay.
+    aplay_gate: Mutex<AplayControl>,
     paused: AtomicBool,
     /// Момент старта текущего трека для подсчёта позиции (op "state").
     started_at: Mutex<Option<Instant>>,
@@ -104,6 +131,7 @@ impl Player {
             now: Mutex::new(Now::default()),
             current: Mutex::new(None),
             aplay_pid: AtomicU32::new(0),
+            aplay_gate: Mutex::new(AplayControl::default()),
             paused: AtomicBool::new(false),
             started_at: Mutex::new(None),
             paused_pos: Mutex::new(0.0),
@@ -162,14 +190,16 @@ impl Player {
         self.play_at(track, 0.0);
     }
 
-    /// Сыграть трек с заданной позиции (секунды). Используется и для play, и для seek.
+    /// Сыграть трек с заданной позиции (секунды).
     fn play_at(self: &Arc<Self>, track: Track, offset_secs: f64) {
-        self.stop();
+        let mut gate = self.aplay_gate.lock().unwrap();
+        self.play_at_locked(track, offset_secs, &mut gate);
+    }
+
+    fn play_at_locked(self: &Arc<Self>, track: Track, offset: f64, gate: &mut AplayControl) {
+        self.stop_locked(gate);
         *self.current.lock().unwrap() = Some(track.clone());
-        let gen_id = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        // Статус лайка берём из самого трека (track.liked). Для обычного поиска
-        // он false и подтягивается из VK отдельно (sync_liked); для «моих лайков»
-        // он true и сохраняется при авто-переходе по очереди.
+        let generation = self.generation.load(Ordering::SeqCst);
         *self.now.lock().unwrap() = Now {
             id: track.id.clone(),
             artist: track.artist.clone(),
@@ -180,16 +210,11 @@ impl Player {
             paused: false,
             liked: track.liked,
         };
-        // Позиция должна сразу показывать offset, поэтому стартуем «в прошлом».
-        let offset = offset_secs.max(0.0);
-        *self.started_at.lock().unwrap() =
-            Some(Instant::now() - std::time::Duration::from_secs_f64(offset));
-        self.paused.store(false, Ordering::SeqCst);
+        self.set_start(offset);
 
-        // Записываем трек в «недавно играло» (свежие — в начале).
+        // Перемотка и повторный Play не дублируют трек в истории.
         {
             let mut rec = self.recent.lock().unwrap();
-            // Убираем дубликат по id, чтобы один трек не повторялся подряд.
             rec.retain(|t| t.id != track.id);
             rec.push_front(track.clone());
             while rec.len() > RECENT_MAX {
@@ -197,30 +222,65 @@ impl Player {
             }
         }
 
+        if let Err(e) = self.spawn_track(track, generation, offset, false) {
+            self.set_failed_locked(offset, false);
+            eprintln!("vkpymusic: не удалось запустить воспроизведение: {e}");
+        }
+    }
+
+    fn set_start(&self, offset: f64) {
+        let now = Instant::now();
+        *self.started_at.lock().unwrap() = Some(
+            now.checked_sub(std::time::Duration::from_secs_f64(offset)).unwrap_or(now)
+        );
+    }
+
+    fn spawn_track(
+        self: &Arc<Self>, track: Track, generation: u32, offset: f64, resuming: bool,
+    ) -> io::Result<()> {
         let me = Arc::clone(self);
         std::thread::Builder::new()
             .name("vk-play".into())
             .stack_size(512 * 1024)
             .spawn(move || {
-                if let Err(e) = Arc::clone(&me).stream(track, gen_id, offset) {
-                    eprintln!("vkpymusic: воспроизведение: {e}");
+                if let Err(e) = Arc::clone(&me).stream(track, generation, offset) {
+                    let _gate = me.aplay_gate.lock().unwrap();
+                    if me.generation.load(Ordering::SeqCst) == generation {
+                        me.set_failed_locked(offset, resuming);
+                        eprintln!("vkpymusic: воспроизведение: {e}");
+                    }
                 }
             })
-            .expect("поток воспроизведения");
+            .map(|_| ())
     }
 
-    /// Перемотать текущий трек на позицию (секунды). false — играть нечего.
+    fn set_failed_locked(&self, offset: f64, can_retry: bool) {
+        *self.started_at.lock().unwrap() = None;
+        *self.paused_pos.lock().unwrap() = offset;
+        self.paused.store(can_retry, Ordering::SeqCst);
+        let mut n = self.now.lock().unwrap();
+        n.playing = can_retry;
+        n.paused = can_retry;
+    }
+
+    fn clamp_position(secs: f64, duration: u64) -> f64 {
+        let secs = if secs.is_finite() { secs.max(0.0) } else { 0.0 };
+        // Не ставим курсор за последний кадр; неизвестная длительность не ограничивает обычный seek.
+        if duration == 0 { secs.min(u32::MAX as f64) } else { secs.min((duration as f64 - 0.1).max(0.0)) }
+    }
+
+    /// На паузе перемотка меняет сохранённую позицию, не открывая ALSA.
     pub fn seek(self: &Arc<Self>, secs: f64) -> bool {
+        let mut gate = self.aplay_gate.lock().unwrap();
         let track = self.current.lock().unwrap().clone();
-        match track {
-            Some(t) => {
-                let dur = t.duration as f64;
-                let target = if dur > 0.0 { secs.max(0.0).min(dur) } else { secs.max(0.0) };
-                self.play_at(t, target);
-                true
-            }
-            None => false,
+        let Some(track) = track else { return false };
+        let target = Self::clamp_position(secs, track.duration);
+        if self.paused.load(Ordering::SeqCst) {
+            *self.paused_pos.lock().unwrap() = target;
+        } else {
+            self.play_at_locked(track, target, &mut gate);
         }
+        true
     }
 
     /// Играть очередь треков: первый сразу, остальные — в очередь.
@@ -443,89 +503,111 @@ impl Player {
 
     /// Остановить воспроизведение.
     pub fn stop(&self) {
-        // ВАЖНО: здесь не сбрасываем `refill` — `stop()` вызывает и `play_at()`
-        // при каждой смене трека, в том числе при переходе к следующей порции
-        // микса. Сброс подкачки живёт в публичных точках входа (`play`,
-        // `play_queue`, op `stop`), см. `stop_and_clear`.
-        // Увеличиваем поколение, чтобы любой идущий фоновый поток увидел
-        // несоответствие поколения и завершился (прерывает наложение треков
-        // при повторных перемотках). Плюс гасим текущий aplay.
-        self.generation.fetch_add(1, Ordering::SeqCst);
-        self.paused.store(false, Ordering::SeqCst);
-        *self.started_at.lock().unwrap() = None;
+        let mut gate = self.aplay_gate.lock().unwrap();
+        self.stop_locked(&mut gate);
+    }
+
+    fn stop_locked(&self, gate: &mut AplayControl) {
+        gate.talk_pause = None;
+        self.cancel_audio_locked(gate);
+        self.set_failed_locked(0.0, false);
+    }
+
+    /// Отменяем только задачу и закрываем её ALSA-выход. Очередь, текущий трек
+    /// и подкачка микса не трогаются.
+    fn cancel_audio_locked(&self, gate: &mut AplayControl) -> (u32, u32) {
+        let generation = self.generation.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
         let pid = self.aplay_pid.swap(0, Ordering::SeqCst);
-        if pid != 0 {
-            // Одного SIGTERM мало: aplay, застрявший в ALSA, его не обрабатывает
-            // и остаётся висеть — так накапливались десятки процессов. Поэтому
-            // гасим с эскалацией до SIGKILL (см. `kill_pid`).
-            kill_pid(pid);
+        gate.mark_expected_stop(pid);
+        if pid != 0 && !kill_pid(pid) {
+            eprintln!("vkpymusic: aplay pid={pid} не освободил выход после остановки");
         }
-        let mut n = self.now.lock().unwrap();
-        n.playing = false;
-        n.paused = false;
+        (generation, pid)
     }
 
     /// Полная остановка: гасим звук и отключаем бесконечную подкачку.
-    /// Используется командой «стоп музыка» и op `stop`.
     pub fn stop_and_clear(&self) {
         self.clear_refill();
         self.clear_queue();
         self.stop();
     }
 
-    /// Пауза: SIGSTOP к aplay. false — играть нечего.
+    /// Ручная пауза отменяет право наблюдателя возобновлять этот трек.
     pub fn pause(&self) -> bool {
-        let pid = self.aplay_pid.load(Ordering::SeqCst);
-        if pid == 0 {
-            return false;
-        }
-        // Фиксируем позицию на момент паузы, чтобы полоска не уехала в начало.
-        let pos = self.pos();
-        signal(pid as i32, libc::SIGSTOP);
+        let mut gate = self.aplay_gate.lock().unwrap();
+        gate.talk_pause = None;
+        let now = self.status();
+        if !now.playing { return false; }
+        if !now.paused { self.pause_locked(now.duration, &mut gate); }
+        true
+    }
+
+    fn pause_locked(&self, duration: u64, gate: &mut AplayControl) -> (u32, u32) {
+        let pos = Self::clamp_position(self.pos(), duration);
+        let (generation, pid) = self.cancel_audio_locked(gate);
+        *self.started_at.lock().unwrap() = None;
+        *self.paused_pos.lock().unwrap() = pos;
         self.paused.store(true, Ordering::SeqCst);
         self.now.lock().unwrap().paused = true;
-        *self.paused_pos.lock().unwrap() = pos;
-        true
+        eprintln!("vkpymusic: пауза pos={pos:.2}; выход освобождается (бывший pid={pid})");
+        (generation, pid)
     }
 
-    /// Возобновить после паузы.
-    pub fn resume(&self) -> bool {
-        let pid = self.aplay_pid.load(Ordering::SeqCst);
-        if pid == 0 {
-            return false;
+    /// После ручного Play конец разговора уже не владеет этой паузой.
+    pub fn resume(self: &Arc<Self>) -> bool {
+        let mut gate = self.aplay_gate.lock().unwrap();
+        gate.talk_pause = None;
+        match self.resume_locked(|track, generation, pos| self.spawn_track(track, generation, pos, true)) {
+            Ok(resumed) => resumed,
+            Err(e) => {
+                eprintln!("vkpymusic: не удалось продолжить: {e}");
+                false
+            }
         }
-        signal(pid as i32, libc::SIGCONT);
+    }
+
+    fn resume_locked(
+        &self, launch: impl FnOnce(Track, u32, f64) -> io::Result<()>,
+    ) -> io::Result<bool> {
+        if !self.paused.load(Ordering::SeqCst) { return Ok(false); }
+        let track = self.current.lock().unwrap().clone();
+        let Some(track) = track else { return Ok(false) };
+        let pos = *self.paused_pos.lock().unwrap();
+        let generation = self.generation.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+        launch(track, generation, pos)?;
+        self.set_start(pos);
         self.paused.store(false, Ordering::SeqCst);
         self.now.lock().unwrap().paused = false;
-        // Ставим «момент старта» так, чтобы позиция продолжилась с места
-        // остановки: started_at = now - paused_pos. Иначе полоска отсчитала бы
-        // заново от нуля.
-        let paused = self.paused_pos.lock().unwrap().clone();
-        *self.started_at.lock().unwrap() =
-            Some(Instant::now() - std::time::Duration::from_secs_f64(paused));
-        true
+        eprintln!("vkpymusic: продолжение pos={pos:.2}; поколение={generation}");
+        Ok(true)
     }
 
-    /// Поставить на паузу, если играем (для паузы на разговор).
-    pub fn pause_if_playing(&self) -> bool {
-        let n = self.now.lock().unwrap();
-        if n.playing && !n.paused {
-            drop(n);
-            self.pause()
-        } else {
-            false
+    pub(crate) fn pause_for_talk(&self) -> Option<TalkPause> {
+        let mut gate = self.aplay_gate.lock().unwrap();
+        let now = self.status();
+        if let Some(ticket) = gate.talk_pause {
+            if ticket.generation == self.generation.load(Ordering::SeqCst) && now.playing && now.paused {
+                return Some(ticket);
+            }
+            gate.talk_pause = None;
         }
+        if !now.playing || now.paused { return None; }
+        let (generation, pid) = self.pause_locked(now.duration, &mut gate);
+        gate.serial = gate.serial.wrapping_add(1);
+        let ticket = TalkPause { generation, pid, serial: gate.serial };
+        gate.talk_pause = Some(ticket);
+        Some(ticket)
     }
 
-    /// Возобновить, если наша пауза.
-    pub fn resume_if_paused(&self) -> bool {
-        let n = self.now.lock().unwrap();
-        if n.paused {
-            drop(n);
-            self.resume()
-        } else {
-            false
+    /// Конец разговора может возобновить только принадлежащую ему паузу.
+    pub(crate) fn resume_after_talk(self: &Arc<Self>, ticket: TalkPause) -> io::Result<bool> {
+        let mut gate = self.aplay_gate.lock().unwrap();
+        if gate.talk_pause != Some(ticket) { return Ok(false); }
+        gate.talk_pause = None;
+        if self.generation.load(Ordering::SeqCst) != ticket.generation {
+            return Ok(false);
         }
+        self.resume_locked(|track, generation, pos| self.spawn_track(track, generation, pos, true))
     }
 
     /// Скачать, декодировать и вывести mp3 в aplay (фоновый поток).
@@ -548,18 +630,14 @@ impl Player {
             return Ok(());
         }
 
-        let mut sink = AplaySink::spawn(&self.aplay_pid)?;
-        if current() {
-            drop(sink);
-            self.clear_pid(gen_id);
+        let Some(mut sink) = AplaySink::spawn(&self, gen_id, spawn_aplay)? else {
             return Ok(());
-        }
+        };
 
         write_pcm(&mut sink, &decoded.pcm, decoded.sample_rate, offset_secs, &current)
             .map_err(|e| format!("запись в aplay: {e}"))?;
         drop(sink);
 
-        self.clear_pid(gen_id);
         self.finish_track(gen_id);
         Ok(())
     }
@@ -590,12 +668,9 @@ impl Player {
         // Сколько секунд пропустить внутри первого сегмента.
         let skip_in_first = offset - start_seg as f64 * seg_dur;
 
-        let mut sink = AplaySink::spawn(&self.aplay_pid)?;
-        if current() {
-            drop(sink);
-            self.clear_pid(gen_id);
+        let Some(mut sink) = AplaySink::spawn(&self, gen_id, spawn_aplay)? else {
             return Ok(());
-        }
+        };
 
         let mut seg = start_seg;
         while seg < total {
@@ -613,48 +688,34 @@ impl Player {
                 decode_mp3(&audio)?
             };
             let start_secs = if seg == start_seg { skip_in_first } else { 0.0 };
-            if let Err(e) = write_pcm(&mut sink, &pcm, sample_rate, start_secs, &current) {
-                eprintln!("vkpymusic: запись в aplay: {e}");
-                break;
-            }
+            write_pcm(&mut sink, &pcm, sample_rate, start_secs, &current)
+                .map_err(|e| format!("запись в aplay: {e}"))?;
             seg += 1;
         }
         drop(sink);
 
-        self.clear_pid(gen_id);
         self.finish_track(gen_id);
         Ok(())
     }
 
-    /// Обнулить PID aplay, но только если поколение актуально (именно этот
-    /// поток владел aplay). Иначе PID мог уже принадлежать следующему потоку —
-    /// затирать его нельзя.
-    fn clear_pid(&self, gen_id: u32) {
-        if self.generation.load(Ordering::SeqCst) == gen_id {
-            self.aplay_pid.store(0, Ordering::SeqCst);
-        }
-    }
-
-    /// По завершении трека: если в очереди есть следующий — играем его,
-    /// иначе сбрасываем состояние плеера. Сбрасываем/переключаем только если
-    /// поколение актуально (не остановка и не новый трек).
     fn finish_track(self: &Arc<Self>, gen_id: u32) {
-        if self.generation.load(Ordering::SeqCst) != gen_id {
-            return;
+        // Отмена и снятие трека с очереди должны быть атомарны друг относительно друга.
+        // Подкачку микса (сетевой вызов) при этом делаем без замка аудиовыхода.
+        for refill in [true, false] {
+            let mut gate = self.aplay_gate.lock().unwrap();
+            if self.generation.load(Ordering::SeqCst) != gen_id { return; }
+            let next = self.queue.lock().unwrap().pop_front();
+            if let Some(track) = next {
+                self.play_at_locked(track, 0.0, &mut gate);
+                return;
+            }
+            if refill {
+                drop(gate);
+                self.refill();
+            } else {
+                self.set_failed_locked(0.0, false);
+            }
         }
-        // Есть следующий в очереди (или его удалось догрузить из микса) —
-        // включаем его и выходим: состояние обновится из нового play_at,
-        // текущий трек уже доиграл.
-        let next = self.take_next();
-        if let Some(t) = next {
-            self.play_at(t, 0.0);
-            return;
-        }
-        self.paused.store(false, Ordering::SeqCst);
-        *self.started_at.lock().unwrap() = None;
-        let mut n = self.now.lock().unwrap();
-        n.playing = false;
-        n.paused = false;
     }
 
     /// Декодировать трек, используя кеш по id. Если трек уже декодирован —
@@ -700,85 +761,134 @@ impl Player {
     }
 }
 
-/// Потоковый вывод в aplay с автоматическим перезапуском при разрыве канала
-/// (broken pipe). aplay — отдельный процесс: если ALSA отказывается принять звук
-/// или карту перехватило другое устройство/процесс, запись в его stdin падает
-/// с EPIPE. Тогда мы гасим старый aplay, запускаем новый и продолжаем писать
-/// с места разрыва, чтобы плеер не «зависал» и не молчал до конца трека.
+/// Потоковый вывод в aplay. Право запустить дочерний процесс принадлежит
+/// только текущему поколению; отмена и публикация PID идут под одним замком.
+type AplayStart = fn() -> Result<(Child, ChildStdin), String>;
+
 struct AplaySink<'a> {
     child: Child,
-    w: BufWriter<ChildStdin>,
-    pid: &'a AtomicU32,
+    w: ChildStdin,
+    player: &'a Player,
+    generation: u32,
+    start: AplayStart,
 }
 
 impl<'a> AplaySink<'a> {
-    fn spawn(pid: &'a AtomicU32) -> Result<Self, String> {
-        let (child, stdin) = spawn_aplay()?;
-        pid.store(child.id(), Ordering::SeqCst);
-        Ok(AplaySink {
+    fn spawn(player: &'a Player, generation: u32, start: AplayStart) -> Result<Option<Self>, String> {
+        let mut gate = player.aplay_gate.lock().unwrap();
+        if player.generation.load(Ordering::SeqCst) != generation {
+            return Ok(None);
+        }
+        let (child, stdin) = Self::start_child(player, &mut gate, start)?;
+        Ok(Some(Self {
             child,
-            w: BufWriter::new(stdin),
-            pid,
-        })
+            w: stdin,
+            player,
+            generation,
+            start,
+        }))
     }
 
-    /// Записать все байты; при EPIPE перезапустить aplay и попробовать ещё раз.
-    fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
-        match self.w.write_all(bytes) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {
-                eprintln!("vkpymusic: aplay закрыт (broken pipe), перезапускаю");
-                // Если перезапуск не удался — возвращаем ошибку, а не пишем в
-                // мёртвый пайп: иначе вызов повторялся бы бесконечно, каждый раз
-                // печатая «перезапускаю» и оставляя процесс-зомби.
-                match self.restart() {
-                    Ok(()) => self.w.write_all(bytes),
-                    Err(e) => Err(std::io::Error::new(
-                        std::io::ErrorKind::BrokenPipe,
-                        format!("не удалось перезапустить aplay: {e}"),
-                    )),
-                }
+    fn start_child(
+        player: &Player, gate: &mut AplayControl, start: AplayStart,
+    ) -> Result<(Child, ChildStdin), String> {
+        let (mut child, stdin) = start()?;
+        let pid = child.id();
+        let stopping = Arc::new(AtomicBool::new(false));
+        if let Some(stderr) = child.stderr.take() {
+            let stopping = Arc::clone(&stopping);
+            if let Err(e) = std::thread::Builder::new()
+                .name("vk-aplay-stderr".into())
+                .stack_size(128 * 1024)
+                .spawn(move || log_aplay_stderr(pid, stderr, &stopping))
+            {
+                kill_child(&mut child);
+                return Err(format!("не удалось запустить чтение stderr aplay: {e}"));
             }
-            Err(e) => Err(e),
+        }
+        gate.stderr_stop = Some((pid, stopping));
+        player.aplay_pid.store(pid, Ordering::SeqCst);
+        Ok((child, stdin))
+    }
+
+    /// Повторить один раз только для активного потока.
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if self.is_cancelled() {
+            return Ok(());
+        }
+        match self.w.write_all(bytes) {
+            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {
+                if !self.restart()? || self.is_cancelled() {
+                    return Ok(());
+                }
+                let result = self.w.write_all(bytes);
+                if result.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::BrokenPipe) {
+                    let player = self.player;
+                    let _gate = player.aplay_gate.lock().unwrap();
+                    if self.is_cancelled() {
+                        return Ok(());
+                    }
+                    self.log_closed("повторная запись не удалась");
+                }
+                result
+            }
+            result => result,
         }
     }
 
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.w.flush()
+    fn is_cancelled(&self) -> bool {
+        self.player.generation.load(Ordering::SeqCst) != self.generation
     }
 
-    /// Перезапустить aplay. При неудаче `self.pid` обнуляется, чтобы `stop()`
-    /// и пауза не пытались управлять уже убитым процессом.
-    fn restart(&mut self) -> Result<(), String> {
+    fn log_closed(&mut self, action: &str) {
+        let pid = self.child.id();
+        match self.child.try_wait() {
+            Ok(Some(status)) => eprintln!("vkpymusic: aplay pid={pid} закрыл stdin: {status}; {action}"),
+            Ok(None) => eprintln!("vkpymusic: aplay pid={pid} закрыл stdin до выхода; {action}"),
+            Err(e) => eprintln!("vkpymusic: aplay pid={pid} закрыл stdin; статус недоступен: {e}; {action}"),
+        }
+    }
+
+    fn clear_owned_pid(&self, gate: &mut AplayControl) {
+        if self.is_cancelled() {
+            return;
+        }
+        let pid = self.child.id();
+        if self.player.aplay_pid.compare_exchange(pid, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+            && gate.stderr_stop.as_ref().is_some_and(|(owner, _)| *owner == pid)
+        {
+            gate.stderr_stop = None;
+        }
+    }
+
+    fn restart(&mut self) -> io::Result<bool> {
+        let player = self.player;
+        let mut gate = player.aplay_gate.lock().unwrap();
+        if self.is_cancelled() {
+            return Ok(false);
+        }
+        self.log_closed("перезапускаю после broken pipe");
+        self.clear_owned_pid(&mut gate);
         kill_child(&mut self.child);
-        let (child, stdin) = match spawn_aplay() {
-            Ok(v) => v,
-            Err(e) => {
-                // Нового процесса нет — старый уже убит. Сбрасываем PID, иначе
-                // он указывал бы на несуществующий/чужой процесс.
-                self.pid.store(0, Ordering::SeqCst);
-                return Err(e);
-            }
-        };
+        let (child, stdin) = Self::start_child(player, &mut gate, self.start).map_err(|e| {
+            io::Error::new(io::ErrorKind::BrokenPipe, format!("не удалось перезапустить aplay: {e}"))
+        })?;
         self.child = child;
-        self.w = BufWriter::new(stdin);
-        self.pid.store(self.child.id(), Ordering::SeqCst);
-        Ok(())
+        self.w = stdin;
+        Ok(true)
     }
 }
 
 impl Drop for AplaySink<'_> {
-    /// Гарантированно погасить aplay при выходе из области видимости.
-    ///
-    /// Без этого процесс оставался жить: `drop(sink)` закрывал только stdin, а
-    /// зависший в ALSA aplay так и висел. Именно отсюда копились десятки
-    /// процессов в системе.
     fn drop(&mut self) {
-        kill_child(&mut self.child);
-        // PID обнуляем только если он всё ещё наш: за время воспроизведения
-        // его мог перезаписать новый поток.
-        if self.pid.load(Ordering::SeqCst) == self.child.id() {
-            self.pid.store(0, Ordering::SeqCst);
+        let mut gate = self.player.aplay_gate.lock().unwrap();
+        self.clear_owned_pid(&mut gate);
+        if self.is_cancelled() {
+            // Отменённый поток уже не владелец, его очистка не нужна новой сессии.
+            drop(gate);
+            kill_child(&mut self.child);
+        } else {
+            kill_child(&mut self.child);
         }
     }
 }
@@ -841,39 +951,46 @@ fn write_pcm(
             break;
         }
     }
-    if !out_buf.is_empty() {
+    if !out_buf.is_empty() && !cancel() {
         sink.write_all(&out_buf)?;
     }
-    sink.flush()?;
     Ok(())
 }
 
 #[cfg(unix)]
-fn signal(pid: i32, sig: libc::c_int) {
-    unsafe {
-        libc::kill(pid, sig);
+fn send_signal(pid: i32, sig: libc::c_int) -> io::Result<()> {
+    if unsafe { libc::kill(pid, sig) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
     }
 }
+
 #[cfg(not(unix))]
-fn signal(_pid: i32, _sig: libc::c_int) {}
+fn send_signal(_pid: i32, _sig: libc::c_int) -> io::Result<()> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "нет POSIX-сигналов"))
+}
+
+fn signal(pid: i32, sig: libc::c_int) {
+    let _ = send_signal(pid, sig);
+}
 
 /// Погасить aplay по PID с эскалацией: SIGTERM → пауза → SIGKILL.
 ///
 /// Используется в `stop()`, где есть только PID (без `Child`), поэтому
 /// переподхват зомби здесь не сделать — этим занимается `kill_child`.
 /// Процесс, которого уже нет, игнорируется (`kill` вернёт ошибку).
-fn kill_pid(pid: u32) {
-    if pid == 0 {
-        return;
-    }
-    signal(pid as i32, libc::SIGTERM);
-    for _ in 0..10 {
-        std::thread::sleep(std::time::Duration::from_millis(15));
-        if !pid_alive(pid) {
-            return;
+fn kill_pid(pid: u32) -> bool {
+    if pid == 0 { return true; }
+    for sig in [libc::SIGTERM, libc::SIGKILL] {
+        if !pid_alive(pid) { return true; }
+        signal(pid as i32, sig);
+        for _ in 0..10 {
+            if !pid_alive(pid) { return true; }
+            std::thread::sleep(std::time::Duration::from_millis(15));
         }
     }
-    signal(pid as i32, libc::SIGKILL);
+    !pid_alive(pid)
 }
 
 /// Жив ли процесс (сигнал 0 не доставляет сигнал, только проверяет).
@@ -974,7 +1091,7 @@ fn spawn_aplay() -> Result<(Child, ChildStdin), String> {
     ])
     .stdin(Stdio::piped())
     .stdout(Stdio::null())
-    .stderr(Stdio::null());
+    .stderr(Stdio::piped());
     #[cfg(unix)]
     unsafe {
         use std::os::unix::process::CommandExt;
@@ -994,6 +1111,55 @@ fn spawn_aplay() -> Result<(Child, ChildStdin), String> {
         .map_err(|e| format!("не удалось запустить aplay: {e}"))?;
     let stdin = child.stdin.take().ok_or("нет потока ввода aplay")?;
     Ok((child, stdin))
+}
+
+/// Читаем stderr параллельно, чтобы заполненный канал не остановил aplay.
+/// Неразумно длинная строка обрезается; общий объём вывода не растёт в памяти.
+fn log_aplay_stderr(pid: u32, mut stderr: ChildStderr, stopping: &AtomicBool) {
+    let mut buf = [0; 512];
+    let mut line = Vec::with_capacity(1024);
+    let mut truncated = false;
+    let emit = |line: &[u8], truncated| {
+        let msg = String::from_utf8_lossy(line);
+        let msg = msg.trim();
+        if !msg.is_empty() && (truncated || !expected_stop_eintr(msg, stopping)) {
+            let suffix = if truncated { "…" } else { "" };
+            eprintln!("vkpymusic: aplay pid={pid} stderr: {msg}{suffix}");
+        }
+    };
+    loop {
+        match stderr.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                for &byte in &buf[..n] {
+                    if byte == b'\n' {
+                        emit(&line, truncated);
+                        line.clear();
+                        truncated = false;
+                    } else if line.len() < 1024 {
+                        line.push(byte);
+                    } else {
+                        truncated = true;
+                    }
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                eprintln!("vkpymusic: aplay pid={pid} не удалось прочитать stderr: {e}");
+                break;
+            }
+        }
+    }
+    emit(&line, truncated);
+}
+
+fn expected_stop_eintr(line: &str, stopping: &AtomicBool) -> bool {
+    if !stopping.load(Ordering::SeqCst) { return false; }
+    let Some((number, detail)) = line.strip_prefix("aplay: pcm_write:")
+        .and_then(|line| line.split_once(": "))
+    else { return false };
+    !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())
+        && detail == "write error: Interrupted system call"
 }
 
 fn mix_into(frame: &Mp3Frame, acc: &mut Vec<i16>) {
@@ -1295,6 +1461,189 @@ mod tests {
         assert!(p.refill());
         assert!(p.refill());
         assert_eq!(*calls.lock().unwrap(), vec![1, 3]);
+    }
+
+    #[test]
+    fn cancelled_generation_cannot_spawn_aplay() {
+        let player = Player::new();
+        let stale = player.generation.load(Ordering::SeqCst);
+        player.stop();
+        let outcome = AplaySink::spawn(&player, stale, || panic!("stale player spawned aplay"));
+        assert!(outcome.unwrap().is_none());
+        assert_eq!(player.aplay_pid.load(Ordering::SeqCst), 0);
+    }
+
+    #[cfg(unix)]
+    fn spawn_exiting_aplay() -> Result<(Child, ChildStdin), String> {
+        let mut child = Command::new("sh")
+            .args(["-c", "exit 7"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        let stdin = child.stdin.take().unwrap();
+        Ok((child, stdin))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelled_sink_does_not_restart_or_clear_a_new_pid() {
+        let player = Player::new();
+        let stale = player.generation.load(Ordering::SeqCst);
+        let mut sink = AplaySink::spawn(&player, stale, spawn_exiting_aplay)
+            .unwrap()
+            .unwrap();
+        sink.start = || panic!("cancelled player restarted aplay");
+        player.stop();
+        sink.child.wait().unwrap();
+        let active = player.generation.load(Ordering::SeqCst);
+        let fresh = AplaySink::spawn(&player, active, spawn_exiting_aplay)
+            .unwrap()
+            .unwrap();
+        assert!(!sink.restart().unwrap());
+        drop(sink);
+        assert_eq!(player.aplay_pid.load(Ordering::SeqCst), fresh.child.id());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn active_sink_restarts_on_broken_pipe() {
+        let player = Player::new();
+        let generation = player.generation.load(Ordering::SeqCst);
+        let mut sink = AplaySink::spawn(&player, generation, spawn_exiting_aplay)
+            .unwrap()
+            .unwrap();
+        static RESTARTS: AtomicU32 = AtomicU32::new(0);
+        assert_eq!(sink.child.wait().unwrap().code(), Some(7));
+        sink.start = || {
+            RESTARTS.fetch_add(1, Ordering::SeqCst);
+            let mut child = Command::new("sh")
+                .args(["-c", "exec cat >/dev/null"])
+                .stdin(Stdio::piped())
+                .spawn()
+                .map_err(|e| e.to_string())?;
+            let stdin = child.stdin.take().unwrap();
+            Ok((child, stdin))
+        };
+        sink.write_all(&[0, 0]).unwrap();
+        assert_eq!(RESTARTS.load(Ordering::SeqCst), 1);
+        assert_eq!(player.aplay_pid.load(Ordering::SeqCst), sink.child.id());
+    }
+
+    fn set_test_track(player: &Player) {
+        let t = track("current");
+        *player.now.lock().unwrap() = Now {
+            id: t.id.clone(), duration: t.duration, playing: true, ..Now::default()
+        };
+        *player.current.lock().unwrap() = Some(t);
+        player.set_start(4.0);
+    }
+
+    fn resume_mock(player: &Arc<Player>) -> (Track, u32, f64) {
+        let mut gate = player.aplay_gate.lock().unwrap();
+        gate.talk_pause = None;
+        let mut launched = None;
+        assert!(player.resume_locked(|track, generation, pos| {
+            launched = Some((track, generation, pos));
+            Ok(())
+        }).unwrap());
+        launched.unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pause_closes_aplay_and_preserves_position_track_and_queue() {
+        let player = Player::new();
+        set_test_track(&player);
+        player.queue.lock().unwrap().push_back(track("queued"));
+        let generation = player.generation.load(Ordering::SeqCst);
+        let mut sink = AplaySink::spawn(&player, generation, || {
+            let mut child = Command::new("sh")
+                .args(["-c", "exec cat >/dev/null"])
+                .stdin(Stdio::piped())
+                .spawn()
+                .map_err(|e| e.to_string())?;
+            let stdin = child.stdin.take().unwrap();
+            Ok((child, stdin))
+        }).unwrap().unwrap();
+
+        let flag = player.aplay_gate.lock().unwrap().stderr_stop.as_ref().unwrap().1.clone();
+        assert!(!flag.load(Ordering::SeqCst));
+        assert!(player.pause());
+        assert!(flag.load(Ordering::SeqCst));
+        assert_eq!(player.aplay_pid.load(Ordering::SeqCst), 0);
+        assert!(sink.child.try_wait().unwrap().is_some(), "pause left the child running");
+        assert!(player.status().paused);
+        assert!(player.pos() >= 4.0);
+        let pos = player.pos();
+        player.finish_track(generation);
+        assert_eq!(player.pos(), pos);
+        assert_eq!(player.queue_len(), 1);
+        assert_eq!(player.current_track().unwrap().id, "current");
+        assert!(AplaySink::spawn(&player, generation, || panic!("stale spawn")).unwrap().is_none());
+
+        assert!(player.seek(8.0));
+        assert!(player.status().paused);
+        assert_eq!(player.pos(), 8.0);
+        assert_eq!(player.aplay_pid.load(Ordering::SeqCst), 0);
+        let (track, resumed_generation, offset) = resume_mock(&player);
+        assert_eq!(track.id, "current");
+        assert_ne!(resumed_generation, generation);
+        assert_eq!(offset, 8.0);
+        assert_eq!(player.queue_len(), 1);
+        assert!(!player.status().paused);
+    }
+
+    #[test]
+    fn filters_only_pcm_eintr_for_the_marked_process() {
+        let line = "aplay: pcm_write:2065: write error: Interrupted system call";
+        let a = Arc::new(AtomicBool::new(false));
+        let mut gate = AplayControl { stderr_stop: Some((12, Arc::clone(&a))), ..Default::default() };
+        gate.mark_expected_stop(13); // не тот экземпляр
+        assert!(!expected_stop_eintr(line, &a));
+        gate.mark_expected_stop(12);
+        assert!(expected_stop_eintr(line, &a));
+        assert!(!expected_stop_eintr("aplay: pcm_write:2065: write error: Input/output error", &a));
+        assert!(!expected_stop_eintr("aplay: main:999: Interrupted system call", &a));
+        assert!(!expected_stop_eintr("underrun!!! (at least 100.0 ms long)", &a));
+        let b = Arc::new(AtomicBool::new(false));
+        gate.stderr_stop = Some((12, Arc::clone(&b))); // PID может быть переиспользован
+        assert!(!expected_stop_eintr(line, &b));
+        assert!(expected_stop_eintr(line, &a));
+    }
+
+    #[test]
+    fn talk_pause_is_bound_to_the_exact_pause() {
+        let player = Player::new();
+        set_test_track(&player);
+        let old = player.pause_for_talk().unwrap();
+        assert_eq!(player.pause_for_talk(), Some(old));
+        resume_mock(&player);
+        let next = player.pause_for_talk().unwrap();
+        assert_ne!(old, next);
+        assert!(!player.resume_after_talk(old).unwrap());
+        assert!(player.status().paused);
+
+        assert!(player.pause()); // ручная пауза оставляет право у пользователя
+        assert!(!player.resume_after_talk(next).unwrap());
+        assert!(player.status().paused);
+        resume_mock(&player);
+
+        let stopped = player.pause_for_talk().unwrap();
+        player.stop();
+        assert!(!player.resume_after_talk(stopped).unwrap());
+        assert!(!player.status().paused);
+    }
+
+    #[test]
+    fn failed_resume_launch_leaves_the_track_paused() {
+        let player = Player::new();
+        set_test_track(&player);
+        assert!(player.pause());
+        let pos = player.pos();
+        let _gate = player.aplay_gate.lock().unwrap();
+        assert!(player.resume_locked(|_, _, _| Err(io::Error::other("test"))).is_err());
+        assert!(player.status().paused);
+        assert_eq!(player.pos(), pos);
     }
 
     /// Запустить долгоживущий процесс, изображающий зависший aplay.
