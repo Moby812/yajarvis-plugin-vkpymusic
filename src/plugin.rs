@@ -8,7 +8,7 @@
 use crate::auth::{self, AuthErr, Creds};
 use crate::mix;
 use crate::player::{Now, Player};
-use crate::talk::TalkWatcher;
+use crate::talk::DialogPause;
 use crate::vk::{self, Track};
 use jarvis_plugin_sdk::{Map, Plugin, Response, Value, json};
 use std::collections::VecDeque;
@@ -34,7 +34,7 @@ struct LibraryCache {
     opened: VecDeque<(String, Instant, vk::LibraryPage<Track>)>,
     search_tracks: VecDeque<(Instant, Track)>,
     liked: Option<(Instant, vk::LibraryPage<Track>)>,
-    mix_preview: Option<(Instant, vk::LibraryPage<Track>)>,
+    mix_preview: Option<(Instant, usize, vk::LibraryPage<Track>)>,
 }
 
 impl LibraryCache {
@@ -77,7 +77,8 @@ pub struct VkPlugin {
     data_dir: PathBuf,
     token: Arc<Mutex<String>>,
     creds: Arc<Mutex<Creds>>,
-    talk_enabled: Arc<AtomicBool>,
+    talk_enabled: AtomicBool,
+    dialog_pause: Mutex<DialogPause>,
     library: Arc<Mutex<LibraryCache>>,
     /// Сколько треков «Моего микса» набирать в очередь (настройка `mix_queue`).
     /// Меняется на лету через `configure`, поэтому в `AtomicUsize`.
@@ -86,9 +87,6 @@ pub struct VkPlugin {
 
 impl VkPlugin {
     pub fn new(settings: &Map<String, Value>) -> VkPlugin {
-        // Разово прибираем aplay, оставшиеся от прошлого запуска: если плагин
-        // падал, его процессы могли пережить родителя и накопиться.
-        crate::player::reap_orphan_aplay();
         let player = Player::new();
         player.set_cache_max(cache_max_from(settings));
         VkPlugin {
@@ -97,19 +95,15 @@ impl VkPlugin {
             token: Arc::new(Mutex::new(resolve_initial_token(settings))),
             creds: Arc::new(Mutex::new(Creds::from_settings(settings))),
             library: Arc::new(Mutex::new(LibraryCache::default())),
-            talk_enabled: Arc::new(AtomicBool::new(
+            dialog_pause: Mutex::new(DialogPause::default()),
+            talk_enabled: AtomicBool::new(
                 settings
                     .get("pause_on_talk")
                     .and_then(Value::as_bool)
                     .unwrap_or(true),
-            )),
+            ),
             mix_queue: Arc::new(AtomicUsize::new(mix_queue_from(settings))),
         }
-    }
-
-    /// Запустить фоновый наблюдатель паузы на разговор.
-    pub fn start_talk_watcher(&self) {
-        TalkWatcher::new(Arc::clone(&self.talk_enabled), Arc::clone(&self.player)).spawn();
     }
 
     fn settings_changed(&self, settings: &Map<String, Value>) {
@@ -202,6 +196,16 @@ impl Plugin for VkPlugin {
     }
 
     fn request(&self, method: &str, params: Value) -> Response<'_> {
+        if method == "event" {
+            return Box::pin(async move {
+                self.dialog_pause.lock().unwrap().on_event(
+                    &params,
+                    self.talk_enabled.load(Ordering::SeqCst),
+                    &self.player,
+                );
+                Ok(Value::Null)
+            });
+        }
         let method = method.to_owned();
         let params = params.clone();
         let player = Arc::clone(&self.player);
@@ -589,22 +593,23 @@ fn targets_mix(key: &str, name: &str) -> bool {
 }
 
 fn read_mix_preview(
-    cache: &Mutex<LibraryCache>, token: &str, refresh: bool,
+    cache: &Mutex<LibraryCache>, token: &str, target: usize, refresh: bool,
 ) -> Result<vk::LibraryPage<Track>, String> {
     {
         let mut c = cache.lock().unwrap();
         c.for_token(token);
-        if !refresh && let Some((at, page)) = &c.mix_preview
+        if !refresh && let Some((at, limit, page)) = &c.mix_preview
+            && *limit == target
             && at.elapsed() < LIBRARY_CACHE_TTL
         {
             return Ok(page.clone());
         }
     }
-    let tracks = mix::preview_my_mix(token).map_err(|e| format!("Не удалось открыть «Мой микс»: {e}"))?;
+    let tracks = mix::preview_my_mix(token, target).map_err(|e| format!("Не удалось открыть «Мой микс»: {e}"))?;
     let page = vk::LibraryPage { entries: tracks, partial: true };
     let mut c = cache.lock().unwrap();
     c.for_token(token);
-    c.mix_preview = Some((Instant::now(), page.clone()));
+    c.mix_preview = Some((Instant::now(), target, page.clone()));
     Ok(page)
 }
 
@@ -620,7 +625,7 @@ fn known_catalog_track(cache: &Mutex<LibraryCache>, token: &str, id: &str) -> Re
             return Ok(Some(track.clone()));
         }
         if let Some(track) = c.search_track(id) { return Ok(Some(track)); }
-        if let Some((at, page)) = &c.mix_preview
+        if let Some((at, _, page)) = &c.mix_preview
             && at.elapsed() < LIBRARY_CACHE_TTL
             && let Some(track) = page.entries.iter().find(|t| t.id == id)
         {
@@ -767,12 +772,27 @@ fn handle_music(
             let t = current_token(token, data_dir);
             if t.is_empty() { return Err(NO_TOKEN.into()); }
             let page = library_listing(library, &t, args["refresh"] == true)?;
-            // Старый плеер, в котором нет отдельного раздела, увидит эту карточку.
+            // Старые панели показывают виртуальные карточки в «Плейлистах».
+            // Новые читают liked/sections и добавляют пункты в боковое меню.
             let playlists: Vec<_> = std::iter::once(liked_section_json())
                 .chain(page.entries.iter().map(playlist_json))
                 .chain(std::iter::once(mix_section_json())).collect();
             // Запрос списка не должен менять активный источник или сеанс воспроизведения.
-            Ok(json!({"value": {"signed_in":true,"playlists":playlists,"partial":page.partial}}))
+            let mut value = json!({
+                "signed_in": true,
+                "liked": true,
+                // Без query: панель откроет playlist_items и покажет треки микса.
+                "sections": [{ "id": MIX_SECTION, "label": "Мой микс", "kind": "mix", "icon": "radio" }],
+                "playlists": playlists,
+                "partial": page.partial,
+            });
+            // Не делаем отдельный сетевой вызов при каждом открытии плеера.
+            if let Some((at, liked)) = &library.lock().unwrap().liked
+                && at.elapsed() < LIBRARY_CACHE_TTL && !liked.partial
+            {
+                value["liked_count"] = json!(liked.entries.len());
+            }
+            Ok(json!({"value": value}))
         }
         "playlist_items" => {
             let key = args["id"].as_str().unwrap_or("").trim();
@@ -783,7 +803,7 @@ fn handle_music(
             let (playlist, page) = if key == LIKED_SECTION {
                 (liked_section_json(), read_liked(library, &t, refresh)?)
             } else if key == MIX_SECTION {
-                (mix_section_json(), read_mix_preview(library, &t, refresh)?)
+                (mix_section_json(), read_mix_preview(library, &t, mix_queue, refresh)?)
             } else {
                 let playlist = find_playlist(library, &t, key, "")?;
                 let page = read_playlist(library, &t, &playlist, refresh)?;
@@ -1263,6 +1283,11 @@ mod tests {
         });
         let call = |op, args| handle_music(op, &args, &player, &token, &creds, std::path::Path::new(""), 25, &cache);
         let list = call("library", json!({})).unwrap();
+        assert_eq!(list["value"]["liked"], true);
+        assert!(list["value"].get("liked_count").is_none());
+        assert_eq!(list["value"]["sections"][0], json!({
+            "id": MIX_SECTION, "label": "Мой микс", "kind": "mix", "icon": "radio",
+        }));
         assert_eq!(list["value"]["playlists"][0]["ID"], LIKED_SECTION);
         assert_eq!(list["value"]["playlists"][1]["ID"], key);
         assert!(list.get("state").is_none());
@@ -1320,7 +1345,7 @@ mod tests {
         let cache = Mutex::new(LibraryCache {
             token: "mock-token".into(),
             listing: Some((Instant::now(), empty)),
-            mix_preview: Some((Instant::now(), vk::LibraryPage { entries: vec![track], partial: true })),
+            mix_preview: Some((Instant::now(), 25, vk::LibraryPage { entries: vec![track], partial: true })),
             ..LibraryCache::default()
         });
         let call = |op, args| handle_music(op, &args, &player, &token, &creds, std::path::Path::new(""), 25, &cache);

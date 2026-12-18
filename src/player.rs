@@ -64,6 +64,13 @@ pub(crate) struct TalkPause {
     serial: u64,
 }
 
+#[cfg(test)]
+impl TalkPause {
+    pub(crate) fn fixture() -> Self {
+        Self { generation: 1, pid: 0, serial: 1 }
+    }
+}
+
 #[derive(Default)]
 struct AplayControl {
     serial: u64,
@@ -859,11 +866,14 @@ impl<'a> AplaySink<'a> {
                 let result = self.w.write_all(bytes);
                 if result.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::BrokenPipe) {
                     let player = self.player;
-                    let _gate = player.aplay_gate.lock().unwrap();
+                    let mut gate = player.aplay_gate.lock().unwrap();
                     if self.is_cancelled() {
                         return Ok(());
                     }
-                    self.log_closed("повторная запись не удалась");
+                    if self.log_closed("повторная запись не удалась") {
+                        // try_wait уже забрал ребёнка: больше не посылаем сигналы по его PID.
+                        self.clear_owned_pid(&mut gate);
+                    }
                 }
                 result
             }
@@ -875,12 +885,21 @@ impl<'a> AplaySink<'a> {
         self.player.generation.load(Ordering::SeqCst) != self.generation
     }
 
-    fn log_closed(&mut self, action: &str) {
+    fn log_closed(&mut self, action: &str) -> bool {
         let pid = self.child.id();
         match self.child.try_wait() {
-            Ok(Some(status)) => eprintln!("vkpymusic: aplay pid={pid} закрыл stdin: {status}; {action}"),
-            Ok(None) => eprintln!("vkpymusic: aplay pid={pid} закрыл stdin до выхода; {action}"),
-            Err(e) => eprintln!("vkpymusic: aplay pid={pid} закрыл stdin; статус недоступен: {e}; {action}"),
+            Ok(Some(status)) => {
+                eprintln!("vkpymusic: aplay pid={pid} закрыл stdin: {status}; {action}");
+                true
+            }
+            Ok(None) => {
+                eprintln!("vkpymusic: aplay pid={pid} закрыл stdin до выхода; {action}");
+                false
+            }
+            Err(e) => {
+                eprintln!("vkpymusic: aplay pid={pid} закрыл stdin; статус недоступен: {e}; {action}");
+                false
+            }
         }
     }
 
@@ -1060,59 +1079,6 @@ fn pid_alive(pid: u32) -> bool {
 fn pid_alive(_pid: u32) -> bool {
     false
 }
-
-/// Прибрать осиротевшие `aplay`, оставшиеся от предыдущего запуска плагина.
-///
-/// Когда плагин падал/перезапускался, его aplay-процессы могли пережить
-/// родителя и накопиться. `PR_SET_PDEATHSIG` защищает только от штатного
-/// завершения, поэтому при старте делаем разовую уборку: завершаем aplay,
-/// которые читают тот же raw-поток (наши, по аргументам командной строки),
-/// но не чужие процессы (например, aplay самого ядра).
-#[cfg(unix)]
-pub fn reap_orphan_aplay() {
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return;
-    };
-    let me = std::process::id();
-    for e in entries.flatten() {
-        let name = e.file_name();
-        let Some(pid) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else {
-            continue;
-        };
-        if pid == me {
-            continue;
-        }
-        // Командная строка процесса: /proc/<pid>/cmdline (разделители — NUL).
-        let Ok(raw) = std::fs::read(format!("/proc/{}/cmdline", pid)) else {
-            continue;
-        };
-        let cmd = String::from_utf8_lossy(&raw).replace('\0', " ");
-        if !cmd.contains("aplay") || !cmd.contains("-t raw") {
-            continue;
-        }
-        // Наш формат: -f S16_LE -r 48000 -c 1. Чужой aplay сюда не попадёт.
-        if !(cmd.contains("S16_LE") && cmd.contains("48000")) {
-            continue;
-        }
-        // Родитель не мы — значит процесс осиротел (предыдущий запуск плагина).
-        let ppid = std::fs::read_to_string(format!("/proc/{}/stat", pid))
-            .ok()
-            .and_then(|s| {
-                // Формат: pid (comm) state ppid ...; comm может содержать пробелы
-                // и скобки, поэтому берём поле после последней ')'.
-                let tail = s.rsplit_once(')')?.1.trim();
-                tail.split_whitespace().nth(1)?.parse::<u32>().ok()
-            });
-        if ppid == Some(me) {
-            continue;
-        }
-        eprintln!("vkpymusic: убираю осиротевший aplay (pid {pid})");
-        signal(pid as i32, libc::SIGKILL);
-    }
-}
-
-#[cfg(not(unix))]
-pub fn reap_orphan_aplay() {}
 
 fn spawn_aplay() -> Result<(Child, ChildStdin), String> {
     let mut cmd = Command::new(if Path::new("/usr/bin/aplay").exists() {

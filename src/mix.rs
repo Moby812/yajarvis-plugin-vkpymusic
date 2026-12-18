@@ -422,13 +422,23 @@ fn fetch_page_before(token: &str, mix_id: &str, append: u32, count: u32, deadlin
     Ok(tracks_from(&resp))
 }
 
-/// Первая порция для просмотра в штатной панели. Не меняет очередь и состояние.
-pub(crate) fn preview_my_mix(token: &str) -> Result<Vec<Track>, VkError> {
-    let deadline = Some(Instant::now() + Duration::from_secs(22));
+/// Подборка для просмотра в штатной панели. Не меняет очередь и состояние.
+pub(crate) fn preview_my_mix(token: &str, target: usize) -> Result<Vec<Track>, VkError> {
+    // У ядра 30 секунд на playlist_items: все запросы делят один бюджет.
+    let deadline = Instant::now() + Duration::from_secs(22);
+    let (id, first) = open_mix_preview(token, Some(deadline))?;
+    fill_preview(
+        first, target,
+        |page, ask| fetch_page_before(token, &id, page, ask, Some(preview_request_deadline(deadline))),
+        |count| recommendations_before(token, count, Some(deadline)),
+    )
+}
+
+fn open_mix_preview(token: &str, deadline: Option<Instant>) -> Result<(String, Vec<Track>), VkError> {
     let mut last_error = None;
     for id in DIRECT_IDS {
         match fetch_page_before(token, id, 0, MIX_BATCH, deadline) {
-            Ok(tracks) if !tracks.is_empty() => return Ok(tracks),
+            Ok(tracks) if !tracks.is_empty() => return Ok(((*id).to_owned(), tracks)),
             Ok(_) => {}
             Err(e) if is_unsupported(&e) => return Err(e),
             Err(e) => last_error = Some(e),
@@ -438,7 +448,33 @@ pub(crate) fn preview_my_mix(token: &str) -> Result<Vec<Track>, VkError> {
     let Some(mix) = mixes.iter().find(|mix| looks_like_my_mix(&mix.title)).or_else(|| mixes.first()) else {
         return Err(last_error.unwrap_or_else(|| VkError("VK не вернул «Мой микс».".into())));
     };
-    fetch_page_before(token, &mix.id, 0, MIX_BATCH, deadline)
+    let tracks = fetch_page_before(token, &mix.id, 0, MIX_BATCH, deadline)?;
+    Ok((mix.id.clone(), tracks))
+}
+
+fn preview_request_deadline(deadline: Instant) -> Instant {
+    // Не тратим весь остаток на медленную следующую порцию микса.
+    deadline.min(Instant::now() + Duration::from_secs(5))
+}
+
+fn fill_preview<F, R>(first: Vec<Track>, target: usize, fetch: F, recommend: R) -> Result<Vec<Track>, VkError>
+where
+    F: Fn(u32, u32) -> Result<Vec<Track>, VkError>,
+    R: FnOnce(u32) -> Result<Vec<Track>, VkError>,
+{
+    // Страница 0 уже загружена при выборе микса. Не запрашиваем её дважды.
+    // Если добор не удался, всё равно показываем успешно загруженные треки.
+    let mut first = Some(first);
+    let (mut out, _) = fill_from(0, target, |page, ask| {
+        if page == 0 { Ok(first.take().unwrap_or_default()) } else { Ok(fetch(page, ask).unwrap_or_default()) }
+    })?;
+    if out.len() < target
+        && let Ok(extra) = recommend((target as u32).max(MIX_BATCH))
+    {
+        add_recommendations(&mut out, extra, target);
+    }
+    out.truncate(target);
+    Ok(out)
 }
 
 /// Загрузить порцию микса, добирая её до `target` треков.
@@ -470,19 +506,21 @@ pub fn fetch_filled(
     if out.len() < target {
         let need = target - out.len();
         if let Ok(extra) = recommendations(token, need as u32) {
-            let mut seen: HashSet<String> = out.iter().map(|t| t.id.clone()).collect();
-            for t in extra {
-                if out.len() >= target {
-                    break;
-                }
-                if seen.insert(t.id.clone()) {
-                    out.push(t);
-                }
-            }
+            add_recommendations(&mut out, extra, target);
         }
     }
 
     Ok((out, next))
+}
+
+fn add_recommendations(out: &mut Vec<Track>, extra: Vec<Track>, target: usize) {
+    let mut seen: HashSet<String> = out.iter().map(|t| t.id.clone()).collect();
+    for t in extra {
+        if out.len() >= target { break; }
+        if seen.insert(t.id.clone()) {
+            out.push(t);
+        }
+    }
 }
 
 /// Ошибка 10 — внутренняя ошибка VK. Для микса это штатный признак того, что
@@ -496,7 +534,11 @@ fn is_internal_error(e: &VkError) -> bool {
 /// Резервный источник для добора очереди микса: отдаёт по 25 треков за запрос
 /// и работает на том же токене, что и микс.
 pub fn recommendations(token: &str, count: u32) -> Result<Vec<Track>, VkError> {
-    let resp = api_post(token, "audio.getRecommendations", &[("count", count.to_string())])?;
+    recommendations_before(token, count, None)
+}
+
+fn recommendations_before(token: &str, count: u32, deadline: Option<Instant>) -> Result<Vec<Track>, VkError> {
+    let resp = api_post_before(token, "audio.getRecommendations", &[("count", count.to_string())], deadline)?;
     Ok(tracks_from(&resp))
 }
 
@@ -508,9 +550,9 @@ pub fn recommendations(token: &str, count: u32) -> Result<Vec<Track>, VkError> {
 /// Ошибка 10 (внутренняя ошибка VK) считается **концом порций**, а не сбоем:
 /// для микса это штатное поведение (`append` >= 2 всегда даёт её), и терять
 /// уже набранные треки нельзя. Прочие ошибки пробрасываются.
-fn fill_from<F>(append: u32, target: usize, fetch: F) -> Result<(Vec<Track>, u32), VkError>
+fn fill_from<F>(append: u32, target: usize, mut fetch: F) -> Result<(Vec<Track>, u32), VkError>
 where
-    F: Fn(u32, u32) -> Result<Vec<Track>, VkError>,
+    F: FnMut(u32, u32) -> Result<Vec<Track>, VkError>,
 {
     let mut out: Vec<Track> = Vec::new();
     let mut next = append;
@@ -977,6 +1019,52 @@ mod tests {
             Err(VkError("VK ошибка 5: авторизация не удалась".into()))
         });
         assert!(r.is_err(), "ошибка авторизации должна пробрасываться");
+    }
+
+    #[test]
+    fn preview_tops_up_three_track_pages_to_configured_twenty() {
+        let pages = std::cell::RefCell::new(Vec::new());
+        let tracks = fill_preview(
+            (0..3).map(|i| fake_track(&format!("t{i}"))).collect(),
+            20,
+            |page, _| {
+                pages.borrow_mut().push(page);
+                match page {
+                    1 => Ok((3..6).map(|i| fake_track(&format!("t{i}"))).collect()),
+                    2 => Err(VkError("VK ошибка 10: internal error".into())),
+                    _ => panic!("повторный запрос первой порции"),
+                }
+            },
+            |count| {
+                assert!(count >= 20);
+                Ok((0..count).map(|i| fake_track(&format!("t{i}"))).collect())
+            },
+        ).unwrap();
+        assert_eq!(*pages.borrow(), [1, 2]);
+        assert_eq!(tracks.iter().map(|t| t.id.clone()).collect::<Vec<_>>(),
+                   (0..20).map(|i| format!("t{i}")).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn preview_caps_to_requested_limit_without_extra_requests() {
+        let tracks = fill_preview(
+            vec![fake_track("a"), fake_track("b"), fake_track("c")], 1,
+            |_, _| panic!("лимит уже достигнут"),
+            |_| panic!("добор не нужен"),
+        ).unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].id, "a");
+    }
+
+    #[test]
+    fn preview_keeps_available_tracks_if_later_requests_fail() {
+        let tracks = fill_preview(
+            vec![fake_track("a")], 20,
+            |_, _| Err(VkError("timeout".into())),
+            |_| Err(VkError("timeout".into())),
+        ).unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].id, "a");
     }
 
     fn fake_track(id: &str) -> Track {
