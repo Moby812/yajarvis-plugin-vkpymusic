@@ -3,6 +3,7 @@ pub mod auth;
 pub mod curl;
 pub mod hls;
 pub mod mix;
+mod pcm_diag;
 pub mod player;
 pub mod plugin;
 pub mod talk;

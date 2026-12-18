@@ -772,11 +772,9 @@ fn handle_music(
             let t = current_token(token, data_dir);
             if t.is_empty() { return Err(NO_TOKEN.into()); }
             let page = library_listing(library, &t, args["refresh"] == true)?;
-            // Старые панели показывают виртуальные карточки в «Плейлистах».
-            // Новые читают liked/sections и добавляют пункты в боковое меню.
-            let playlists: Vec<_> = std::iter::once(liked_section_json())
-                .chain(page.entries.iter().map(playlist_json))
-                .chain(std::iter::once(mix_section_json())).collect();
+            // «Мне нравится» и «Мой микс» уже открываются из бокового меню.
+            // Здесь отдаём только плейлисты из медиатеки VK.
+            let playlists: Vec<_> = page.entries.iter().map(playlist_json).collect();
             // Запрос списка не должен менять активный источник или сеанс воспроизведения.
             let mut value = json!({
                 "signed_in": true,
@@ -1288,8 +1286,8 @@ mod tests {
         assert_eq!(list["value"]["sections"][0], json!({
             "id": MIX_SECTION, "label": "Мой микс", "kind": "mix", "icon": "radio",
         }));
-        assert_eq!(list["value"]["playlists"][0]["ID"], LIKED_SECTION);
-        assert_eq!(list["value"]["playlists"][1]["ID"], key);
+        assert_eq!(list["value"]["playlists"].as_array().unwrap().len(), 1);
+        assert_eq!(list["value"]["playlists"][0]["ID"], key);
         assert!(list.get("state").is_none());
         assert!(!list.to_string().contains("keep-private"));
         let items = call("playlist_items", json!({"id":key})).unwrap();
@@ -1353,9 +1351,11 @@ mod tests {
         assert!(targets_mix("", "Мой микс"));
         assert!(!targets_mix("vkpl:1:2", "Мой микс"));
         let lib = call("library", json!({})).unwrap();
-        assert_eq!(lib["value"]["playlists"][1]["ID"], MIX_SECTION);
-        assert_eq!(lib["value"]["playlists"][1]["Generated"], true);
+        assert_eq!(lib["value"]["playlists"], json!([]));
+        assert_eq!(lib["value"]["sections"][0]["id"], MIX_SECTION);
         let list = call("playlist_items", json!({"id": MIX_SECTION})).unwrap();
+        assert_eq!(list["value"]["playlist"]["ID"], MIX_SECTION);
+        assert_eq!(list["value"]["playlist"]["Generated"], true);
         let row = &list["value"]["tracks"][0];
         assert_eq!(row["ID"], "1_42");
         assert!(list.get("state").is_none());

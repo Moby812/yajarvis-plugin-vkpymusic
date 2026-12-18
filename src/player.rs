@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use crate::pcm_diag::{self, Trace};
 use crate::vk::Track;
 
 /// Частота вывода (48 кГц, как у ядра OUT_RATE).
@@ -98,6 +99,8 @@ pub struct Player {
     aplay_pid: AtomicU32,
     /// Сериализует отмену, запуск и смену владельца aplay.
     aplay_gate: Mutex<AplayControl>,
+    pcm_trace: Mutex<Option<(u32, Arc<Trace>)>>,
+    dialog_active: AtomicBool,
     paused: AtomicBool,
     /// Момент старта текущего трека для подсчёта позиции (op "state").
     started_at: Mutex<Option<Instant>>,
@@ -142,6 +145,8 @@ impl Player {
             current: Mutex::new(None),
             aplay_pid: AtomicU32::new(0),
             aplay_gate: Mutex::new(AplayControl::default()),
+            pcm_trace: Mutex::new(None),
+            dialog_active: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             started_at: Mutex::new(None),
             paused_pos: Mutex::new(0.0),
@@ -242,7 +247,7 @@ impl Player {
             }
         }
 
-        if let Err(e) = self.spawn_track(track, generation, offset, false) {
+        if let Err(e) = self.spawn_track(track, generation, offset, false, false) {
             self.set_failed_locked(offset, false);
             eprintln!("vkpymusic: не удалось запустить воспроизведение: {e}");
         }
@@ -256,26 +261,84 @@ impl Player {
     }
 
     fn spawn_track(
-        self: &Arc<Self>, track: Track, generation: u32, offset: f64, resuming: bool,
+        self: &Arc<Self>, track: Track, generation: u32, offset: f64, resuming: bool, retried: bool,
     ) -> io::Result<()> {
         let me = Arc::clone(self);
+        let trace = Arc::new(Trace::new(offset, retried));
+        let worker_trace = Arc::clone(&trace);
         std::thread::Builder::new()
             .name("vk-play".into())
             .stack_size(512 * 1024)
             .spawn(move || {
                 let mut retry_at = None;
-                if let Err(e) = Arc::clone(&me).stream(track, generation, offset, &mut retry_at) {
+                if let Err(e) = Arc::clone(&me).stream(track, generation, offset, &mut retry_at, &worker_trace) {
                     let _gate = me.aplay_gate.lock().unwrap();
                     if me.generation.load(Ordering::SeqCst) == generation {
+                        eprintln!("{}", worker_trace.summary(generation, me.aplay_pid.load(Ordering::SeqCst)));
                         me.set_failed_locked(retry_at.unwrap_or(offset), resuming || retry_at.is_some());
                         eprintln!("vkpymusic: воспроизведение: {e}");
                     }
                 }
             })
-            .map(|_| ())
+            ?;
+        *self.pcm_trace.lock().unwrap() = Some((generation, Arc::clone(&trace)));
+        let player = Arc::downgrade(self);
+        let trace = Arc::downgrade(&trace);
+        let _ = std::thread::Builder::new().name("vk-pcm-diag".into()).stack_size(128 * 1024).spawn(move || {
+            loop {
+                {
+                    let (Some(player), Some(trace)) = (player.upgrade(), trace.upgrade()) else { break };
+                    let active = player.pcm_trace.lock().unwrap().as_ref()
+                        .is_some_and(|(g, t)| *g == generation && Arc::ptr_eq(t, &trace));
+                    if !active || player.generation.load(Ordering::SeqCst) != generation { break; }
+                    let pid = player.aplay_pid.load(Ordering::SeqCst);
+                    trace.sample(pid);
+                    if trace.startup_stalled(pid) {
+                        player.recover_pcm_start(generation, pid, &trace);
+                    }
+                }
+                std::thread::sleep(pcm_diag::INTERVAL);
+            }
+        });
+        Ok(())
+    }
+
+    pub(crate) fn set_dialog_active(&self, active: bool) {
+        self.dialog_active.store(active, Ordering::SeqCst);
+    }
+
+    fn recover_pcm_start(self: &Arc<Self>, generation: u32, pid: u32, trace: &Trace) {
+        // Ручные pause/seek/next могут опередить наблюдателя; они всегда выигрывают.
+        let mut gate = self.aplay_gate.lock().unwrap();
+        if self.generation.load(Ordering::SeqCst) != generation
+            || self.aplay_pid.load(Ordering::SeqCst) != pid
+            || self.paused.load(Ordering::SeqCst)
+            || self.dialog_active.load(Ordering::SeqCst)
+            || !trace.startup_stalled(pid)
+        {
+            return;
+        }
+
+        eprintln!("{}", trace.summary(generation, pid));
+        let (_, closed_pid) = self.cancel_audio_locked(&mut gate);
+        let pos = trace.offset; // Таймер шёл, но ALSA не приняла ни одного кадра.
+        self.set_failed_locked(pos, true);
+        if pid_alive(closed_pid) {
+            eprintln!("vkpymusic: pcm-recovery: прежний aplay pid={pid} не завершился; оставил паузу pos={pos:.2}");
+            return;
+        }
+        if trace.retried {
+            eprintln!("vkpymusic: pcm-recovery: повторное зависание; оставил паузу pos={pos:.2}");
+            return;
+        }
+        eprintln!("vkpymusic: pcm-recovery: aplay pid={pid} завис до старта PCM; одна попытка с pos={pos:.2}");
+        if let Err(e) = self.resume_locked(|track, g, pos| self.spawn_track(track, g, pos, true, true)) {
+            eprintln!("vkpymusic: pcm-recovery: не удалось продолжить: {e}");
+        }
     }
 
     fn set_failed_locked(&self, offset: f64, can_retry: bool) {
+        self.pcm_trace.lock().unwrap().take();
         *self.started_at.lock().unwrap() = None;
         *self.paused_pos.lock().unwrap() = offset;
         self.paused.store(can_retry, Ordering::SeqCst);
@@ -546,6 +609,7 @@ impl Player {
     /// Отменяем только задачу и закрываем её ALSA-выход. Очередь, текущий трек
     /// и подкачка микса не трогаются.
     fn cancel_audio_locked(&self, gate: &mut AplayControl) -> (u32, u32) {
+        self.pcm_trace.lock().unwrap().take();
         let generation = self.generation.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
         let pid = self.aplay_pid.swap(0, Ordering::SeqCst);
         gate.mark_expected_stop(pid);
@@ -573,7 +637,14 @@ impl Player {
     }
 
     fn pause_locked(&self, duration: u64, gate: &mut AplayControl) -> (u32, u32) {
-        let pos = Self::clamp_position(self.pos(), duration);
+        let mut pos = Self::clamp_position(self.pos(), duration);
+        if let Some((generation, trace)) = self.pcm_trace.lock().unwrap().take() {
+            let pid = self.aplay_pid.load(Ordering::SeqCst);
+            if trace.startup_stalled(pid) {
+                pos = Self::clamp_position(trace.offset, duration);
+            }
+            eprintln!("{}", trace.summary(generation, pid));
+        }
         let (generation, pid) = self.cancel_audio_locked(gate);
         *self.started_at.lock().unwrap() = None;
         *self.paused_pos.lock().unwrap() = pos;
@@ -587,7 +658,7 @@ impl Player {
     pub fn resume(self: &Arc<Self>) -> bool {
         let mut gate = self.aplay_gate.lock().unwrap();
         gate.talk_pause = None;
-        match self.resume_locked(|track, generation, pos| self.spawn_track(track, generation, pos, true)) {
+        match self.resume_locked(|track, generation, pos| self.spawn_track(track, generation, pos, true, false)) {
             Ok(resumed) => resumed,
             Err(e) => {
                 eprintln!("vkpymusic: не удалось продолжить: {e}");
@@ -637,7 +708,7 @@ impl Player {
         if self.generation.load(Ordering::SeqCst) != ticket.generation {
             return Ok(false);
         }
-        self.resume_locked(|track, generation, pos| self.spawn_track(track, generation, pos, true))
+        self.resume_locked(|track, generation, pos| self.spawn_track(track, generation, pos, true, false))
     }
 
     /// Скачать, декодировать и вывести mp3 в aplay (фоновый поток).
@@ -646,28 +717,31 @@ impl Player {
     /// должен остановиться (используется при повторных play/seek/stop, чтобы
     /// старые потоки не накладывали звук на новый).
     fn stream(
-        self: Arc<Self>, track: Track, gen_id: u32, offset_secs: f64, retry_at: &mut Option<f64>,
+        self: Arc<Self>, track: Track, gen_id: u32, offset_secs: f64, retry_at: &mut Option<f64>, trace: &Trace,
     ) -> Result<(), String> {
         let current = || self.generation.load(Ordering::SeqCst) != gen_id;
 
         // HLS-треки играем потоково: звук начинается после первого сегмента,
         // остальные докачиваются на ходу (без 10-сек паузы на полную загрузку).
         if track.url.contains("m3u8") || track.url.contains("hls") {
-            return self.stream_hls(&track.url, gen_id, offset_secs, retry_at);
+            return self.stream_hls(&track.url, gen_id, offset_secs, retry_at, trace);
         }
 
         // Обычный mp3: декодируем целиком (с кешем по id) и пишем.
+        trace.phase("mp3-load-decode", None);
         let decoded = self.decode_cached(&track)?;
         if current() {
             return Ok(());
         }
 
+        trace.phase("aplay-open", None);
         let Some(mut sink) = AplaySink::spawn(&self, gen_id, spawn_aplay)? else {
             return Ok(());
         };
 
-        write_pcm(&mut sink, &decoded.pcm, decoded.sample_rate, offset_secs, &current)
+        write_pcm(&mut sink, &decoded.pcm, decoded.sample_rate, offset_secs, &current, trace)
             .map_err(|e| format!("запись в aplay: {e}"))?;
+        trace.phase("eof", None);
         drop(sink);
 
         self.finish_track(gen_id);
@@ -683,9 +757,11 @@ impl Player {
         gen_id: u32,
         offset_secs: f64,
         retry_at: &mut Option<f64>,
+        trace: &Trace,
     ) -> Result<(), String> {
         let current = || self.generation.load(Ordering::SeqCst) != gen_id;
 
+        trace.phase("hls-playlist", None);
         let pl_text = crate::curl::get_text(url)?;
         if current() {
             return Ok(());
@@ -700,6 +776,7 @@ impl Player {
         // Сколько секунд пропустить внутри первого сегмента.
         let skip_in_first = offset - pl.segment_start(start_seg);
 
+        trace.phase("aplay-open", None);
         let Some(mut sink) = AplaySink::spawn(&self, gen_id, spawn_aplay)? else {
             return Ok(());
         };
@@ -709,6 +786,7 @@ impl Player {
             if current() {
                 break;
             }
+            trace.phase("hls-download", Some(seg + 1));
             let ts = match pl.load_segment(seg, &current) {
                 Ok(Some(ts)) => ts,
                 Ok(None) => break,
@@ -723,6 +801,7 @@ impl Player {
             if current() {
                 break;
             }
+            trace.phase("hls-decode", Some(seg + 1));
             let (stype, audio) = crate::hls::demux_ts(&ts)?;
             let (pcm, sample_rate) = if stype == crate::hls::STREAM_AAC {
                 decode_aac(&audio)?
@@ -730,10 +809,11 @@ impl Player {
                 decode_mp3(&audio)?
             };
             let start_secs = if seg == start_seg { skip_in_first } else { 0.0 };
-            write_pcm(&mut sink, &pcm, sample_rate, start_secs, &current)
+            write_pcm(&mut sink, &pcm, sample_rate, start_secs, &current, trace)
                 .map_err(|e| format!("запись в aplay: {e}"))?;
             seg += 1;
         }
+        trace.phase("eof", None);
         drop(sink);
 
         self.finish_track(gen_id);
@@ -993,6 +1073,7 @@ fn write_pcm(
     sample_rate: usize,
     start_secs: f64,
     cancel: &dyn Fn() -> bool,
+    trace: &Trace,
 ) -> std::io::Result<()> {
     // Число выходных сэмплов зависит от соотношения частот: при апсемплинге
     // (44.1 кГц → 48 кГц) их больше, чем входных. Считаем по формуле, иначе
@@ -1006,7 +1087,10 @@ fn write_pcm(
         let s = acc[src.min(acc.len() as u64 - 1) as usize];
         out_buf.extend_from_slice(&s.to_le_bytes());
         if out_buf.len() >= 8192 {
-            sink.write_all(&out_buf)?;
+            trace.write_start();
+            let result = sink.write_all(&out_buf);
+            trace.write_end((result.is_ok() && !cancel()).then_some(out_buf.len()));
+            result?;
             out_buf.clear();
         }
         i += 1;
@@ -1015,7 +1099,10 @@ fn write_pcm(
         }
     }
     if !out_buf.is_empty() && !cancel() {
-        sink.write_all(&out_buf)?;
+        trace.write_start();
+        let result = sink.write_all(&out_buf);
+        trace.write_end((result.is_ok() && !cancel()).then_some(out_buf.len()));
+        result?;
     }
     Ok(())
 }

@@ -17,6 +17,9 @@ struct Dialog {
 
 impl DialogPause {
     pub(crate) fn on_event(&mut self, event: &Value, enabled: bool, player: &Arc<Player>) {
+        if event["type"] == "dialog.listening" {
+            player.set_dialog_active(true);
+        }
         self.handle(
             event,
             enabled,
@@ -27,6 +30,7 @@ impl DialogPause {
                 Err(e) => eprintln!("vkpymusic: автостарт после dialog.ended не удался: {e}"),
             },
         );
+        player.set_dialog_active(self.dialog.is_some());
     }
 
     fn handle(
