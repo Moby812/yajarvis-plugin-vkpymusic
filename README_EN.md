@@ -4,6 +4,16 @@
 
 **[YaJarvis](https://github.com/newfpv/YaJarvis)** plugin (`kind: "rust"`, `api: 1`) that can **search for and play VK music right on the speaker**. It is a Rust package (a standalone binary), so unlike a Lua plugin it can download and decode audio itself and output sound through ALSA (`aplay`) — the same way the YaJarvis core does.
 
+## Version 1.4.1
+
+Previous steps back through up to 12 tracks and puts the current track at the front of the queue. The player makes up to three attempts to fetch and decode each HLS segment. If all attempts fail, playback pauses with the queue intact. Resume to retry or skip to the next track.
+
+## Version 1.4.0
+
+The minimum core version remains 0.10.28. Panels that support `can_reorder` can move or play queued tracks without interrupting mix refills. Refresh the queue if it changes during a move.
+
+The plugin reports when playback releases the audio device and shares known likes from the loaded library and current session. Search suggestions use history and cached tracks locally. The YaJarvis 0.11.0-dev.68 panel only requests suggestions for YouTube.
+
 ## Installation
 
 In the YaJarvis web panel open **Connections → Plugins → Unofficial (community)**, find the `vkpymusic` plugin and install it, or upload `jarvis-plugin-arm64.zip` manually (release archives already contain everything needed — "plug and play").
@@ -122,6 +132,7 @@ Field order in the settings (in the YaJarvis panel):
 - `password` (password) — VK password.
 - `otp_code` (password) — sign-in confirmation code (the last 4 digits of the number VK will call on the first music request, or SMS/app code). Filled only for login+password auth with 2FA enabled.
 - `cache_tracks` (number, default 1) — how many decoded tracks to keep in memory for instant seeking/replay. `0` — don't cache (for speakers with ~10 MB of free memory). Set above the `pause_on_talk` setting.
+- `autoplay` controls playback when YaJarvis requests music without a specific search. Choose My Mix (default), shuffled liked songs, or resume the current queue. An empty queue falls back to My Mix. Stopping playback or restarting the plugin clears the queue.
 - `mix_queue` (number, default 20) — how many "My Mix" tracks to keep in the queue. VK serves the mix in batches and often less than requested, so the plugin keeps fetching batches until it reaches this number. Larger — less frequent refills but more VK requests at start; allowed range 1–50.
 - `pause_on_talk` (bool, enabled by default) — pause music while Jarvis is talking. Without it Jarvis's reply is inaudible over the music.
 - `token` (password, at the very bottom) — ready VK audio token, an alternative to the login+password pair.

@@ -13,6 +13,7 @@ Cargo.lock
 # Сборка плагина
 dist/
 jarvis-plugin-*.zip
+vkpymusic-*-arm64.zip
 
 vkpymusic.egg-info/
 build/
