@@ -29,6 +29,7 @@ const SEARCH_TRACK_TTL: Duration = Duration::from_secs(900);
 
 #[derive(Default)]
 struct LibraryCache {
+    known_likes: VecDeque<(String, bool)>,
     token: String,
     listing: Option<(Instant, vk::LibraryPage<vk::Playlist>)>,
     opened: VecDeque<(String, Instant, vk::LibraryPage<Track>)>,
@@ -57,7 +58,16 @@ impl LibraryCache {
             .map(|(_, t)| t.clone())
     }
 
+    // VK может выдать сохранённой копии другой ID. Сохраняем также ID
+    // оригинала из поиска, ограничивая память долгоживущего процесса.
+    fn remember_like(&mut self, id: &str, liked: bool) {
+        self.known_likes.retain(|(key, _)| key != id);
+        self.known_likes.push_front((id.to_owned(), liked));
+        self.known_likes.truncate(512);
+    }
+
     fn set_liked(&mut self, id: &str, liked: bool) {
+        self.remember_like(id, liked);
         if let Some((at, _)) = &mut self.liked {
             *at = at.checked_sub(LIBRARY_CACHE_TTL).unwrap_or(*at);
         }
@@ -72,11 +82,26 @@ impl LibraryCache {
     }
 }
 
+fn autoplay_from(settings: &Map<String, Value>) -> String {
+    settings.get("autoplay").and_then(Value::as_str).unwrap_or("Мой микс").to_owned()
+}
+
+fn autoplay_request(mode: &str, player: &Player) -> (&'static str, Value) {
+    match mode {
+        "Мне нравится" => ("play_liked", Value::Null),
+        "Продолжить очередь" if player.status().paused => ("resume", Value::Null),
+        "Продолжить очередь" if player.status().playing => ("state", Value::Null),
+        "Продолжить очередь" if player.queue_len() > 0 => ("next", Value::Null),
+        _ => ("play", json!({"query":"Мой микс"})),
+    }
+}
+
 pub struct VkPlugin {
     player: Arc<Player>,
     data_dir: PathBuf,
     token: Arc<Mutex<String>>,
     creds: Arc<Mutex<Creds>>,
+    autoplay: Mutex<String>,
     talk_enabled: AtomicBool,
     dialog_pause: Mutex<DialogPause>,
     library: Arc<Mutex<LibraryCache>>,
@@ -96,6 +121,7 @@ impl VkPlugin {
             creds: Arc::new(Mutex::new(Creds::from_settings(settings))),
             library: Arc::new(Mutex::new(LibraryCache::default())),
             dialog_pause: Mutex::new(DialogPause::default()),
+            autoplay: Mutex::new(autoplay_from(settings)),
             talk_enabled: AtomicBool::new(
                 settings
                     .get("pause_on_talk")
@@ -113,6 +139,7 @@ impl VkPlugin {
             .get("pause_on_talk")
             .and_then(Value::as_bool)
             .unwrap_or(true);
+        *self.autoplay.lock().unwrap() = autoplay_from(settings);
         self.talk_enabled.store(on, Ordering::SeqCst);
         self.player.set_cache_max(cache_max_from(settings));
         self.mix_queue.store(mix_queue_from(settings), Ordering::SeqCst);
@@ -206,6 +233,7 @@ impl Plugin for VkPlugin {
                 Ok(Value::Null)
             });
         }
+        let autoplay = self.autoplay.lock().unwrap().clone();
         let method = method.to_owned();
         let params = params.clone();
         let player = Arc::clone(&self.player);
@@ -352,6 +380,11 @@ impl Plugin for VkPlugin {
                     let op = params.get("op").and_then(Value::as_str).unwrap_or("");
                     let args = params.get("args").cloned().unwrap_or(Value::Null);
                     let mix_queue = mix_queue.load(Ordering::SeqCst);
+                    let (op, args) = if op == "play" && args["autoplay"] == true {
+                        autoplay_request(&autoplay, &player)
+                    } else {
+                        (op, args)
+                    };
                     match handle_music(op, &args, &player, &token, &creds, &data_dir, mix_queue, &library) {
                         Ok(v) => Ok(v),
                         Err(e) => Err(e),
@@ -373,7 +406,9 @@ impl Plugin for VkPlugin {
 
 /// Ответ музыкального провайдера: текущее состояние (Remote) по контракту ядра.
 fn remote(player: &Player) -> Value {
-    remote_state(&player.status(), player.pos())
+    let mut state = remote_state(&player.status(), player.pos());
+    state["pcm_released"] = json!(player.pcm_released());
+    state
 }
 
 fn remote_state(n: &Now, pos: f64) -> Value {
@@ -385,6 +420,7 @@ fn remote_state(n: &Now, pos: f64) -> Value {
         "paused": n.paused,
         "repeat": false,
         "cur": {
+            "art": (!cover.is_empty()).then_some(cover.as_str()),
             "ID": n.id,
             "Title": n.title,
             "Author": n.artist,
@@ -408,7 +444,7 @@ fn snapshot_track(n: &Now) -> Value {
 }
 
 /// Снапшот для веб-панели (op "snapshot").
-fn snapshot(player: &Player) -> Value {
+fn snapshot(player: &Player, cache: &LibraryCache) -> Value {
     let n = player.status();
     // Следующие треки очереди (для веб-панели и can_next).
     let next: Vec<Value> = player
@@ -423,8 +459,18 @@ fn snapshot(player: &Player) -> Value {
         .into_iter()
         .map(|t| track_to_json(&t))
         .collect();
+    let mut ids = std::collections::BTreeSet::new();
+    if let Some((_, page)) = &cache.liked {
+        ids.extend(page.entries.iter().map(|t| t.id.as_str()));
+    }
+    if n.liked { ids.insert(&n.id); }
+    for (id, liked) in &cache.known_likes {
+        if *liked { ids.insert(id); } else { ids.remove(id.as_str()); }
+    }
     json!({
-        "source": "vk",
+        "source": "vkpymusic",
+        "can_reorder": true,
+        "liked_ids": ids,
         "source_name": "ВКонтакте",
         "playing": n.playing,
         "paused": n.paused,
@@ -435,9 +481,10 @@ fn snapshot(player: &Player) -> Value {
         "next": next,
         "history": history,
         "queue": queue_len,
-        "can_next": queue_len > 0,
+        "can_next": player.can_next(),
+        "can_prev": player.can_previous(),
         "can_like": true,
-        "liked": n.liked,
+        "liked": ids.contains(n.id.as_str()),
         "repeat": false,
         "cover": n.cover.clone(),
         "link": n.cover.clone(),
@@ -448,7 +495,7 @@ fn snapshot(player: &Player) -> Value {
 /// Обновить статус лайка текущего трека из VK («Мои аудиозаписи»). Статус
 /// живёт на сервере, поэтому корректно переживает перезапуск плагина без
 /// хранения на диске: сверяем текущий трек со списком лайкнутых.
-fn sync_liked(player: &Arc<Player>, token: &str) {
+fn sync_liked(player: &Arc<Player>, token: &str, library: &Mutex<LibraryCache>) {
     let Some(track) = player.current_track() else {
         return;
     };
@@ -459,7 +506,10 @@ fn sync_liked(player: &Arc<Player>, token: &str) {
     // с «Моими аудиозаписями» не надёжна: при добавлении в библиотеку VK
     // выдаёт треку другой идентификатор.
     if let Ok(liked) = vk::is_liked(token, &track) {
-        if liked != player.status().liked {
+        let mut cache = library.lock().unwrap();
+        cache.for_token(token);
+        cache.remember_like(&track.id, liked);
+        if player.status().id == track.id && liked != player.status().liked {
             player.set_liked(liked);
         }
     }
@@ -681,7 +731,7 @@ fn handle_music(
             if mix::mix_hint(query).is_some() {
                 match play_mix(player, &t, mix_queue) {
                     Ok((found, track)) => {
-                        sync_liked(player, &t);
+                        sync_liked(player, &t, library);
                         return Ok(json!({
                             "value": track_to_json(&track),
                             "state": remote(player),
@@ -703,7 +753,7 @@ fn handle_music(
                     } else {
                         player.play_queue(track.clone(), rest);
                     }
-                    sync_liked(player, &t);
+                    sync_liked(player, &t, library);
                     return Ok(json!({
                         "value": track_to_json(&track),
                         "state": remote(player),
@@ -725,7 +775,7 @@ fn handle_music(
                     } else {
                         player.play_queue(track.clone(), rest);
                     }
-                    sync_liked(player, &t);
+                    sync_liked(player, &t, library);
                     Ok(json!({
                         "value": track_to_json(&track),
                         "state": remote(player),
@@ -746,11 +796,35 @@ fn handle_music(
             player.stop_and_clear();
             Ok(json!({"value": true, "state": remote(player)}))
         }
-        "next" | "related" => {
+        // Только кнопка «Играть похожие» передаёт play=true. Голосовое
+        // «Дальше» и жесты тоже используют related, но передают expected.
+        "related" if args["play"] == true => {
+            let seed = player.current_track().filter(|_| player.status().playing)
+                .ok_or("Сначала включите трек VK.")?;
+            let mut radio = mix::TrackRadio::new(&seed)?;
+            let msg = ensure_token(creds, token, data_dir);
+            if !msg.is_empty() { return Err(msg); }
+            let tk = current_token(token, data_dir);
+            let (page, offset) = radio.page(&tk, 0)?;
+            let mut tracks = page.into_iter();
+            let first = tracks.next().ok_or("VK не нашёл похожих треков.")?;
+            let source = crate::player::Refill {
+                append: offset,
+                load: Box::new(move |offset| {
+                    radio.page(&tk, offset).map(|(tracks, next)| (tracks, Some(next)))
+                }),
+            };
+            if !player.start_radio(&seed.id, first.clone(), tracks.collect(), source) {
+                return Err("Трек уже сменился. Запустите подборку ещё раз.".into());
+            }
+            Ok(json!({"value":track_to_json(&first), "state":remote(player)}))
+        }
+        "prev" | "next" | "related" => {
             // `next` — кнопка веб-панели; `related` — голосовая команда
             // «следующий»/«дальше»/«переключи», которую ядро шлёт как op `related`
             // (music.rs). Обе — переключение на следующий трек очереди.
-            if player.next() {
+            let changed = if op == "prev" { player.previous() } else { player.next() };
+            if changed {
                 // Для `related` ядро строит ответ через format_related_reply,
                 // читая `title` трека из value, поэтому отдаём сам трек.
                 let track = player.current_track();
@@ -762,11 +836,49 @@ fn handle_music(
                     None => Ok(json!({"value": true, "state": remote(player)})),
                 }
             } else {
-                Err("Очередь пуста.".into())
+                Err(if op == "prev" { "Нет предыдущего трека." } else { "Очередь пуста." }.into())
             }
         }
         "state" => Ok(json!({"state": remote(player)})),
-        "snapshot" => Ok(json!({"value": snapshot(player)})),
+        "snapshot" | "suggest" => {
+            let t = current_token(token, data_dir);
+            let mut cache = library.lock().unwrap();
+            cache.for_token(&t);
+            if op == "snapshot" {
+                return Ok(json!({"value": snapshot(player, &cache)}));
+            }
+            let query = args["query"].as_str().unwrap_or("").trim().to_lowercase();
+            let recent = player.recent_tracks(12);
+            let mut suggestions = Vec::new();
+            if !query.is_empty() {
+                let tracks = recent.iter()
+                    .chain(cache.search_tracks.iter().filter(|(at, _)| at.elapsed() < SEARCH_TRACK_TTL).map(|(_, t)| t))
+                    .chain(cache.liked.iter().flat_map(|(_, page)| &page.entries))
+                    .chain(cache.opened.iter().flat_map(|(_, _, page)| &page.entries))
+                    .chain(cache.mix_preview.iter().flat_map(|(_, _, page)| &page.entries));
+                for track in tracks {
+                    let label = format!("{} - {}", track.artist, track.title);
+                    if label.to_lowercase().contains(&query) && !suggestions.contains(&label) {
+                        suggestions.push(label);
+                        if suggestions.len() == 8 { break; }
+                    }
+                }
+            }
+            Ok(json!({"value":{"suggestions":suggestions}}))
+        }
+        "queue_move" | "queue_play" => {
+            let index = args["index"].as_u64().ok_or("Не указан номер трека.")? as usize;
+            let expected = args["expected"].as_str().filter(|id| !id.is_empty()).ok_or("Не указан ID трека.")?;
+            let applied = if op == "queue_move" {
+                let to = args["to"].as_u64().ok_or("Не указана позиция.")? as usize;
+                let target = args["target"].as_str().ok_or("Не указан ID цели.")?;
+                player.move_queued(index, to, expected, target)
+            } else {
+                player.play_queued(index, expected)
+            };
+            if !applied { return Err("Очередь изменилась. Обновите список.".into()); }
+            Ok(json!({"value":true, "state":remote(player)}))
+        }
         "search" => search_player(library, &current_token(token, data_dir), args, vk::search_for_player),
         "library" => {
             let t = current_token(token, data_dir);
@@ -849,7 +961,9 @@ fn handle_music(
             if player.current_track().is_some_and(|cur| cur.id == track.id) {
                 player.set_liked(new_liked);
             }
-            library.lock().unwrap().set_liked(&track.id, new_liked);
+            let mut cache = library.lock().unwrap();
+            cache.for_token(&t);
+            cache.set_liked(&track.id, new_liked);
             Ok(json!({
                 "value": true,
                 "liked": new_liked,
@@ -875,8 +989,13 @@ fn handle_music(
             // Все треки из «Моих аудиозаписей» — «понравившиеся» по определению.
             // Помечаем каждый, чтобы признак сохранялся при авто-переходе по
             // очереди, а не только у первого трека.
-            for tr in tracks.iter_mut() {
-                tr.liked = true;
+            {
+                let mut cache = library.lock().unwrap();
+                cache.for_token(&t);
+                for tr in &mut tracks {
+                    tr.liked = true;
+                    cache.remember_like(&tr.id, true);
+                }
             }
             if tracks.len() > 1 {
                 shuffle_tracks(&mut tracks);
@@ -921,7 +1040,7 @@ fn handle_music(
                         }
                     }
                     let t = current_token(token, data_dir);
-                    sync_liked(player, &t);
+                    sync_liked(player, &t, library);
                     Ok(json!({
                         "value": track_to_json(&track),
                         "state": remote(player),
@@ -935,7 +1054,7 @@ fn handle_music(
             // Удалённый трек сохраняется в `removed` для последующего play_id.
             match args.get("index").and_then(Value::as_u64) {
                 Some(i) => {
-                    if player.unqueue(i as usize) {
+                    if player.unqueue_checked(i as usize, args["expected"].as_str()) {
                         Ok(json!({"value": true, "state": remote(player)}))
                     } else {
                         Err("Неверный номер в очереди.".into())
@@ -957,7 +1076,7 @@ fn handle_music(
                     return Err("Мой микс — бесконечный поток. Запусти его кнопкой воспроизведения.".into());
                 }
                 let (found, track) = play_mix(player, &t, mix_queue)?;
-                sync_liked(player, &t);
+                sync_liked(player, &t, library);
                 return Ok(json!({
                     "value": track_to_json(&track), "track": track_to_json(&track),
                     "playlist": found.title, "state": remote(player),
@@ -986,7 +1105,7 @@ fn handle_music(
                 queued = true;
             } else {
                 player.play_queue(first.clone(), tracks);
-                if key != LIKED_SECTION { sync_liked(player, &t); }
+                if key != LIKED_SECTION { sync_liked(player, &t, library); }
             }
             Ok(json!({
                 "value": track_to_json(&first), "track": track_to_json(&first),
@@ -1005,7 +1124,7 @@ fn handle_music(
             player.enqueue_tracks([track]);
             Ok(json!({"value": true, "state": remote(player)}))
         }
-        "prev" | "repeat" | "propose" | "respond" => Err("неизвестная команда".into()),
+        "repeat" | "propose" | "respond" => Err("неизвестная команда".into()),
         _ => Err(format!("неизвестная команда: {}", op)),
     }
 }
@@ -1215,6 +1334,65 @@ mod tests {
     }
 
     #[test]
+    fn autoplay_defaults_to_mix_and_respects_the_selected_mode() {
+        let player = Player::new();
+        let mode = autoplay_from(&Map::new());
+        assert_eq!(autoplay_request(&mode, &player), ("play", json!({"query":"Мой микс"})));
+        assert_eq!(autoplay_request("Мне нравится", &player).0, "play_liked");
+        assert_eq!(autoplay_request("Продолжить очередь", &player).0, "play");
+        assert_eq!(remote(&player)["pcm_released"], true);
+    }
+
+    #[test]
+    fn queue_protocol_checks_ids_and_accepts_legacy_unqueue() {
+        let player = Player::new();
+        let token = Arc::new(Mutex::new("mock-token".to_owned()));
+        let creds = Arc::new(Mutex::new(Creds::from_settings(&Map::new())));
+        let cache = Mutex::new(LibraryCache::default());
+        let call = |op, args| handle_music(op, &args, &player, &token, &creds, std::path::Path::new(""), 25, &cache);
+        player.enqueue_tracks(["a", "b", "c"].map(|id| Track {
+            id: id.into(), title: id.into(), artist: "A".into(), duration: 10,
+            url: String::new(), cover: String::new(), ring_cover: String::new(),
+            owner_id: 1, audio_id: 3, genre: 0, liked: false,
+        }));
+        assert!(call("related", json!({"play":true})).unwrap_err().contains("Сначала"));
+        assert_eq!(player.queue_len(), 3);
+        assert_eq!(autoplay_request("Продолжить очередь", &player).0, "next");
+        let view = call("snapshot", Value::Null).unwrap();
+        assert_eq!(view["value"]["source"], "vkpymusic");
+        assert_eq!(view["value"]["can_reorder"], true);
+        assert!(call("queue_move", json!({"index":0,"to":2,"expected":"a","target":"b"})).is_err());
+        assert!(call("queue_play", json!({"index":0,"expected":"b"})).is_err());
+        assert!(call("unqueue", json!({"index":0,"expected":"c"})).is_err());
+        call("queue_move", json!({"index":0,"to":2,"expected":"a","target":"c"})).unwrap();
+        assert_eq!(player.queue_preview(3).into_iter().map(|t| t.id).collect::<Vec<_>>(), ["b","c","a"]);
+        call("unqueue", json!({"index":1})).unwrap();
+        assert_eq!(player.take_removed("c").unwrap().id, "c");
+        call("queue_play", json!({"index":1,"expected":"a"})).unwrap();
+        assert_eq!(player.recent_tracks(1)[0].id, "a");
+        assert_eq!(player.queue_preview(3).len(), 1);
+        assert_eq!(call("prev", Value::Null).unwrap_err(), "Нет предыдущего трека.");
+        call("next", Value::Null).unwrap();
+        assert_eq!(call("prev", Value::Null).unwrap()["value"]["ID"], "a");
+        assert_eq!(player.queue_preview(1)[0].id, "b");
+        assert_eq!(call("related", json!({"expected":""})).unwrap()["value"]["ID"], "b");
+        player.stop_and_clear();
+    }
+
+    #[test]
+    fn snapshot_likes_follow_changes_and_reset_with_account() {
+        let player = Player::new();
+        let mut cache = LibraryCache::default();
+        cache.for_token("one");
+        cache.set_liked("07", true);
+        cache.set_liked("7", true);
+        cache.set_liked("7", false);
+        assert_eq!(snapshot(&player, &cache)["liked_ids"], json!(["07"]));
+        cache.for_token("two");
+        assert_eq!(snapshot(&player, &cache)["liked_ids"], json!([]));
+    }
+
+    #[test]
     fn remote_exposes_cover_without_snapshot() {
         let cover = "https://cdn.example.com/art.jpg?size=1200x1200&sign=sample";
         let track = Now { id: "track-1".into(), cover: cover.into(), playing: true, ..Now::default() };
@@ -1231,6 +1409,7 @@ mod tests {
         let mini = "https://cdn.example.com/mini.jpg?size=600x600";
         let n = Now { id: "track-1".into(), cover: art.into(), ring_cover: mini.into(), playing: true, ..Now::default() };
         assert_eq!(remote_state(&n, 0.0)["cover"], mini);
+        assert_eq!(remote_state(&n, 0.0)["cur"]["art"], mini);
         let row = snapshot_track(&n);
         assert!(row.get("Art").is_none());
         assert_eq!(row["art"], mini);
@@ -1395,6 +1574,9 @@ mod tests {
         assert_eq!(player.queue_len(), 0);
 
         let call = |op, args| handle_music(op, &args, &player, &token, &creds, std::path::Path::new(""), 25, &cache);
+        let hints = call("suggest", json!({"query":"арТИ"})).unwrap();
+        assert_eq!(hints["value"]["suggestions"], json!(["Артист - Трек"]));
+        assert_eq!(call("suggest", json!({"query":" "})).unwrap()["value"]["suggestions"], json!([]));
         assert!(call("search", json!({"query":"   "})).unwrap_err().contains("поисковый запрос"));
         call("enqueue", json!({"id":items[1]["ID"],"query":items[1]["ID"]})).unwrap();
         assert_eq!(player.queue_preview(1)[0].owner_id, -2);
