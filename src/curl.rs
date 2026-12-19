@@ -100,16 +100,34 @@ pub fn get_bytes(url: &str) -> Result<Vec<u8>, String> {
     let imp = dir.join("..").join("curl-impersonate");
     ensure_executable(&imp)?;
 
-    let output = run_curl(&imp, &[], false, url)?;
+    let output = run_curl(&imp, &[], false, url, 60)?;
 
     Ok(output)
+}
+
+/// У HLS тело пригодно для декодирования только после успешной передачи.
+pub(crate) fn get_hls_segment(url: &str) -> Result<Vec<u8>, String> {
+    let dir = std::env::current_dir().map_err(|_| "Нет текущего каталога.".to_string())?;
+    let imp = dir.join("..").join("curl-impersonate");
+    ensure_executable(&imp)?;
+    run_curl_inner(&imp, &["--fail", "--connect-timeout", "3"], false, url, 8, true)
+}
+
+/// Библиотека должна ответить до тайм-аута вызова плагина.
+pub(crate) fn get_text_limited(url: &str, seconds: u64) -> Result<String, String> {
+    let dir = std::env::current_dir().map_err(|_| "Нет текущего каталога.".to_string())?;
+    let imp = dir.join("..").join("curl-impersonate");
+    ensure_executable(&imp)?;
+    let bytes = run_curl(&imp, &[], false, url, seconds)?;
+    if bytes.is_empty() { return Err("VK не прислал ответ за отведённое время.".into()); }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Выполнить POST-запрос с телом `application/x-www-form-urlencoded`.
 ///
 /// Используется для внутреннего музыкального API VK (`api.vk.ru`, `v=8.154`):
 /// эти методы принимаются только POST-ом и только с заголовками Android-клиента.
-pub fn post_form(url: &str, body: &str, headers: &[(&str, &str)]) -> Result<Vec<u8>, String> {
+pub(crate) fn post_form(url: &str, body: &str, headers: &[(&str, &str)], seconds: u64) -> Result<Vec<u8>, String> {
     let dir = std::env::current_dir().map_err(|_| "Нет текущего каталога.".to_string())?;
     let imp = dir.join("..").join("curl-impersonate");
     ensure_executable(&imp)?;
@@ -127,7 +145,7 @@ pub fn post_form(url: &str, body: &str, headers: &[(&str, &str)]) -> Result<Vec<
         args.push(format!("{}: {}", k, v));
     }
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    run_curl(&imp, &refs, true, url)
+    run_curl(&imp, &refs, true, url, seconds)
 }
 
 /// Заголовки Android-клиента для внутреннего музыкального API.
@@ -208,6 +226,18 @@ fn run_curl(
     extra: &[&str],
     custom_headers: bool,
     url: &str,
+    seconds: u64,
+) -> Result<Vec<u8>, String> {
+    run_curl_inner(imp, extra, custom_headers, url, seconds, false)
+}
+
+fn run_curl_inner(
+    imp: &Path,
+    extra: &[&str],
+    custom_headers: bool,
+    url: &str,
+    seconds: u64,
+    require_complete: bool,
 ) -> Result<Vec<u8>, String> {
     let exe = resolve_exe(imp);
     let mut cmd = std::process::Command::new(&exe);
@@ -219,7 +249,7 @@ fn run_curl(
         .arg("--insecure")
         .arg("--location")
         .arg("--max-time")
-        .arg("60")
+        .arg(seconds.max(1).to_string())
         // TLS/HTTP2-отпечаток Chrome 110 (как в обёртке curl_chrome110)
         .arg("--ciphers")
         .arg("TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-RSA-AES128-SHA:ECDHE-RSA-AES256-SHA:AES128-GCM-SHA256:AES256-GCM-SHA384:AES128-SHA:AES256-SHA")
@@ -269,6 +299,11 @@ fn run_curl(
         .output()
         .map_err(|e| format!("Не удалось запустить curl-impersonate: {e}"))?;
 
+    if require_complete {
+        // Не пишем подписанную ссылку и stderr curl в журнал.
+        return checked_segment_response(output);
+    }
+
     // Если тело пустое — выводим диагностику: код возврата и stderr (иначе
     // непонятно, что вернул curl).
     if output.stdout.is_empty() {
@@ -277,19 +312,51 @@ fn run_curl(
             .code()
             .map(|c| c.to_string())
             .unwrap_or_else(|| "?".into());
-        let err = String::from_utf8_lossy(&output.stderr);
-        eprintln!(
-            "vkpymusic: curl пустой ответ (exit {code}), url={url}\nstderr: {}",
-            err.trim()
-        );
+        if url.contains("access_token=") || url.contains("access_key=") {
+            // URL и stderr запроса к VK не должны утечь в диагностику.
+            eprintln!("vkpymusic: curl пустой ответ VK (exit {code})");
+        } else {
+            let err = String::from_utf8_lossy(&output.stderr);
+            eprintln!(
+                "vkpymusic: curl пустой ответ (exit {code}), url={url}\nstderr: {}",
+                err.trim()
+            );
+        }
     }
 
+    Ok(output.stdout)
+}
+
+fn checked_segment_response(output: std::process::Output) -> Result<Vec<u8>, String> {
+    if !output.status.success() {
+        let code = output.status.code().map_or_else(|| "сигнал".into(), |c| c.to_string());
+        return Err(format!("загрузка не завершена (curl exit {code})"));
+    }
+    if output.stdout.is_empty() {
+        return Err("CDN вернул пустой сегмент".into());
+    }
     Ok(output.stdout)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn strict_segment_rejects_empty_or_partial_transfer() {
+        use std::{os::unix::process::ExitStatusExt, process::{ExitStatus, Output}};
+        let response = |code: i32, stdout: &[u8]| Output {
+            status: ExitStatus::from_raw(code << 8),
+            stdout: stdout.to_vec(),
+            stderr: b"private signed URL".to_vec(),
+        };
+        assert_eq!(checked_segment_response(response(7, b"")).unwrap_err(),
+                   "загрузка не завершена (curl exit 7)");
+        assert!(checked_segment_response(response(18, b"partial")).is_err());
+        assert!(checked_segment_response(response(0, b"")).is_err());
+        assert_eq!(checked_segment_response(response(0, b"complete")).unwrap(), b"complete");
+    }
 
     /// Регрессия: `run_curl` должен запускать ФАЙЛ бандла, а не каталог.
     ///

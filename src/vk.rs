@@ -3,6 +3,7 @@
 
 use serde_json::{Map, Value};
 use std::collections::HashSet;
+use std::time::{Duration, Instant};
 
 const BASE: &str = "https://api.vk.com/method/";
 const V: &str = "5.131";
@@ -16,6 +17,7 @@ pub struct Track {
     pub duration: u64,
     /// URL обложки трека (пустая строка, если недоступна).
     pub cover: String,
+    pub ring_cover: String,
     /// Владелец трека (VK `owner_id`), нужен для лайков/сохранения.
     pub owner_id: i64,
     /// ID аудиозаписи (VK `id`), нужен для лайков/сохранения.
@@ -71,11 +73,18 @@ pub(crate) fn urlencode(s: &str) -> String {
 /// (curl_cffi impersonate="chrome110"): иначе VK отвечает «неподдерживаемое
 /// приложение».
 fn api_get(token: &str, method: &str, params: &[(&str, String)]) -> Result<Value, VkError> {
+    api_get_with(token, method, params, crate::curl::get_text)
+}
+
+fn api_get_with(
+    token: &str, method: &str, params: &[(&str, String)],
+    fetch: impl FnOnce(&str) -> Result<String, String>,
+) -> Result<Value, VkError> {
     let mut q = query(params);
     q.push_str(&format!("&access_token={}", urlencode(token)));
     let url = format!("{}{}?{}", BASE, method, q);
 
-    let body = crate::curl::get_text(&url).map_err(VkError)?;
+    let body = fetch(&url).map_err(VkError)?;
     let data: Value = serde_json::from_str(&body).map_err(|e| VkError(format!("JSON: {e}")))?;
 
     if let Some(err) = data.get("error") {
@@ -88,7 +97,13 @@ fn api_get(token: &str, method: &str, params: &[(&str, String)]) -> Result<Value
             .get("error_msg")
             .and_then(Value::as_str)
             .unwrap_or("неизвестно");
-        return Err(VkError(format!("VK ошибка {}: {}", code, msg)));
+        let mut safe = msg.to_owned();
+        for secret in std::iter::once(token).chain(
+            params.iter().filter(|(k, _)| *k == "access_key").map(|(_, v)| v.as_str())
+        ).filter(|s| !s.is_empty()) {
+            safe = safe.replace(secret, "[скрыто]").replace(&urlencode(secret), "[скрыто]");
+        }
+        return Err(VkError(format!("VK ошибка {}: {}", code, safe)));
     }
     Ok(data.get("response").cloned().unwrap_or(Value::Null))
 }
@@ -107,7 +122,18 @@ fn items_from(resp: &Value) -> Vec<Track> {
 
 /// Поиск треков по тексту запроса.
 pub fn search(token: &str, query: &str, count: u32) -> Result<Vec<Track>, VkError> {
-    let resp = api_get(
+    search_with(token, query, count, crate::curl::get_text)
+}
+
+pub(crate) fn search_for_player(token: &str, query: &str) -> Result<Vec<Track>, VkError> {
+    search_with(token, query, 30, |url| crate::curl::get_text_limited(url, 20))
+}
+
+fn search_with(
+    token: &str, query: &str, count: u32,
+    fetch: impl FnOnce(&str) -> Result<String, String>,
+) -> Result<Vec<Track>, VkError> {
+    let resp = api_get_with(
         token,
         "audio.search",
         &[
@@ -117,6 +143,7 @@ pub fn search(token: &str, query: &str, count: u32) -> Result<Vec<Track>, VkErro
             ("sort", "0".into()),
             ("autocomplete", "1".into()),
         ],
+        fetch,
     )?;
     Ok(items_from(&resp))
 }
@@ -275,6 +302,145 @@ pub fn user_music(token: &str, user_id: &str, count: u32) -> Result<Vec<Track>, 
     Ok(items_from(&resp))
 }
 
+const LIBRARY_PAGE_SIZE: usize = 100;
+const LIBRARY_MAX_ITEMS: usize = 600;
+const LIBRARY_BUDGET: Duration = Duration::from_secs(22);
+
+#[derive(Clone)]
+pub(crate) struct Playlist {
+    owner: i64,
+    id: i64,
+    access_key: String,
+    pub(crate) title: String,
+    pub(crate) author: String,
+    pub(crate) cover: String,
+    pub(crate) count: Option<u64>,
+}
+
+impl Playlist {
+    pub(crate) fn key(&self) -> String {
+        format!("vkpl:{}:{}", self.owner, self.id)
+    }
+
+    fn item_args(&self) -> Vec<(&'static str, String)> {
+        let mut args = vec![("owner_id", self.owner.to_string()), ("playlist_id", self.id.to_string())];
+        if !self.access_key.is_empty() {
+            args.push(("access_key", self.access_key.clone()));
+        }
+        args
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct LibraryPage<T> {
+    pub(crate) entries: Vec<T>,
+    pub(crate) partial: bool,
+}
+
+fn number(v: &Value) -> Option<i64> {
+    v.as_i64().or_else(|| v.as_str()?.parse().ok())
+}
+
+pub(crate) fn playlist_from(v: &Value) -> Option<Playlist> {
+    let owner = v.get("owner_id").and_then(number).filter(|n| *n != 0)?;
+    let id = v.get("id").or_else(|| v.get("playlist_id")).and_then(number).filter(|n| *n >= 0)?;
+    let title = v.get("title").and_then(Value::as_str)?.trim();
+    if title.is_empty() { return None; }
+    let cover = ["photo", "thumb", "cover"]
+        .iter()
+        .filter_map(|k| v.get(k))
+        .find_map(|p| p.as_object().and_then(cover_url).or_else(|| p.as_str().map(str::to_owned)))
+        .unwrap_or_default();
+    Some(Playlist {
+        owner, id, cover,
+        title: title.into(),
+        access_key: v.get("access_key").and_then(Value::as_str).unwrap_or("").into(),
+        author: v.get("author").and_then(Value::as_str).unwrap_or("").into(),
+        count: v.get("count").and_then(number).and_then(|n| u64::try_from(n).ok()),
+    })
+}
+
+fn library_get(
+    token: &str, method: &str, params: &[(&str, String)], deadline: Instant,
+) -> Result<Value, VkError> {
+    let left = deadline.saturating_duration_since(Instant::now()).as_secs();
+    if left == 0 { return Err(VkError("VK не успел вернуть медиатеку.".into())); }
+    api_get_with(token, method, params, |url| crate::curl::get_text_limited(url, left))
+}
+
+fn read_library_pages<T>(
+    mut fetch: impl FnMut(usize, usize) -> Result<Value, VkError>,
+    mut decode: impl FnMut(&Value) -> Option<T>,
+) -> Result<LibraryPage<T>, VkError> {
+    let mut offset = 0;
+    let mut entries = Vec::new();
+    loop {
+        let count = LIBRARY_PAGE_SIZE.min(LIBRARY_MAX_ITEMS - offset);
+        let response = fetch(offset, count)?;
+        let rows = response.get("items").and_then(Value::as_array).or_else(|| response.as_array())
+            .ok_or_else(|| VkError("VK вернул неизвестный формат списка.".into()))?;
+        let visible = rows.len().min(count);
+        entries.extend(rows.iter().take(visible).filter_map(&mut decode));
+        offset += visible;
+        let total = response.get("count").and_then(number).and_then(|n| usize::try_from(n).ok());
+        let more = visible != 0 && (rows.len() > count || total.map_or(visible == count, |n| offset < n));
+        if !more || offset == LIBRARY_MAX_ITEMS {
+            return Ok(LibraryPage { entries, partial: more });
+        }
+    }
+}
+
+pub(crate) fn saved_playlists(token: &str) -> Result<LibraryPage<Playlist>, VkError> {
+    let deadline = Instant::now() + LIBRARY_BUDGET;
+    let user = library_get(token, "users.get", &[], deadline)?
+        .as_array().and_then(|v| v.first()).and_then(|v| v.get("id")).and_then(number)
+        .filter(|n| *n > 0).ok_or_else(|| VkError("VK не вернул ID текущего пользователя.".into()))?;
+    let mut seen = HashSet::new();
+    read_library_pages(
+        |offset, count| library_get(token, "audio.getPlaylists", &[
+            ("owner_id", user.to_string()), ("offset", offset.to_string()), ("count", count.to_string()),
+        ], deadline),
+        |row| playlist_from(row).filter(|p| seen.insert(p.key())),
+    )
+}
+
+fn playlist_track(v: &Value) -> Option<Track> {
+    track_from(v).map(with_catalog_id)
+}
+
+pub(crate) fn with_catalog_id(mut t: Track) -> Track {
+    if t.owner_id != 0 && t.audio_id > 0 {
+        // Числовые ID аудио могут совпадать у разных владельцев.
+        t.id = format!("vktrack:{}:{}", t.owner_id, t.audio_id);
+    }
+    t
+}
+
+pub(crate) fn playlist_tracks(token: &str, p: &Playlist) -> Result<LibraryPage<Track>, VkError> {
+    let deadline = Instant::now() + LIBRARY_BUDGET;
+    read_library_pages(|offset, count| {
+        let mut args = p.item_args();
+        args.push(("offset", offset.to_string()));
+        args.push(("count", count.to_string()));
+        library_get(token, "audio.get", &args, deadline)
+    }, playlist_track)
+}
+
+pub(crate) fn saved_audio(token: &str) -> Result<LibraryPage<Track>, VkError> {
+    let deadline = Instant::now() + LIBRARY_BUDGET;
+    let mut seen = HashSet::new();
+    read_library_pages(
+        |offset, count| library_get(token, "audio.get", &[
+            ("offset", offset.to_string()), ("count", count.to_string()),
+        ], deadline),
+        |row| {
+            let mut track = playlist_track(row)?;
+            track.liked = true;
+            seen.insert(track.id.clone()).then_some(track)
+        },
+    )
+}
+
 /// Понравившиеся треки текущего пользователя («Мои аудиозаписи»).
 /// `audio.get` без `owner_id` возвращает треки авторизованного пользователя —
 /// это те, что добавлены в «Мою музыку» через `audio.add` (т.е. лайкнутые).
@@ -357,20 +523,7 @@ fn track_from(v: &Value) -> Option<Track> {
     } else {
         format!("{}|{}", artist, title)
     };
-    // Обложка трека: VK отдаёт её в альбоме (`album.thumb.photo_...`) либо в
-    // списке `track_covers`. Забираем наибольшую доступную версию.
-    let cover = v
-        .get("album")
-        .and_then(|a| a.get("thumb"))
-        .and_then(Value::as_object)
-        .or_else(|| {
-            v.get("track_covers")
-                .and_then(Value::as_array)
-                .and_then(|c| c.first())
-                .and_then(Value::as_object)
-        })
-        .and_then(cover_url)
-        .unwrap_or_default();
+    let (cover, ring_cover) = track_covers(v);
     Some(Track {
         id,
         title,
@@ -378,6 +531,7 @@ fn track_from(v: &Value) -> Option<Track> {
         url,
         duration: v.get("duration").and_then(Value::as_u64).unwrap_or(0),
         cover,
+        ring_cover,
         owner_id,
         audio_id,
         genre: v.get("genre_id").and_then(Value::as_i64).unwrap_or(0),
@@ -469,21 +623,47 @@ pub fn set_like(token: &str, track: &Track, liked: bool) -> Result<bool, VkError
 }
 
 /// Выбрать наибольший из вариантов обложки `photo_<размер>` (чем больше ключ, тем больше фото).
+fn photos(thumb: &Map<String, Value>) -> impl Iterator<Item = (u64, &str)> {
+    thumb.iter().filter_map(|(key, value)| {
+        let size = key.strip_prefix("photo_")?.parse::<u64>().ok()?;
+        let url = value.as_str()?;
+        (size > 0 && !url.trim().is_empty()).then_some((size, url))
+    })
+}
+
 fn cover_url(thumb: &Map<String, Value>) -> Option<String> {
-    let mut best: Option<(u64, String)> = None;
-    for (k, val) in thumb {
-        if let Some(size) = k
-            .strip_prefix("photo_")
-            .and_then(|s| s.parse::<u64>().ok())
-        {
-            if let Some(url) = val.as_str() {
-                if best.as_ref().map(|(s, _)| size > *s).unwrap_or(true) {
-                    best = Some((size, url.to_string()));
-                }
-            }
-        }
-    }
-    best.map(|(_, url)| url)
+    photos(thumb).max_by_key(|&(size, _)| size).map(|(_, url)| url.to_owned())
+}
+
+// Параметр размера может отличаться от имени поля. Подписанный URL не меняем.
+fn photo_size(field_size: u64, url: &str) -> u64 {
+    url.split_once('?')
+        .and_then(|(_, query)| query.split('#').next())
+        .and_then(|query| query.split('&').find_map(|part| part.strip_prefix("size=")))
+        .and_then(|size| size.split_once('x'))
+        .and_then(|(w, h)| Some(w.parse::<u64>().ok()?.max(h.parse::<u64>().ok()?)))
+        .filter(|&size| size > 0)
+        .unwrap_or(field_size)
+}
+
+pub(crate) fn track_covers(v: &Value) -> (String, String) {
+    let album = v.get("album").and_then(|a| a.get("thumb")).and_then(Value::as_object);
+    let extra = v.get("track_covers").and_then(Value::as_array)
+        .into_iter().flatten().filter_map(Value::as_object);
+    // Используем только URL, который увидит веб-плеер: даже соседние
+    // photo_* могут указывать на разные кадры/оформление. Если точный
+    // оригинал крупный, загрузчик уменьшит его в памяти.
+    let Some((size, cover)) = album.into_iter().chain(extra)
+        .find_map(|thumb| photos(thumb).max_by_key(|&(size, _)| size))
+    else {
+        return (String::new(), String::new());
+    };
+    let ring = if photo_size(size, cover) <= 1024 {
+        cover.to_owned()
+    } else {
+        String::new()
+    };
+    (cover.to_owned(), ring)
 }
 
 /// Отформатированный список треков для голосового ответа.
@@ -616,4 +796,89 @@ pub fn token_from(settings: &Map<String, Value>) -> Option<String> {
         .and_then(Value::as_str)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+}
+#[cfg(test)]
+mod library_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn track_art_uses_the_same_original_even_if_a_smaller_url_exists() {
+        let original = "https://cdn.example/full.jpg?size=1184x1184&sign=full";
+        let small = "https://cdn.example/small.jpg?size=600x580&sign=small";
+        let track = json!({"album":{"thumb":{
+            "photo_1184":original,"photo_600":original,"photo_720":small,
+            "photo_1000":"https://cdn.example/almost.jpg?size=1000x1000",
+            "photo_800":""
+        }}});
+        assert_eq!(track_covers(&track), (original.into(), String::new()));
+        assert_eq!(track_covers(&json!({"album":{"thumb":{"photo_1200":original}}})),
+            (original.into(), String::new()));
+    }
+
+    #[test]
+    fn ring_does_not_use_a_different_artwork_if_original_needs_resize() {
+        let album = "https://cdn.example/album.jpg?size=1200x1200";
+        let alternate = "https://cdn.example/different.jpg?size=600x600";
+        let track = json!({
+            "album":{"thumb":{"photo_1200":album}},
+            "track_covers":[{"photo_600":alternate}]
+        });
+        assert_eq!(track_covers(&track), (album.into(), String::new()));
+    }
+
+    #[test]
+    fn track_covers_are_still_used_when_album_art_is_missing() {
+        let original = "https://cdn.example/full.jpg?size=1200x1200";
+        let small = "https://cdn.example/small.jpg?size=600x600";
+        assert_eq!(track_covers(&json!({
+            "album":{"thumb":{"photo_600":""}},
+            "track_covers":[{"photo_600":small}, {"photo_1200":original}]
+        })), (small.into(), small.into()));
+    }
+
+    #[test]
+    fn playlist_identity_and_private_key_are_separate() {
+        let p = playlist_from(&json!({
+            "owner_id":-123,"id":"45","title":"Альбом","count":12,"access_key":"private",
+            "photo":{"photo_300":"https://cdn.example.com/art.jpg"}
+        })).unwrap();
+        assert_eq!(p.key(), "vkpl:-123:45");
+        assert_eq!(p.count, Some(12));
+        assert_eq!(p.cover, "https://cdn.example.com/art.jpg");
+        assert_eq!(p.item_args(), vec![
+            ("owner_id", "-123".into()), ("playlist_id", "45".into()), ("access_key", "private".into())
+        ]);
+    }
+
+    #[test]
+    fn library_paginates_short_pages_using_the_server_count() {
+        let mut offsets = Vec::new();
+        let p = read_library_pages(|offset, _| {
+            offsets.push(offset);
+            Ok(match offset {
+                0 => json!({"count":4,"items":[1,2]}),
+                2 => json!({"count":4,"items":[3,4]}),
+                _ => panic!("unexpected offset"),
+            })
+        }, Value::as_u64).unwrap();
+        assert_eq!(p.entries, [1,2,3,4]);
+        assert_eq!(offsets, [0,2]);
+        assert!(!p.partial);
+    }
+
+    #[test]
+    fn library_does_not_confuse_empty_with_unrecognized_response() {
+        let empty = read_library_pages(|_, _| Ok(json!({"count":0,"items":[]})), Value::as_u64).unwrap();
+        assert!(empty.entries.is_empty() && !empty.partial);
+        assert!(read_library_pages(|_, _| Ok(json!({"unexpected":[] })), Value::as_u64).is_err());
+    }
+
+    #[test]
+    fn same_audio_id_for_different_owners_does_not_collide() {
+        let track = |owner| playlist_track(&json!({
+            "owner_id":owner,"id":5,"title":"Title","url":"https://cdn.example.com/track.mp3"
+        })).unwrap();
+        assert_ne!(track(-1).id, track(1).id);
+    }
 }

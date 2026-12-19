@@ -1,149 +1,138 @@
-//! Пауза музыки на время разговора Джарвиса: чтение журнала ядра, классификация меток
-//! и пауза/возобновление плеера. Модель — talk.rs плагина Spotify (строка лога без времени).
-
-use crate::player::Player;
-use std::io::{Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+//! Пауза VK по структурированным событиям ядра, а не по тексту журнала.
+use crate::player::{Player, TalkPause};
+use serde_json::Value;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
-/// Если конца разговора не видно дольше этого — считать разговор оконченным.
-const FAILSAFE: Duration = Duration::from_secs(180);
-const POLL_EVERY: Duration = Duration::from_millis(150);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Mark {
-    Start,
-    End,
-    EndAfterAnswer,
+#[derive(Default)]
+pub(crate) struct DialogPause {
+    dialog: Option<Dialog>,
 }
 
-/// Сообщение строки лога без префикса времени `ГГГГ/ММ/ДД ЧЧ:ММ:СС `.
-fn message(line: &str) -> &str {
-    let b = line.as_bytes();
-    let digits = [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18];
-    let ok = b.len() >= 20
-        && digits.iter().all(|&i| b[i].is_ascii_digit())
-        && b[4] == b'/'
-        && b[7] == b'/'
-        && b[10] == b' '
-        && b[13] == b':'
-        && b[16] == b':'
-        && b[19] == b' ';
-    if ok { &line[20..] } else { line }
+struct Dialog {
+    profile: String,
+    engine: String,
+    started_at: Option<i64>,
+    ticket: Option<TalkPause>,
 }
 
-/// Классифицировать строку лога в метку разговора (если это она).
-fn classify(line: &str) -> Option<Mark> {
-    let m = message(line);
-    if m.starts_with("Джарвис: активация") {
-        return Some(Mark::Start);
-    }
-    if (m.starts_with("разговор: тишина") && m.contains("окончен"))
-        || m.starts_with("Джарвис: разговор прерван")
-        || m.starts_with("разговор не открылся")
-        || m.starts_with("Джарвис: ложное срабатывание")
-        || m.starts_with("Джарвис: остановлен до начала разговора")
-    {
-        return Some(Mark::End);
-    }
-    if let Some(rest) = m.strip_prefix("Джарвис: «") {
-        let tail = rest.split_once('»')?.1;
-        if tail.starts_with(" — разговор закрыт") || tail.starts_with(" — стоп")
-        {
-            return Some(Mark::End);
+impl DialogPause {
+    pub(crate) fn on_event(&mut self, event: &Value, enabled: bool, player: &Arc<Player>) {
+        if event["type"] == "dialog.listening" {
+            player.set_dialog_active(true);
         }
-        if tail.starts_with(" → плагин") || tail.starts_with(" → Алисе") {
-            return Some(Mark::EndAfterAnswer);
-        }
-        return None;
-    }
-    None
-}
-
-/// Наблюдатель журнала: ставит паузу на время разговора и возобновляет после.
-pub struct TalkWatcher {
-    enabled: bool,
-    player: Arc<Player>,
-}
-
-impl TalkWatcher {
-    pub fn new(enabled: bool, player: Arc<Player>) -> TalkWatcher {
-        TalkWatcher { enabled, player }
+        self.handle(
+            event,
+            enabled,
+            || player.pause_for_talk(),
+            |ticket| match player.resume_after_talk(ticket) {
+                Ok(true) => eprintln!("vkpymusic: автостарт: dialog.ended; поколение={}", ticket.generation),
+                Ok(false) => {}
+                Err(e) => eprintln!("vkpymusic: автостарт после dialog.ended не удался: {e}"),
+            },
+        );
+        player.set_dialog_active(self.dialog.is_some());
     }
 
-    /// Запустить фоновый опрос журнала.
-    pub fn spawn(self) {
-        if !self.enabled {
-            return;
-        }
-        let player = self.player;
-        std::thread::Builder::new()
-            .name("vk-talk".into())
-            .stack_size(128 * 1024)
-            .spawn(move || {
-                let Some(log) = find_log() else {
-                    return; // журнала нет — пауза на разговор недоступна
-                };
-                let mut pos = file_len(&log);
-                let mut paused_by_us = false;
-                let mut last_start: Option<Instant> = None;
-                loop {
-                    std::thread::sleep(POLL_EVERY);
-                    if let Ok(mut f) = std::fs::File::open(&log) {
-                        let size = f.metadata().map(|m| m.len()).unwrap_or(0);
-                        if size < pos {
-                            pos = 0; // файл пересоздан
-                        }
-                        if size > pos {
-                            let _ = f.seek(SeekFrom::Start(pos));
-                            let mut buf = String::new();
-                            let _ = f.read_to_string(&mut buf);
-                            pos = size;
-                            for line in buf.lines() {
-                                match classify(line) {
-                                    Some(Mark::Start) => {
-                                        last_start = Some(Instant::now());
-                                        if !paused_by_us && player.pause_if_playing() {
-                                            paused_by_us = true;
-                                        }
-                                    }
-                                    Some(Mark::End | Mark::EndAfterAnswer) => {
-                                        last_start = None;
-                                        if paused_by_us {
-                                            player.resume_if_paused();
-                                            paused_by_us = false;
-                                        }
-                                    }
-                                    None => {}
-                                }
-                            }
-                        }
-                        // Страховка: разговор завис дольше лимита.
-                        if let Some(ts) = last_start {
-                            if ts.elapsed() > FAILSAFE {
-                                last_start = None;
-                                if paused_by_us {
-                                    player.resume_if_paused();
-                                    paused_by_us = false;
-                                }
-                            }
-                        }
-                    }
+    fn handle(
+        &mut self,
+        event: &Value,
+        enabled: bool,
+        pause: impl FnOnce() -> Option<TalkPause>,
+        resume: impl FnOnce(TalkPause),
+    ) {
+        let profile = event["profile"].as_str().unwrap_or("");
+        let engine = event["engine"].as_str().unwrap_or("");
+        let ts = event["ts"].as_i64();
+        let same_scope = |d: &Dialog| d.profile == profile && d.engine == engine;
+        let older = |d: &Dialog| matches!((ts, d.started_at), (Some(ts), Some(start)) if ts < start);
+
+        match event["type"].as_str() {
+            Some("dialog.listening") => {
+                // На одной сессии ядро повторяет listening после реплики и при перебивании.
+                // Не переоткрываем автоматическую паузу после ручного Play/Pause.
+                let continuation = matches!(
+                    event["source"].as_str(),
+                    None | Some("ready" | "after_reply" | "interrupt" | "resume")
+                );
+                if self.dialog.as_ref().is_some_and(|d| older(d) || (same_scope(d) && continuation)) {
+                    return;
                 }
-            })
-            .expect("поток журнала");
+                let previous_ticket = self.dialog.take().and_then(|d| d.ticket);
+                let ticket = if enabled { pause() } else { previous_ticket };
+                if ticket.is_some() && ticket != previous_ticket {
+                    let t = ticket.unwrap();
+                    eprintln!("vkpymusic: автопауза: dialog.listening; прежний pid={}; поколение={}", t.pid, t.generation);
+                }
+                self.dialog = Some(Dialog {
+                    profile: profile.to_owned(),
+                    engine: engine.to_owned(),
+                    started_at: ts,
+                    ticket,
+                });
+            }
+            Some("dialog.ended") => {
+                if self.dialog.as_ref().is_some_and(|d| same_scope(d) && !older(d))
+                    && let Some(ticket) = self.dialog.take().and_then(|d| d.ticket)
+                {
+                    resume(ticket);
+                }
+            }
+            // speaking_end бывает между репликами, пока сессия всё ещё активна.
+            _ => {}
+        }
     }
 }
 
-fn find_log() -> Option<PathBuf> {
-    let candidates = [
-        PathBuf::from("/tmp/jarvisd/jarvisd.log"),
-        PathBuf::from("/data/opt/jarvisd/jarvisd.log"),
-    ];
-    candidates.into_iter().find(|p| p.exists())
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::cell::Cell;
 
-fn file_len(p: &Path) -> u64 {
-    std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)
+    fn event(kind: &str, profile: &str, ts: i64, source: &str) -> Value {
+        json!({"type":kind, "profile":profile, "engine":"gpt", "ts":ts, "source":source})
+    }
+
+    #[test]
+    fn only_a_matching_dialog_end_resumes_and_only_once() {
+        let mut controller = DialogPause::default();
+        let starts = Cell::new(0);
+        let ends = Cell::new(0);
+        let mut dispatch = |kind, profile, ts, source| controller.handle(
+            &event(kind, profile, ts, source),
+            true,
+            || { starts.set(starts.get() + 1); Some(TalkPause::fixture()) },
+            |t| { assert_eq!(t, TalkPause::fixture()); ends.set(ends.get() + 1); },
+        );
+        dispatch("dialog.listening", "p1", 10, "двойное касание");
+        dispatch("dialog.speaking_end", "p1", 11, "");
+        dispatch("dialog.listening", "p1", 12, "after_reply");
+        dispatch("dialog.ended", "p2", 13, "");
+        dispatch("dialog.ended", "p1", 9, "");
+        assert_eq!((starts.get(), ends.get()), (1, 0));
+        dispatch("dialog.ended", "p1", 14, "");
+        dispatch("dialog.ended", "p1", 15, "");
+        assert_eq!((starts.get(), ends.get()), (1, 1));
+    }
+
+    #[test]
+    fn manual_pause_is_not_owned_by_the_dialog() {
+        let mut c = DialogPause::default();
+        c.handle(&event("dialog.listening","p1",10,"кнопка"), true, || None, |_| panic!());
+        c.handle(&event("dialog.listening","p1",11,"after_reply"), true, || panic!(), |_| panic!());
+        c.handle(&event("dialog.ended","p1",12,""), true, || panic!(), |_| panic!());
+        assert!(c.dialog.is_none());
+    }
+
+    #[test]
+    fn disabling_autopause_mid_dialog_does_not_resume_early() {
+        let mut c = DialogPause::default();
+        c.handle(&event("dialog.listening","p1",10,"кнопка"), true, || Some(TalkPause::fixture()), |_| panic!());
+        c.handle(&event("dialog.speaking_end","p1",11,""), false, || panic!(), |_| panic!());
+        let resumed = Cell::new(false);
+        c.handle(&event("dialog.ended","p1",12,""), false, || panic!(), |_| resumed.set(true));
+        assert!(resumed.get());
+        c.handle(&event("dialog.listening","p1",13,"кнопка"), false, || panic!(), |_| panic!());
+        c.handle(&event("dialog.ended","p1",14,""), false, || panic!(), |_| panic!());
+    }
 }
