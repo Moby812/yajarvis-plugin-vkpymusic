@@ -4,6 +4,10 @@
 
 **[YaJarvis](https://github.com/newfpv/YaJarvis)** plugin (`kind: "rust"`, `api: 1`) that can **search for and play VK music right on the speaker**. It is a Rust package (a standalone binary), so unlike a Lua plugin it can download and decode audio itself and output sound through ALSA (`aplay`) — the same way the YaJarvis core does.
 
+## Version 1.4.2
+
+Play similar tracks starts a radio queue based on the current VK recording. The first recommendation starts playing and replaces the previous queue only after VK returns playable results. Further pages use the same seed until VK runs out of new tracks. Next and voice skips still advance the current queue.
+
 ## Version 1.4.1
 
 Previous steps back through up to 12 tracks and puts the current track at the front of the queue. The player makes up to three attempts to fetch and decode each HLS segment. If all attempts fail, playback pauses with the queue intact. Resume to retry or skip to the next track.

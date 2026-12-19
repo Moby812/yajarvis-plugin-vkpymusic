@@ -529,6 +529,56 @@ fn is_internal_error(e: &VkError) -> bool {
     e.0.contains("ошибка 10") || e.0.contains("error 10")
 }
 
+/// Радио всегда привязано к исходной записи VK, даже после смены трека.
+pub(crate) struct TrackRadio {
+    target: String,
+    seen: HashSet<String>,
+}
+
+impl TrackRadio {
+    pub(crate) fn new(track: &Track) -> Result<Self, String> {
+        if track.owner_id == 0 || track.audio_id <= 0 {
+            return Err("Для этой записи нет идентификатора VK.".into());
+        }
+        let target = format!("{}_{}", track.owner_id, track.audio_id);
+        Ok(Self { seen: HashSet::from([target.clone()]), target })
+    }
+
+    pub(crate) fn page(&mut self, token: &str, offset: u32) -> Result<(Vec<Track>, u32), String> {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        self.page_with(offset, |params| {
+            api_post_before(token, "audio.getRecommendations", params, Some(deadline))
+                .map_err(|e| format!("Не удалось получить похожие треки: {e}"))
+        })
+    }
+
+    fn page_with(
+        &mut self, mut offset: u32,
+        mut fetch: impl FnMut(&[(&str, String)]) -> Result<Value, String>,
+    ) -> Result<(Vec<Track>, u32), String> {
+        // Не зацикливаемся, если VK игнорирует offset или возвращает только дубли.
+        for _ in 0..3 {
+            let response = fetch(&[
+                ("target_audio", self.target.clone()),
+                ("offset", offset.to_string()),
+                ("count", MIX_BATCH.to_string()),
+                ("shuffle", "0".into()),
+            ])?;
+            let rows = response.as_array().or_else(|| response["items"].as_array())
+                .ok_or("VK вернул неожиданный формат рекомендаций.")?;
+            if rows.is_empty() { break; }
+            // Смещение считается по ответу VK до фильтрации дублей и недоступных записей.
+            offset = offset.saturating_add(rows.len() as u32);
+            let tracks: Vec<_> = tracks_from(&response).into_iter()
+                .filter(|t| t.owner_id != 0 && t.audio_id > 0 && self.seen.insert(t.id.clone()))
+                .collect();
+            if !tracks.is_empty() { return Ok((tracks, offset)); }
+            if response["count"].as_u64().is_some_and(|n| n <= u64::from(offset)) { break; }
+        }
+        Ok((Vec::new(), offset))
+    }
+}
+
 /// Персональные рекомендации пользователя (`audio.getRecommendations`).
 ///
 /// Резервный источник для добора очереди микса: отдаёт по 25 треков за запрос
@@ -809,6 +859,48 @@ fn normalize(s: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn track_radio_uses_original_vk_ids_and_raw_page_offsets() {
+        let mut seed = fake_track("vktrack:-12:8");
+        seed.owner_id = -12;
+        seed.audio_id = 8;
+        let mut radio = TrackRadio::new(&seed).unwrap();
+        let row = |id| json!({"owner_id":-12,"id":id,"title":"Song","url":"https://cdn/song.mp3"});
+        let (first, offset) = radio.page_with(0, |params| {
+            assert!(params.contains(&("target_audio", "-12_8".into())));
+            assert!(params.contains(&("offset", "0".into())));
+            Ok(json!({"items":[row(8), row(9), row(9), {"id":10}]}))
+        }).unwrap();
+        assert_eq!(offset, 4);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].id, "-12_9");
+        let (second, offset) = radio.page_with(offset, |params| {
+            assert!(params.contains(&("target_audio", "-12_8".into())));
+            assert!(params.contains(&("offset", "4".into())));
+            Ok(json!([row(9),row(11)]))
+        }).unwrap();
+        assert_eq!(offset, 6);
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].id, "-12_11");
+    }
+
+    #[test]
+    fn track_radio_stops_on_repeated_pages_and_propagates_errors() {
+        let mut seed = fake_track("1_1");
+        let mut radio = TrackRadio::new(&seed).unwrap();
+        let mut calls = 0;
+        let (tracks, _) = radio.page_with(0, |_| {
+            calls += 1;
+            Ok(json!([{"owner_id":1,"id":1,"title":"Seed","url":"https://cdn/seed"}]))
+        }).unwrap();
+        assert!(tracks.is_empty());
+        assert_eq!(calls, 3);
+        assert!(radio.page_with(0, |_| Err("offline".into())).is_err());
+        assert!(radio.page_with(0, |_| Ok(json!({"items":[]}))).unwrap().0.is_empty());
+        seed.audio_id = 0;
+        assert!(TrackRadio::new(&seed).is_err());
+    }
 
     #[test]
     fn resolves_mix_cards_in_block_order() {

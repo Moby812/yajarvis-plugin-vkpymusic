@@ -481,7 +481,7 @@ fn snapshot(player: &Player, cache: &LibraryCache) -> Value {
         "next": next,
         "history": history,
         "queue": queue_len,
-        "can_next": queue_len > 0,
+        "can_next": player.can_next(),
         "can_prev": player.can_previous(),
         "can_like": true,
         "liked": ids.contains(n.id.as_str()),
@@ -795,6 +795,29 @@ fn handle_music(
         "stop" => {
             player.stop_and_clear();
             Ok(json!({"value": true, "state": remote(player)}))
+        }
+        // Только кнопка «Играть похожие» передаёт play=true. Голосовое
+        // «Дальше» и жесты тоже используют related, но передают expected.
+        "related" if args["play"] == true => {
+            let seed = player.current_track().filter(|_| player.status().playing)
+                .ok_or("Сначала включите трек VK.")?;
+            let mut radio = mix::TrackRadio::new(&seed)?;
+            let msg = ensure_token(creds, token, data_dir);
+            if !msg.is_empty() { return Err(msg); }
+            let tk = current_token(token, data_dir);
+            let (page, offset) = radio.page(&tk, 0)?;
+            let mut tracks = page.into_iter();
+            let first = tracks.next().ok_or("VK не нашёл похожих треков.")?;
+            let source = crate::player::Refill {
+                append: offset,
+                load: Box::new(move |offset| {
+                    radio.page(&tk, offset).map(|(tracks, next)| (tracks, Some(next)))
+                }),
+            };
+            if !player.start_radio(&seed.id, first.clone(), tracks.collect(), source) {
+                return Err("Трек уже сменился. Запустите подборку ещё раз.".into());
+            }
+            Ok(json!({"value":track_to_json(&first), "state":remote(player)}))
         }
         "prev" | "next" | "related" => {
             // `next` — кнопка веб-панели; `related` — голосовая команда
@@ -1332,6 +1355,8 @@ mod tests {
             url: String::new(), cover: String::new(), ring_cover: String::new(),
             owner_id: 1, audio_id: 3, genre: 0, liked: false,
         }));
+        assert!(call("related", json!({"play":true})).unwrap_err().contains("Сначала"));
+        assert_eq!(player.queue_len(), 3);
         assert_eq!(autoplay_request("Продолжить очередь", &player).0, "next");
         let view = call("snapshot", Value::Null).unwrap();
         assert_eq!(view["value"]["source"], "vkpymusic");
@@ -1350,6 +1375,7 @@ mod tests {
         call("next", Value::Null).unwrap();
         assert_eq!(call("prev", Value::Null).unwrap()["value"]["ID"], "a");
         assert_eq!(player.queue_preview(1)[0].id, "b");
+        assert_eq!(call("related", json!({"expected":""})).unwrap()["value"]["ID"], "b");
         player.stop_and_clear();
     }
 

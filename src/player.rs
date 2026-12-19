@@ -55,7 +55,7 @@ pub struct Refill {
     /// Возвращает треки и, опционально, номер следующей порции. Второе значение
     /// нужно, когда загрузчик сам делает несколько запросов (добор): без него
     /// плеер продолжил бы с `append + 1` и пропустил уже забранные порции.
-    pub load: Box<dyn Fn(u32) -> Result<(Vec<Track>, Option<u32>), String> + Send>,
+    pub load: Box<dyn FnMut(u32) -> Result<(Vec<Track>, Option<u32>), String> + Send>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -425,6 +425,25 @@ impl Player {
         self.play_at(first, 0.0);
     }
 
+    /// Пока VK подбирал треки, плеер мог перейти к другой записи или остановиться.
+    pub(crate) fn start_radio(
+        self: &Arc<Self>, seed: &str, first: Track, rest: Vec<Track>, source: Refill,
+    ) -> bool {
+        let mut refill = self.refill.lock().unwrap();
+        let mut gate = self.aplay_gate.lock().unwrap();
+        let now = self.status();
+        if !now.playing || now.id != seed { return false; }
+        *refill = Some(source);
+        *self.queue.lock().unwrap() = rest.into();
+        self.play_at_locked(first, 0.0, &mut gate);
+        true
+    }
+
+    pub(crate) fn can_next(&self) -> bool {
+        self.queue_len() > 0 || self.refilling.load(Ordering::SeqCst)
+            || self.refill.try_lock().is_ok_and(|r| r.is_some())
+    }
+
     /// Отключить бесконечную подкачку (обычная очередь, стоп).
     pub fn clear_refill(&self) {
         *self.refill.lock().unwrap() = None;
@@ -447,18 +466,14 @@ impl Player {
         if self.refilling.swap(true, Ordering::SeqCst) {
             return false;
         }
-        // Загрузчик — `Fn`, поэтому его можно вызвать прямо под замком: это
-        // исключает гонку с `clear_refill()` (источник не исчезнет посреди
-        // сетевого запроса). Замок держится только на время одной порции.
-        let (append, loaded) = {
-            let guard = self.refill.lock().unwrap();
-            let Some(r) = guard.as_ref() else {
-                self.refilling.store(false, Ordering::SeqCst);
-                return false;
-            };
-            (r.append, (r.load)(r.append))
+        // Обновление очереди и смещения относится к тому же источнику, что и запрос.
+        let mut guard = self.refill.lock().unwrap();
+        let Some(r) = guard.as_mut() else {
+            self.refilling.store(false, Ordering::SeqCst);
+            return false;
         };
-
+        let append = r.append;
+        let loaded = (r.load)(append);
         let (loaded, next_append) = match loaded {
             Ok(v) => v,
             Err(e) => {
@@ -470,7 +485,8 @@ impl Player {
 
         if loaded.is_empty() {
             // Поток исчерпан — дальше не просим.
-            self.clear_refill();
+            *guard = None;
+            self.refilling.store(false, Ordering::SeqCst);
             return false;
         }
 
@@ -487,9 +503,7 @@ impl Player {
         }
         // Загрузчик мог сходить за несколько порций (добор) — тогда он вернул
         // актуальный номер следующей. Иначе продолжаем со следующей.
-        if let Some(r) = self.refill.lock().unwrap().as_mut() {
-            r.append = next_append.unwrap_or(append + 1);
-        }
+        r.append = next_append.unwrap_or(append + 1);
         self.refilling.store(false, Ordering::SeqCst);
         self.queue_len() > 0
     }
@@ -1492,6 +1506,33 @@ mod tests {
 
     /// Подкачка живёт, пока очередь не опустеет, и переживает смену трека:
     /// `play_at` вызывает `stop()`, который не должен сбрасывать источник.
+    #[test]
+    fn radio_replaces_queue_only_for_matching_track_and_refills() {
+        let p = Player::new();
+        set_test_track(&p);
+        p.enqueue_tracks([track("old")]);
+        let source = || Refill {
+            append: 7,
+            load: Box::new(|offset| match offset {
+                7 => Ok((vec![track("more")], Some(13))),
+                13 => Ok((vec![], None)),
+                _ => panic!("unexpected offset"),
+            }),
+        };
+        assert!(!p.start_radio("stale", track("radio"), vec![], source()));
+        assert_eq!(p.queue_preview(1)[0].id, "old");
+        assert!(p.start_radio("current", track("radio"), vec![], source()));
+        assert_eq!(p.current_track().unwrap().id, "radio");
+        assert_eq!(p.queue_len(), 0);
+        assert!(p.can_next());
+        assert!(p.next());
+        assert_eq!(p.current_track().unwrap().id, "more");
+        assert!(!p.next());
+        assert!(!p.can_next());
+        p.stop_and_clear();
+        assert!(!p.start_radio("more", track("radio"), vec![], source()));
+    }
+
     #[test]
     fn previous_walks_history_and_restores_forward_queue() {
         let p = Player::new();
