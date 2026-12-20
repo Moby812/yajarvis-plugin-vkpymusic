@@ -231,14 +231,7 @@ fn run_curl(
     run_curl_inner(imp, extra, custom_headers, url, seconds, false)
 }
 
-fn run_curl_inner(
-    imp: &Path,
-    extra: &[&str],
-    custom_headers: bool,
-    url: &str,
-    seconds: u64,
-    require_complete: bool,
-) -> Result<Vec<u8>, String> {
+fn curl_command(imp: &Path, extra: &[&str], custom_headers: bool, seconds: u64, encoding: &str) -> std::process::Command {
     let exe = resolve_exe(imp);
     let mut cmd = std::process::Command::new(&exe);
     cmd.arg("--silent")
@@ -249,7 +242,7 @@ fn run_curl_inner(
         .arg("--insecure")
         .arg("--location")
         .arg("--max-time")
-        .arg(seconds.max(1).to_string())
+        .arg(seconds.to_string())
         // TLS/HTTP2-отпечаток Chrome 110 (как в обёртке curl_chrome110)
         .arg("--ciphers")
         .arg("TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-RSA-AES128-SHA:ECDHE-RSA-AES256-SHA:AES128-GCM-SHA256:AES256-GCM-SHA384:AES128-SHA:AES256-SHA")
@@ -281,7 +274,7 @@ fn run_curl_inner(
             .arg("-H")
             .arg("Accept-Language: ru-RU,ru;q=0.9")
             .arg("-H")
-            .arg("Accept-Encoding: gzip, deflate, br")
+            .arg(format!("Accept-Encoding: {encoding}"))
             .arg("-H")
             .arg("Connection: keep-alive");
     }
@@ -290,6 +283,18 @@ fn run_curl_inner(
         cmd.arg(a);
     }
 
+    cmd
+}
+
+fn run_curl_inner(
+    imp: &Path,
+    extra: &[&str],
+    custom_headers: bool,
+    url: &str,
+    seconds: u64,
+    require_complete: bool,
+) -> Result<Vec<u8>, String> {
+    let mut cmd = curl_command(imp, extra, custom_headers, seconds.max(1), "gzip, deflate, br");
     let output = cmd
         // Собираем тело в stdout отдельно от диагностики (--fail выключен,
         // чтобы читать JSON даже при ошибках статуса).
@@ -304,27 +309,95 @@ fn run_curl_inner(
         return checked_segment_response(output);
     }
 
-    // Если тело пустое — выводим диагностику: код возврата и stderr (иначе
-    // непонятно, что вернул curl).
+    // Для диагностики пустого ответа достаточно кода завершения.
     if output.stdout.is_empty() {
         let code = output
             .status
             .code()
             .map(|c| c.to_string())
             .unwrap_or_else(|| "?".into());
-        if url.contains("access_token=") || url.contains("access_key=") {
-            // URL и stderr запроса к VK не должны утечь в диагностику.
-            eprintln!("vkpymusic: curl пустой ответ VK (exit {code})");
-        } else {
-            let err = String::from_utf8_lossy(&output.stderr);
-            eprintln!(
-                "vkpymusic: curl пустой ответ (exit {code}), url={url}\nstderr: {}",
-                err.trim()
-            );
-        }
+        // Подписанный адрес CDN и параметры авторизации могут попасть и в stderr.
+        eprintln!("vkpymusic: curl вернул пустой ответ (exit {code})");
     }
 
     Ok(output.stdout)
+}
+
+/// Потоковый вывод curl для предзагрузки и MP3. Отмена завершает только
+/// дочерний процесс этого запроса, без ожидания сетевого таймаута.
+pub(crate) struct Media<'a> {
+    child: std::process::Child,
+    cancelled: &'a dyn Fn() -> bool,
+    done: bool,
+}
+
+impl<'a> Media<'a> {
+    pub(crate) fn open(url: &str, offset: usize, cancelled: &'a dyn Fn() -> bool) -> std::io::Result<Self> {
+        use std::{io::Error, process::Stdio};
+        if cancelled() { return Err(Error::other("загрузка отменена")); }
+        let imp = std::env::current_dir()?.join("../curl-impersonate");
+        ensure_executable(&imp).map_err(Error::other)?;
+        // Потребитель читает MP3 в темпе воспроизведения. Ограничиваем ожидание
+        // очередного блока, а не время жизни соединения целиком.
+        let mut cmd = curl_command(&imp, &["--fail", "--connect-timeout", "4"], false, 0, "identity");
+        if offset != 0 {
+            cmd.args(["--include", "--range", &format!("{offset}-")]);
+        }
+        let child = cmd.args(["--output", "-", "--url", url])
+            .stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+        Ok(Self { child, cancelled, done: false })
+    }
+}
+
+impl std::io::Read for Media<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use std::io::{Error, ErrorKind};
+        if self.done || buf.is_empty() { return Ok(0); }
+        let out = self.child.stdout.as_mut().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let mut fd = libc::pollfd { fd: out.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            let start = std::time::Instant::now();
+            loop {
+                if (self.cancelled)() { return Err(Error::other("загрузка отменена")); }
+                if start.elapsed().as_secs() >= 10 { return Err(ErrorKind::TimedOut.into()); }
+                // SAFETY: fd доступен для записи и живёт до возврата poll.
+                match unsafe { libc::poll(&mut fd, 1, 80) } {
+                    0 => continue,
+                    -1 => {
+                        let e = Error::last_os_error();
+                        if e.kind() != ErrorKind::Interrupted { return Err(e); }
+                    }
+                    _ => break,
+                }
+            }
+        }
+        let n = out.read(buf)?;
+        if n == 0 {
+            self.done = true;
+            if !self.child.wait()?.success() { return Err(Error::other("неполная загрузка аудио")); }
+        }
+        Ok(n)
+    }
+}
+
+impl Drop for Media<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+pub(crate) fn media_bytes(url: &str, limit: usize, cancelled: &dyn Fn() -> bool) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    Media::open(url, 0, cancelled).and_then(|stream| stream.take(limit as u64 + 1).read_to_end(&mut bytes))
+        .map_err(|e| e.to_string())?;
+    if bytes.is_empty() || bytes.len() > limit { return Err("недопустимый размер ответа CDN".into()); }
+    Ok(bytes)
 }
 
 fn checked_segment_response(output: std::process::Output) -> Result<Vec<u8>, String> {

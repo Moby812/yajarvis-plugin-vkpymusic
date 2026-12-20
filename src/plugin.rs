@@ -47,14 +47,14 @@ impl LibraryCache {
 
     fn track_origin(&self, id: &str) -> Option<(&str, bool, &Track)> {
         self.opened.iter().find_map(|(key, at, page)| {
-            page.entries.iter().find(|t| t.id == id)
+            page.entries.iter().find(|t| t.matches_id(id))
                 .map(|t| (key.as_str(), at.elapsed() < LIBRARY_CACHE_TTL, t))
         })
     }
 
     fn search_track(&self, id: &str) -> Option<Track> {
         self.search_tracks.iter()
-            .find(|(at, t)| t.id == id && at.elapsed() < SEARCH_TRACK_TTL)
+            .find(|(at, t)| t.matches_id(id) && at.elapsed() < SEARCH_TRACK_TTL)
             .map(|(_, t)| t.clone())
     }
 
@@ -71,11 +71,11 @@ impl LibraryCache {
         if let Some((at, _)) = &mut self.liked {
             *at = at.checked_sub(LIBRARY_CACHE_TTL).unwrap_or(*at);
         }
-        for (_, track) in self.search_tracks.iter_mut().filter(|(_, t)| t.id == id) {
+        for (_, track) in self.search_tracks.iter_mut().filter(|(_, t)| t.matches_id(id)) {
             track.liked = liked;
         }
         for (_, _, page) in &mut self.opened {
-            for t in page.entries.iter_mut().filter(|t| t.id == id) {
+            for t in page.entries.iter_mut().filter(|t| t.matches_id(id)) {
                 t.liked = liked;
             }
         }
@@ -101,6 +101,7 @@ pub struct VkPlugin {
     data_dir: PathBuf,
     token: Arc<Mutex<String>>,
     creds: Arc<Mutex<Creds>>,
+    configured_token: Mutex<Option<String>>,
     autoplay: Mutex<String>,
     talk_enabled: AtomicBool,
     dialog_pause: Mutex<DialogPause>,
@@ -112,13 +113,26 @@ pub struct VkPlugin {
 
 impl VkPlugin {
     pub fn new(settings: &Map<String, Value>) -> VkPlugin {
+        Self::with_data_dir(settings, auth::data_dir())
+    }
+
+    fn with_data_dir(settings: &Map<String, Value>, data_dir: PathBuf) -> VkPlugin {
+        let configured_token = vk::token_from(settings);
+        let creds = Creds::from_settings(settings);
+        let token = if let Some(t) = &configured_token {
+            auth::forget_token(&data_dir);
+            t.clone()
+        } else {
+            auth::load_token(&data_dir, &creds.login).unwrap_or_default()
+        };
         let player = Player::new();
-        player.set_cache_max(cache_max_from(settings));
+        player.set_preload(preload_from(settings));
         VkPlugin {
             player,
-            data_dir: auth::data_dir(),
-            token: Arc::new(Mutex::new(resolve_initial_token(settings))),
-            creds: Arc::new(Mutex::new(Creds::from_settings(settings))),
+            data_dir,
+            token: Arc::new(Mutex::new(token)),
+            configured_token: Mutex::new(configured_token),
+            creds: Arc::new(Mutex::new(creds)),
             library: Arc::new(Mutex::new(LibraryCache::default())),
             dialog_pause: Mutex::new(DialogPause::default()),
             autoplay: Mutex::new(autoplay_from(settings)),
@@ -133,25 +147,34 @@ impl VkPlugin {
     }
 
     fn settings_changed(&self, settings: &Map<String, Value>) {
-        *self.token.lock().unwrap() = resolve_initial_token(settings);
-        *self.creds.lock().unwrap() = Creds::from_settings(settings);
+        let next = Creds::from_settings(settings);
+        let explicit = vk::token_from(settings);
+        let mut creds = self.creds.lock().unwrap();
+        let mut configured = self.configured_token.lock().unwrap();
+        if *configured != explicit || creds.login != next.login || creds.password != next.password {
+            self.player.reset_account();
+            *self.library.lock().unwrap() = LibraryCache::default();
+            *self.dialog_pause.lock().unwrap() = DialogPause::default();
+            self.player.set_dialog_active(false);
+            auth::forget_token(&self.data_dir);
+            *self.token.lock().unwrap() = explicit.clone().unwrap_or_default();
+            *configured = explicit;
+        }
+        *creds = next;
         let on = settings
             .get("pause_on_talk")
             .and_then(Value::as_bool)
             .unwrap_or(true);
         *self.autoplay.lock().unwrap() = autoplay_from(settings);
         self.talk_enabled.store(on, Ordering::SeqCst);
-        self.player.set_cache_max(cache_max_from(settings));
+        self.player.set_preload(preload_from(settings));
         self.mix_queue.store(mix_queue_from(settings), Ordering::SeqCst);
     }
 }
 
-/// Прочитать лимит кеша декодированных треков из настроек (по умолчанию 1).
-fn cache_max_from(settings: &Map<String, Value>) -> usize {
-    match settings.get("cache_tracks").and_then(Value::as_u64) {
-        Some(n) => n.min(20) as usize,
-        None => 1,
-    }
+fn preload_from(settings: &Map<String, Value>) -> usize {
+    settings.get("preload_tracks").and_then(Value::as_u64)
+        .unwrap_or(1).min(crate::preload::MAX_AHEAD as u64) as usize
 }
 
 /// Сколько треков «Моего микса» набирать в очередь (настройка `mix_queue`).
@@ -165,14 +188,6 @@ fn mix_queue_from(settings: &Map<String, Value>) -> usize {
         Some(n) => (n as usize).clamp(1, 50),
         None => mix::MIX_QUEUE_TARGET,
     }
-}
-
-/// Начальный токен: настройки → сохранённый в файле.
-fn resolve_initial_token(settings: &Map<String, Value>) -> String {
-    if let Some(t) = vk::token_from(settings) {
-        return t;
-    }
-    auth::load_token(&auth::data_dir()).unwrap_or_default()
 }
 
 fn tools() -> Vec<Value> {
@@ -298,7 +313,7 @@ impl Plugin for VkPlugin {
                             if !msg.is_empty() {
                                 return Ok(json!(msg));
                             }
-                            let t = current_token(&token, &data_dir);
+                            let t = current_token(&token);
                             match play_mix(&player, &t, mix_queue) {
                                 Ok((found, track)) => Ok(json!(format!(
                                     "Включил {}: {} - {}.",
@@ -312,7 +327,7 @@ impl Plugin for VkPlugin {
                             if !msg.is_empty() {
                                 return Ok(json!(msg));
                             }
-                            let t = current_token(&token, &data_dir);
+                            let t = current_token(&token);
                             match vk::check_token(&t) {
                                 Ok(name) => {
                                     Ok(json!(format!("Токен действителен. Профиль: {}", name)))
@@ -342,7 +357,7 @@ impl Plugin for VkPlugin {
                                 if !msg.is_empty() {
                                     msg
                                 } else {
-                                    let t = current_token(&token, &data_dir);
+                                    let t = current_token(&token);
                                     match vk::search(&t, q, 5) {
                                         Ok(tracks) => vk::format_tracks(&tracks, 5),
                                         Err(e) => e.to_string(),
@@ -400,7 +415,7 @@ impl Plugin for VkPlugin {
     }
 
     fn stop(&self) {
-        self.player.stop();
+        self.player.stop_and_clear();
     }
 }
 
@@ -453,6 +468,7 @@ fn snapshot(player: &Player, cache: &LibraryCache) -> Value {
         .map(|t| track_to_json(&t))
         .collect();
     let queue_len = player.queue_len();
+    let (pos, loading) = player.progress();
     // Недавно проигранные треки («недавно играло») — с обложками.
     let history: Vec<Value> = player
         .recent_tracks(12)
@@ -474,9 +490,9 @@ fn snapshot(player: &Player, cache: &LibraryCache) -> Value {
         "source_name": "ВКонтакте",
         "playing": n.playing,
         "paused": n.paused,
-        "loading": false,
+        "loading": loading,
         "track": snapshot_track(&n),
-        "pos": player.pos(),
+        "pos": pos,
         "dur": n.duration as f64,
         "next": next,
         "history": history,
@@ -509,9 +525,7 @@ fn sync_liked(player: &Arc<Player>, token: &str, library: &Mutex<LibraryCache>) 
         let mut cache = library.lock().unwrap();
         cache.for_token(token);
         cache.remember_like(&track.id, liked);
-        if player.status().id == track.id && liked != player.status().liked {
-            player.set_liked(liked);
-        }
+        player.set_liked(&track.id, liked);
     }
 }
 
@@ -669,7 +683,7 @@ fn known_catalog_track(cache: &Mutex<LibraryCache>, token: &str, id: &str) -> Re
         let mut c = cache.lock().unwrap();
         c.for_token(token);
         let liked_origin = c.liked.as_ref().and_then(|(at, page)| {
-            page.entries.iter().find(|t| t.id == id).map(|t| (at.elapsed() < LIBRARY_CACHE_TTL, t))
+            page.entries.iter().find(|t| t.matches_id(id)).map(|t| (at.elapsed() < LIBRARY_CACHE_TTL, t))
         });
         if let Some((true, track)) = liked_origin {
             return Ok(Some(track.clone()));
@@ -677,7 +691,7 @@ fn known_catalog_track(cache: &Mutex<LibraryCache>, token: &str, id: &str) -> Re
         if let Some(track) = c.search_track(id) { return Ok(Some(track)); }
         if let Some((at, _, page)) = &c.mix_preview
             && at.elapsed() < LIBRARY_CACHE_TTL
-            && let Some(track) = page.entries.iter().find(|t| t.id == id)
+            && let Some(track) = page.entries.iter().find(|t| t.matches_id(id))
         {
             return Ok(Some(track.clone()));
         }
@@ -689,16 +703,38 @@ fn known_catalog_track(cache: &Mutex<LibraryCache>, token: &str, id: &str) -> Re
         }
     };
     if key == LIKED_SECTION {
-        return Ok(read_liked(cache, token, true)?.entries.into_iter().find(|t| t.id == id));
+        return Ok(read_liked(cache, token, true)?.entries.into_iter().find(|t| t.matches_id(id)));
     }
     let playlist = find_playlist(cache, token, &key, "")?;
-    Ok(read_playlist(cache, token, &playlist, true)?.entries.into_iter().find(|t| t.id == id))
+    Ok(read_playlist(cache, token, &playlist, true)?.entries.into_iter().find(|t| t.matches_id(id)))
 }
 
 fn cached_playback_track(player: &Player, id: &str) -> Option<Track> {
-    player.current_track().filter(|t| t.id == id)
-        .or_else(|| player.queue_preview(player.queue_len()).into_iter().find(|t| t.id == id))
-        .or_else(|| player.recent_tracks(12).into_iter().find(|t| t.id == id))
+    player.current_track().filter(|t| t.matches_id(id))
+        .or_else(|| player.queue_preview(player.queue_len()).into_iter().find(|t| t.matches_id(id)))
+        .or_else(|| player.recent_tracks(12).into_iter().find(|t| t.matches_id(id)))
+}
+
+/// Старые числовые ID неоднозначны, если сохранены записи разных владельцев.
+fn resolve_track_id(player: &Player, library: &Mutex<LibraryCache>, raw: &Value) -> Result<String, String> {
+    let id = match raw {
+        Value::String(s) => s.trim().to_owned(),
+        Value::Number(n) => n.to_string(),
+        Value::Null => return Ok(String::new()),
+        _ => return Err("Неверный ID трека.".into()),
+    };
+    let Ok(audio) = id.parse::<i64>() else { return Ok(id) };
+    let mut ids = player.legacy_ids(audio);
+    let cache = library.lock().unwrap();
+    let tracks = cache.search_tracks.iter().filter(|(at, _)| at.elapsed() < SEARCH_TRACK_TTL).map(|(_, t)| t)
+        .chain(cache.liked.iter().flat_map(|(_, page)| &page.entries))
+        .chain(cache.opened.iter().flat_map(|(_, _, page)| &page.entries))
+        .chain(cache.mix_preview.iter().flat_map(|(_, _, page)| &page.entries));
+    ids.extend(tracks.filter(|t| t.audio_id == audio).map(|t| t.id.clone()));
+    if ids.windows(2).any(|pair| pair[0] != pair[1]) {
+        return Err("У нескольких записей одинаковый номер. Выберите трек заново.".into());
+    }
+    Ok(ids.pop().unwrap_or(id))
 }
 
 /// Обработать RPC-запрос "music" от ядра (контракт provides: ["music"]).
@@ -722,7 +758,7 @@ fn handle_music(
             if !msg.is_empty() {
                 return Err(msg);
             }
-            let t = current_token(token, data_dir);
+            let t = current_token(token);
             // Алгоритм: сначала ищем по жанру (если запрос — известный жанр
             // вроде «джаз», «рок-н-ролл»), а если жанр не дал результатов —
             // проваливаемся в обычный поиск по группе/названию ниже.
@@ -801,10 +837,14 @@ fn handle_music(
         "related" if args["play"] == true => {
             let seed = player.current_track().filter(|_| player.status().playing)
                 .ok_or("Сначала включите трек VK.")?;
+            let expected = resolve_track_id(player, library, &args["expected"])?;
+            if !expected.is_empty() && !seed.matches_id(&expected) {
+                return Err("Трек уже сменился.".into());
+            }
             let mut radio = mix::TrackRadio::new(&seed)?;
             let msg = ensure_token(creds, token, data_dir);
             if !msg.is_empty() { return Err(msg); }
-            let tk = current_token(token, data_dir);
+            let tk = current_token(token);
             let (page, offset) = radio.page(&tk, 0)?;
             let mut tracks = page.into_iter();
             let first = tracks.next().ok_or("VK не нашёл похожих треков.")?;
@@ -820,28 +860,20 @@ fn handle_music(
             Ok(json!({"value":track_to_json(&first), "state":remote(player)}))
         }
         "prev" | "next" | "related" => {
-            // `next` — кнопка веб-панели; `related` — голосовая команда
-            // «следующий»/«дальше»/«переключи», которую ядро шлёт как op `related`
-            // (music.rs). Обе — переключение на следующий трек очереди.
-            let changed = if op == "prev" { player.previous() } else { player.next() };
-            if changed {
-                // Для `related` ядро строит ответ через format_related_reply,
-                // читая `title` трека из value, поэтому отдаём сам трек.
-                let track = player.current_track();
-                match track {
-                    Some(t) => Ok(json!({
-                        "value": track_to_json(&t),
-                        "state": remote(player),
-                    })),
-                    None => Ok(json!({"value": true, "state": remote(player)})),
-                }
+            // В старых ядрах голосовая команда «Дальше» приходит как related.
+            let track = if op == "prev" {
+                if !player.previous() { return Err("Нет предыдущего трека.".into()); }
+                player.current_track()
             } else {
-                Err(if op == "prev" { "Нет предыдущего трека." } else { "Очередь пуста." }.into())
-            }
+                let expected = resolve_track_id(player, library, &args["expected"])?;
+                player.next_command(&expected)?
+            };
+            let value = track.as_ref().map(track_to_json).unwrap_or(Value::Bool(true));
+            Ok(json!({"value":value, "state":remote(player)}))
         }
         "state" => Ok(json!({"state": remote(player)})),
         "snapshot" | "suggest" => {
-            let t = current_token(token, data_dir);
+            let t = current_token(token);
             let mut cache = library.lock().unwrap();
             cache.for_token(&t);
             if op == "snapshot" {
@@ -879,9 +911,9 @@ fn handle_music(
             if !applied { return Err("Очередь изменилась. Обновите список.".into()); }
             Ok(json!({"value":true, "state":remote(player)}))
         }
-        "search" => search_player(library, &current_token(token, data_dir), args, vk::search_for_player),
+        "search" => search_player(library, &current_token(token), args, vk::search_for_player),
         "library" => {
-            let t = current_token(token, data_dir);
+            let t = current_token(token);
             if t.is_empty() { return Err(NO_TOKEN.into()); }
             let page = library_listing(library, &t, args["refresh"] == true)?;
             // «Мне нравится» и «Мой микс» уже открываются из бокового меню.
@@ -907,7 +939,7 @@ fn handle_music(
         "playlist_items" => {
             let key = args["id"].as_str().unwrap_or("").trim();
             if key.is_empty() { return Err("Не указан ID плейлиста VK.".into()); }
-            let t = current_token(token, data_dir);
+            let t = current_token(token);
             if t.is_empty() { return Err(NO_TOKEN.into()); }
             let refresh = args["refresh"] == true;
             let (playlist, page) = if key == LIKED_SECTION {
@@ -946,8 +978,9 @@ fn handle_music(
             if !msg.is_empty() {
                 return Err(msg);
             }
-            let t = current_token(token, data_dir);
-            let id = args["id"].as_str().unwrap_or("").trim();
+            let t = current_token(token);
+            let key = resolve_track_id(player, library, &args["id"])?;
+            let id = key.as_str();
             let track = if id.is_empty() {
                 player.current_track().ok_or_else(|| "Сейчас ничего не играет.".to_string())?
             } else {
@@ -958,9 +991,7 @@ fn handle_music(
                 }
             };
             let new_liked = vk::set_like(&t, &track, liked).map_err(|e| e.to_string())?;
-            if player.current_track().is_some_and(|cur| cur.id == track.id) {
-                player.set_liked(new_liked);
-            }
+            player.set_liked(&track.id, new_liked);
             let mut cache = library.lock().unwrap();
             cache.for_token(&t);
             cache.set_liked(&track.id, new_liked);
@@ -981,7 +1012,7 @@ fn handle_music(
             if !msg.is_empty() {
                 return Err(msg);
             }
-            let t = current_token(token, data_dir);
+            let t = current_token(token);
             let mut tracks = vk::liked_music(&t, 200).map_err(|e| e.to_string())?;
             if tracks.is_empty() {
                 return Err("В понравившихся пока нет треков.".into());
@@ -1021,33 +1052,25 @@ fn handle_music(
             // Клик по треку в списке «Очередь»/«Недавно играло»: ядро шлёт
             // {"id": <ID>, "title": ..., "author": ...}. Ищем трек в плеере
             // (current/queue/recent) и ставим его играть.
-            let id = args.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+            let id = resolve_track_id(player, library, &args["id"])?;
             if id.is_empty() {
                 return Err("Не указан id трека.".into());
             }
-            // После `unqueue` трек уже изъят из очереди — проверяем и его.
-            let track = match player.take_removed(&id).or_else(|| player.take_by_id(&id)) {
-                Some(track) => Some(track),
-                None => known_catalog_track(library, &current_token(token, data_dir), &id)?,
+            // Старая панель вызывает unqueue → play_id. Для перехода внутри
+            // плеера сохраняем оставшуюся очередь и источник рекомендаций.
+            let msg = ensure_token(creds, token, data_dir);
+            if !msg.is_empty() { return Err(msg); }
+            let t = current_token(token);
+            let track = if let Some(track) = player.play_known(&id) {
+                track
+            } else {
+                let track = known_catalog_track(library, &t, &id)?
+                    .ok_or("Трек не найден.")?;
+                player.play(track.clone());
+                track
             };
-            match track {
-                Some(track) => {
-                    player.play(track.clone());
-                    if current_token(token, data_dir).is_empty() {
-                        let msg = ensure_token(creds, token, data_dir);
-                        if !msg.is_empty() {
-                            return Err(msg);
-                        }
-                    }
-                    let t = current_token(token, data_dir);
-                    sync_liked(player, &t, library);
-                    Ok(json!({
-                        "value": track_to_json(&track),
-                        "state": remote(player),
-                    }))
-                }
-                None => Err("Трек не найден.".into()),
-            }
+            sync_liked(player, &t, library);
+            Ok(json!({"value":track_to_json(&track), "state":remote(player)}))
         }
         "unqueue" => {
             // Убрать трек из очереди по индексу (UI «Очередь» → «Убрать» / клик).
@@ -1070,7 +1093,7 @@ fn handle_music(
             if key.is_empty() && name.is_empty() { return Err("Не указан плейлист VK.".into()); }
             let msg = ensure_token(creds, token, data_dir);
             if !msg.is_empty() { return Err(msg); }
-            let t = current_token(token, data_dir);
+            let t = current_token(token);
             if targets_mix(key, name) {
                 if key == MIX_SECTION && args["queue"] == true {
                     return Err("Мой микс — бесконечный поток. Запусти его кнопкой воспроизведения.".into());
@@ -1113,9 +1136,11 @@ fn handle_music(
             }))
         }
         "enqueue" => {
-            let id = ["id", "query"].iter().filter_map(|k| args[*k].as_str())
-                .map(str::trim).find(|s| !s.is_empty()).ok_or("Не указан трек VK.")?;
-            let t = current_token(token, data_dir);
+            let mut key = resolve_track_id(player, library, &args["id"])?;
+            if key.is_empty() { key = resolve_track_id(player, library, &args["query"])?; }
+            if key.is_empty() { return Err("Не указан трек VK.".into()); }
+            let id = key.as_str();
+            let t = current_token(token);
             let track = match cached_playback_track(player, id) {
                 Some(track) => track,
                 None => known_catalog_track(library, &t, id)?
@@ -1135,7 +1160,6 @@ fn track_to_json(t: &Track) -> Value {
         "ID": t.id,
         "Title": t.title,
         "Author": t.artist,
-        "Url": t.url,
         "cover": t.cover,
         "Art": t.cover,
         "art": t.cover,
@@ -1233,13 +1257,9 @@ fn format_status(n: &Now) -> String {
     }
 }
 
-/// Текущий токен: из памяти или из файла.
-fn current_token(token: &Arc<Mutex<String>>, data_dir: &std::path::Path) -> String {
-    let mem = token.lock().unwrap().clone();
-    if !mem.is_empty() {
-        return mem;
-    }
-    auth::load_token(data_dir).unwrap_or_default()
+/// Диск читаем только при старте с проверкой владельца.
+fn current_token(token: &Arc<Mutex<String>>) -> String {
+    token.lock().unwrap().clone()
 }
 
 /// Если токена нет — попытка автовхода по логину/паролю. Возвращает непустое сообщение
@@ -1249,7 +1269,7 @@ fn ensure_token(
     token: &Arc<Mutex<String>>,
     data_dir: &std::path::Path,
 ) -> String {
-    if !current_token(token, data_dir).is_empty() {
+    if !current_token(token).is_empty() {
         return String::new();
     }
     let c = creds.lock().unwrap().clone();
@@ -1259,7 +1279,7 @@ fn ensure_token(
     match auth::request_token(&c) {
         Ok(tok) => {
             *token.lock().unwrap() = tok.clone();
-            auth::save_token(data_dir, &tok);
+            auth::save_token(data_dir, &c.login, &tok);
             String::new()
         }
         // VK запросил подтверждение (2FA/OTP). Если код уже задан в конфиге
@@ -1268,7 +1288,7 @@ fn ensure_token(
             match auth::submit_code(&c, &c.otp_code) {
                 Ok(tok) => {
                     *token.lock().unwrap() = tok.clone();
-                    auth::save_token(data_dir, &tok);
+                    auth::save_token(data_dir, &c.login, &tok);
                     String::new()
                 }
                 Err(AuthErr::CodeRequested(m)) => m,
@@ -1291,7 +1311,7 @@ fn submit_code(
     match auth::submit_code(&c, code) {
         Ok(tok) => {
             *token.lock().unwrap() = tok.clone();
-            auth::save_token(data_dir, &tok);
+            auth::save_token(data_dir, &c.login, &tok);
             Ok("Токен получен и сохранён.".to_string())
         }
         Err(e) => Err(e),
@@ -1305,6 +1325,82 @@ mod tests {
 
     fn settings(v: Value) -> Map<String, Value> {
         v.as_object().cloned().unwrap_or_default()
+    }
+
+    fn sample_track(owner: i64) -> Track {
+        Track {
+            id: vk::track_id(owner, 42, "A", "B"), owner_id: owner, audio_id: 42,
+            artist: "A".into(), title: "B".into(), duration: 10, genre: 0, liked: false,
+            cover: String::new(), ring_cover: String::new(),
+            url: "https://cdn.invalid/track.m3u8?key=private".into(),
+        }
+    }
+
+    #[test]
+    fn legacy_token_migrates_and_settings_do_not_cross_accounts() {
+        let dir = std::env::temp_dir().join(format!("vk-test-{}-{}",
+            std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("vk_token.txt"), "fake-A").unwrap();
+        let a = settings(json!({"login":"first","password":"demo"}));
+        let p = VkPlugin::with_data_dir(&a, dir.clone());
+        assert_eq!(current_token(&p.token), "fake-A");
+        assert_eq!(auth::load_token(&dir, "first").as_deref(), Some("fake-A"));
+        p.player.play_stream(sample_track(1), vec![sample_track(2)], |_| Ok(vec![]));
+        p.library.lock().unwrap().remember_like("test", true);
+        p.settings_changed(&settings(json!({"login":"first","password":"demo","otp_code":"1234","mix_queue":10})));
+        assert_eq!(current_token(&p.token), "fake-A");
+        assert_eq!(p.player.queue_len(), 1);
+        p.settings_changed(&settings(json!({"login":"second","password":"demo"})));
+        assert!(current_token(&p.token).is_empty());
+        assert!(auth::load_token(&dir, "first").is_none());
+        assert!(p.player.recent_tracks(12).is_empty());
+        assert_eq!(p.player.queue_len(), 0);
+        assert!(!p.player.has_refill());
+        assert!(!p.player.can_previous());
+        assert!(p.library.lock().unwrap().known_likes.is_empty());
+        auth::save_token(&dir, "second", "fake-B");
+        let restart = VkPlugin::with_data_dir(&a, dir.clone());
+        assert!(current_token(&restart.token).is_empty());
+        restart.settings_changed(&settings(json!({"token":"fake-C"})));
+        assert_eq!(current_token(&restart.token), "fake-C");
+        restart.settings_changed(&settings(json!({})));
+        assert!(current_token(&restart.token).is_empty());
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_ids_are_accepted_but_ambiguous_numbers_are_rejected() {
+        let player = Player::new();
+        let cache = Mutex::new(LibraryCache::default());
+        let t = sample_track(-5);
+        assert!(t.matches_id("-5_42") && t.matches_id("42") && t.matches_id("vktrack:-5:42"));
+        assert!(!t.matches_id("5_42"));
+        player.enqueue_tracks([t]);
+        assert_eq!(resolve_track_id(&player, &cache, &json!(42)).unwrap(), "vktrack:-5:42");
+        player.enqueue_tracks([sample_track(5)]);
+        assert!(resolve_track_id(&player, &cache, &json!("42")).is_err());
+        assert!(player.move_queued(0, 1, "-5_42", "5_42"));
+        assert_eq!(player.queue_preview(1)[0].id, "vktrack:5:42");
+    }
+
+    #[test]
+    fn snapshot_and_transport_replies_hide_stream_urls_and_reject_stale_skips() {
+        let player = Player::new();
+        let token = Arc::new(Mutex::new("mock".into()));
+        let creds = Arc::new(Mutex::new(Creds::default()));
+        let cache = Mutex::new(LibraryCache::default());
+        let call = |op, args| handle_music(op, &args, &player, &token, &creds, std::path::Path::new(""), 20, &cache);
+        player.play_queue(sample_track(-1), vec![sample_track(2)]);
+        let view = call("snapshot", Value::Null).unwrap();
+        assert!(!view.to_string().contains("key=private"));
+        assert_eq!(view["value"]["history"][0]["ID"], "vktrack:-1:42");
+        assert!(call("related", json!({"expected":"2_42"})).is_err());
+        assert_eq!(player.queue_len(), 1);
+        let result = call("related", json!({"expected":"-1_42"})).unwrap();
+        assert!(!result.to_string().contains("key=private"));
+        assert_eq!(result["value"]["ID"], "vktrack:2:42");
+        player.stop_and_clear();
     }
 
     #[test]
@@ -1622,11 +1718,13 @@ mod tests {
         assert_eq!(mix_queue_from(&settings(json!({"mix_queue": 999}))), 50);
     }
 
-    /// Ограничение кеша треков осталось прежним (настройка над новой).
+    /// Старый размер кеша не задаёт число будущих треков.
     #[test]
-    fn cache_max_unchanged() {
-        assert_eq!(cache_max_from(&settings(json!({"cache_tracks": 5}))), 5);
-        assert_eq!(cache_max_from(&settings(json!({"cache_tracks": 99}))), 20);
-        assert_eq!(cache_max_from(&settings(json!({}))), 1);
+    fn preload_defaults_and_legacy_settings() {
+        assert_eq!(preload_from(&settings(json!({}))), 1);
+        assert_eq!(preload_from(&settings(json!({"cache_tracks": 10}))), 1);
+        assert_eq!(preload_from(&settings(json!({"preload_tracks": 0}))), 0);
+        assert_eq!(preload_from(&settings(json!({"preload_tracks": 2}))), 2);
+        assert_eq!(preload_from(&settings(json!({"preload_tracks": 99}))), 20);
     }
 }

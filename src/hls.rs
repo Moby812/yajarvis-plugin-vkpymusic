@@ -37,6 +37,10 @@ struct Segment {
 impl Segment {
     fn load(&self) -> Result<Vec<u8>, String> {
         let data = crate::curl::get_hls_segment(&self.url)?;
+        self.unpack(data)
+    }
+
+    fn unpack(&self, data: Vec<u8>) -> Result<Vec<u8>, String> {
         match &self.encryption {
             Some((key, iv)) => decrypt_segment(&data, key, iv),
             None => Ok(data),
@@ -52,11 +56,28 @@ pub struct HlsPlaylist {
 /// Разобрать плейлист и вернуть потоковый доступ к сегментам.
 pub fn parse_hls(playlist_url: &str, playlist: &[u8]) -> Result<HlsPlaylist, String> {
     Ok(HlsPlaylist {
-        inner: parse_playlist(playlist_url, playlist, 0)?,
+        inner: parse_playlist(playlist_url, playlist, 0, &crate::curl::get_bytes)?,
     })
 }
 
 impl HlsPlaylist {
+    pub(crate) fn prepare(url: &str, data: &[u8], cancel: &dyn Fn() -> bool) -> Result<Self, String> {
+        let fetch = |url: &str| crate::curl::media_bytes(url, 512 * 1024, cancel);
+        Ok(Self { inner: parse_playlist(url, data, 0, &fetch)? })
+    }
+
+    pub(crate) fn size(&self) -> usize {
+        self.inner.segments.iter().map(|s| s.url.capacity()).sum::<usize>()
+            + self.inner.segments.capacity() * std::mem::size_of::<Segment>()
+            + self.inner.starts.capacity() * std::mem::size_of::<f64>()
+    }
+
+    pub(crate) fn prepare_segment(&self, i: usize, cancel: &dyn Fn() -> bool) -> Result<(u8, Vec<u8>), String> {
+        let seg = &self.inner.segments[i];
+        let raw = crate::curl::media_bytes(&seg.url, 2 * 1024 * 1024, cancel)?;
+        demux_ts(&seg.unpack(raw)?)
+    }
+
     pub fn segment_count(&self) -> usize {
         self.inner.segments.len()
     }
@@ -74,7 +95,7 @@ impl HlsPlaylist {
     // Повторяем весь шаг до появления декодированного аудио.
     pub(crate) fn load_audio<T>(
         &self, i: usize, cancelled: &impl Fn() -> bool,
-        decode: impl Fn(u8, &[u8]) -> Result<T, String>, downloading: impl Fn(),
+        decode: impl Fn(u8, Vec<u8>) -> Result<T, String>, downloading: impl Fn(),
     ) -> Result<Option<T>, String> {
         let seg = self.inner.segments.get(i).ok_or("HLS: сегмент вне плейлиста")?;
         retry_segment(|| {
@@ -82,7 +103,7 @@ impl HlsPlaylist {
             let data = seg.load()?;
             if cancelled() { return Err("отменено".into()); }
             let (kind, audio) = demux_ts(&data)?;
-            decode(kind, &audio)
+            decode(kind, audio)
         }, cancelled, std::thread::sleep)
     }
 }
@@ -112,7 +133,7 @@ fn retry_segment<T>(
 
 /// Полностью загрузить HLS: вернуть (stream_type, сырые байты аудио).
 pub fn fetch_hls(playlist_url: &str, playlist: &[u8]) -> Result<(u8, Vec<u8>), String> {
-    let pl = parse_playlist(playlist_url, playlist, 0)?;
+    let pl = parse_playlist(playlist_url, playlist, 0, &crate::curl::get_bytes)?;
     let mut ts = Vec::new();
     for seg in &pl.segments {
         ts.extend_from_slice(&seg.load()?);
@@ -121,7 +142,7 @@ pub fn fetch_hls(playlist_url: &str, playlist: &[u8]) -> Result<(u8, Vec<u8>), S
 }
 
 /// Разобрать плейлист. Поддерживает master (EXT-X-STREAM-INF) и media (EXTINF).
-fn parse_playlist(url: &str, data: &[u8], depth: u32) -> Result<Playlist, String> {
+fn parse_playlist(url: &str, data: &[u8], depth: u32, fetch: &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Result<Playlist, String> {
     if depth > 4 {
         return Err("слишком глубокий HLS-плейлист".into());
     }
@@ -136,8 +157,8 @@ fn parse_playlist(url: &str, data: &[u8], depth: u32) -> Result<Playlist, String
                 continue;
             }
             let media_url = join_url(url, l);
-            let media = crate::curl::get_bytes(&media_url)?;
-            return parse_playlist(&media_url, &media, depth + 1);
+            let media = fetch(&media_url)?;
+            return parse_playlist(&media_url, &media, depth + 1, fetch);
         }
         return Err("в master-плейлисте нет вариантов".into());
     }
@@ -162,7 +183,7 @@ fn parse_playlist(url: &str, data: &[u8], depth: u32) -> Result<Playlist, String
                 .and_then(|d| d.trim().parse::<f64>().ok())
                 .filter(|&d| d.is_finite() && d > 0.0);
         } else if l.starts_with("#EXT-X-KEY:") {
-            key = parse_key(&base, l)?;
+            key = parse_key(&base, l, fetch)?;
         } else if let Some(seq) = l.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
             sequence = seq.trim().parse().map_err(|_| "HLS: неверный номер сегмента")?;
         } else if l.starts_with('#') {
@@ -194,13 +215,13 @@ fn seg_number_iv(seq: u64) -> [u8; 16] {
 }
 
 /// Разобрать тег EXT-X-KEY.
-fn parse_key(base: &str, tag: &str) -> Result<Option<([u8; 16], Option<[u8; 16]>)>, String> {
+fn parse_key(base: &str, tag: &str, fetch: &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Result<Option<([u8; 16], Option<[u8; 16]>)>, String> {
     let body = tag.trim_start_matches("#EXT-X-KEY:").trim();
     let method = attr(body, "METHOD").ok_or("HLS: не указан метод шифрования")?;
     if method.eq_ignore_ascii_case("NONE") { return Ok(None); }
     if !method.eq_ignore_ascii_case("AES-128") { return Err("HLS: неподдерживаемый метод шифрования".into()); }
     let uri = attr(body, "URI").ok_or("HLS: нет адреса ключа")?;
-    let key = crate::curl::get_bytes(&join_url(base, &uri))?
+    let key = fetch(&join_url(base, &uri))?
         .try_into().map_err(|_| "HLS: неверный размер ключа")?;
     let iv = attr(body, "IV").map(|v| parse_iv(&v).ok_or("HLS: неверный IV")).transpose()?;
     Ok(Some((key, iv)))

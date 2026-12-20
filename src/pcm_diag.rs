@@ -82,6 +82,7 @@ struct Progress {
     started: u64,
     completed: u64,
     bytes: u64,
+    buffered_until: Instant,
 }
 
 struct Sample {
@@ -109,7 +110,7 @@ impl Trace {
             retried,
             advanced: AtomicBool::new(false),
             progress: Mutex::new(Progress {
-                phase: "start", at: now, segment: None, started: 0, completed: 0, bytes: 0,
+                phase: "start", at: now, segment: None, started: 0, completed: 0, bytes: 0, buffered_until: now,
             }),
             samples: Mutex::new(VecDeque::with_capacity(HISTORY)),
         }
@@ -136,7 +137,22 @@ impl Trace {
         if let Some(n) = bytes {
             p.completed += 1;
             p.bytes += n as u64;
+            // После исчерпания буфера время загрузки следующего сегмента
+            // не должно прибавляться к позиции трека.
+            p.buffered_until = p.buffered_until.max(p.at) + Self::audio_time(n as u64);
         }
+    }
+
+    fn audio_time(bytes: u64) -> Duration {
+        Duration::from_secs_f64(bytes as f64 / (2 * crate::player::OUT_RATE) as f64)
+    }
+
+    pub(crate) fn position(&self) -> (f64, bool) {
+        let p = self.progress.lock().unwrap();
+        let buffered = p.buffered_until.saturating_duration_since(Instant::now());
+        let elapsed = Self::audio_time(p.bytes).saturating_sub(buffered);
+        (self.offset + elapsed.as_secs_f64(), p.bytes == 0 ||
+            (buffered.is_zero() && p.phase.starts_with("hls-")))
     }
 
     pub(crate) fn sample(&self, pid: u32) {
@@ -212,6 +228,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn position_counts_only_written_pcm_and_freezes_during_rebuffering() {
+        let trace = Trace::new(12.5, false);
+        trace.phase("hls-download", Some(1));
+        assert_eq!(trace.position(), (12.5, true));
+        trace.write_start();
+        trace.write_end(None);
+        assert_eq!(trace.position().0, 12.5);
+        trace.write_end(Some(crate::player::OUT_RATE * 2));
+        assert!((12.5..=13.5).contains(&trace.position().0));
+        trace.progress.lock().unwrap().buffered_until = Instant::now() - Duration::from_secs(4);
+        trace.phase("hls-download", Some(2));
+        assert_eq!(trace.position(), (13.5, true));
+        trace.write_end(Some(crate::player::OUT_RATE));
+        assert!((13.5..=14.0).contains(&trace.position().0));
+        trace.progress.lock().unwrap().buffered_until = Instant::now();
+        assert_eq!(trace.position().0, 14.0);
+    }
+
+    #[test]
     fn distinguishes_prepared_owned_pcm_from_foreign_or_missing() {
         let p = Pcm::parse("state: PREPARED\nowner_pid : 31750\nhw_ptr : 0\nappl_ptr : 0\n");
         assert_eq!(p.display(31750), "PREPARED:hw=0,app=0");
@@ -244,7 +279,7 @@ mod tests {
         let now = Instant::now();
         let p = Progress {
             phase: "pipe-write", at: now - Duration::from_secs(4), segment: Some(5),
-            started: 11, completed: 10, bytes: 81920,
+            started: 11, completed: 10, bytes: 81920, buffered_until: now,
         };
         let pcm = Pcm::parse("state: PREPARED\nowner_pid: 2541\nhw_ptr: 0\nappl_ptr: 0");
         let mut samples = (0..3).rev().map(|age| Sample {

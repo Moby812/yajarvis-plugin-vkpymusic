@@ -257,22 +257,51 @@ impl std::fmt::Display for AuthErr {
     }
 }
 
-/// Сохранить токен в файл рабочей папки плагина.
-pub fn save_token(dir: &Path, token: &str) {
-    let _ = std::fs::create_dir_all(dir);
-    let _ = std::fs::write(dir.join(TOKEN_FILE), token);
+/// Токен и его владелец обновляются одной заменой файла. Пароль и OTP не сохраняем.
+pub(crate) fn save_token(dir: &Path, login: &str, token: &str) {
+    use std::io::Write;
+    let save = || -> std::io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        let tmp = dir.join("vk_token.tmp");
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).truncate(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp)?;
+        let record = serde_json::json!({"login": login, "token": token});
+        file.write_all(record.to_string().as_bytes())?;
+        drop(file);
+        std::fs::rename(tmp, dir.join(TOKEN_FILE))
+    };
+    if save().is_err() { eprintln!("vkpymusic: не удалось сохранить авторизацию VK"); }
 }
 
-/// Прочитать ранее сохранённый токен.
-pub fn load_token(dir: &Path) -> Option<String> {
-    let p = dir.join(TOKEN_FILE);
-    if !p.exists() {
-        return None;
+pub(crate) fn forget_token(dir: &Path) {
+    if let Err(e) = std::fs::remove_file(dir.join(TOKEN_FILE))
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!("vkpymusic: не удалось удалить старую авторизацию VK");
     }
-    std::fs::read_to_string(p)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+}
+
+pub(crate) fn load_token(dir: &Path, login: &str) -> Option<String> {
+    let raw = std::fs::read_to_string(dir.join(TOKEN_FILE)).ok()?;
+    let raw = raw.trim();
+    if raw.is_empty() { return None; }
+    if raw.starts_with('{') {
+        let saved: Value = serde_json::from_str(raw).ok()?;
+        if saved["login"].as_str()? != login {
+            forget_token(dir);
+            return None;
+        }
+        return Some(saved["token"].as_str()?.to_owned());
+    }
+    // До 1.4.3 файл содержал только токен. Привязываем его при первом запуске.
+    save_token(dir, login, raw);
+    Some(raw.to_owned())
 }
 
 /// Рабочая папка плагина: текущая директория (ядро запускает процесс в data/).
