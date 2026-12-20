@@ -5,25 +5,19 @@
 //! Пауза закрывает aplay, возобновление запускает его с сохранённой позиции.
 
 use minimp3::{Decoder, Frame as Mp3Frame};
-use std::collections::{HashMap, VecDeque};
-use std::io::{self, Read, Write};
+use std::collections::VecDeque;
+use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStderr, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::pcm_diag::{self, Trace};
 use crate::vk::Track;
+use crate::preload::{Cache, Key, Ticket};
 
 /// Частота вывода (48 кГц, как у ядра OUT_RATE).
 pub(crate) const OUT_RATE: usize = 48000;
-const MAX_BODY: u64 = 50 * 1024 * 1024;
-
-/// Декодированное аудио трека: моно PCM s16 и его частота дискретизации.
-struct Decoded {
-    pcm: Vec<i16>,
-    sample_rate: usize,
-}
 
 /// Состояние плеера, видимое из обработчика запросов.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -111,9 +105,7 @@ pub struct Player {
     /// сбрасывает состояние только если поколение актуально — иначе старый поток
     /// обнулил бы состояние нового трека.
     generation: AtomicU32,
-    /// Кеш декодированного аудио по id трека: повторные play/seek не качают и
-    /// не декодируют трек заново — убирает паузу при перемотке.
-    cache: Mutex<HashMap<String, Arc<Decoded>>>,
+    cache: Arc<Cache>,
     /// Очередь следующих треков (для «включи артиста» — популярные треки).
     /// Пустая — одиночное воспроизведение.
     queue: Mutex<VecDeque<Track>>,
@@ -124,10 +116,6 @@ pub struct Player {
     /// «Очереди» сначала шлёт `unqueue`, потом `play_id` — сохранённый здесь
     /// трек позволяет `play_id` найти и проиграть его после удаления.
     removed: Mutex<Option<Track>>,
-    /// Максимум декодированных треков в кеше (0 — кеш отключён). По умолчанию
-    /// 1 — храним только текущий трек, чтобы не забивать память колонки
-    /// (есть колонки с ~10 МБ свободной памяти). Настраивается в settings.
-    cache_max: AtomicUsize,
     /// Бесконечный источник треков (микс). `None` — обычная конечная очередь.
     refill: Mutex<Option<Arc<Mutex<Refill>>>>,
 }
@@ -148,11 +136,10 @@ impl Player {
             paused: AtomicBool::new(false),
             paused_pos: Mutex::new(0.0),
             generation: AtomicU32::new(0),
-            cache: Mutex::new(HashMap::new()),
+            cache: Cache::new(),
             queue: Mutex::new(VecDeque::new()),
             recent: Mutex::new(VecDeque::new()),
             removed: Mutex::new(None),
-            cache_max: AtomicUsize::new(1),
             refill: Mutex::new(None),
         })
     }
@@ -178,25 +165,9 @@ impl Player {
         if now.id == id { now.liked = liked; }
     }
 
-    /// Задать максимальное число декодированных треков в кеше (0 — кеш отключён).
-    pub fn set_cache_max(&self, n: usize) {
-        let max = n.max(0);
-        self.cache_max.store(max, Ordering::SeqCst);
-        // Если лимит уменьшили — подчищаем кеш до нужного размера.
-        if max == 0 {
-            self.cache.lock().unwrap().clear();
-        } else {
-            let mut cache = self.cache.lock().unwrap();
-            let mut extra: Vec<String> = cache.keys().cloned().collect();
-            extra.sort();
-            while cache.len() > max {
-                if let Some(k) = extra.pop() {
-                    cache.remove(&k);
-                } else {
-                    break;
-                }
-            }
-        }
+    pub fn set_preload(&self, n: usize) {
+        self.cache.set_count(n);
+        self.cache.queue(&self.queue.lock().unwrap());
     }
 
     /// Сыграть трек в фоне. Останавливает предыдущий. Возвращается сразу.
@@ -259,6 +230,8 @@ impl Player {
     fn spawn_track(
         self: &Arc<Self>, track: Track, generation: u32, offset: f64, resuming: bool, retried: bool,
     ) -> io::Result<()> {
+        self.cache.activate(&track, generation);
+        self.cache.queue(&self.queue.lock().unwrap());
         let me = Arc::clone(self);
         let trace = Arc::new(Trace::new(offset, retried));
         let worker_trace = Arc::clone(&trace);
@@ -271,6 +244,7 @@ impl Player {
                     let _gate = me.aplay_gate.lock().unwrap();
                     if me.generation.load(Ordering::SeqCst) == generation {
                         eprintln!("{}", worker_trace.summary(generation, me.aplay_pid.load(Ordering::SeqCst)));
+                        me.cache.discard_current(generation);
                         me.set_failed_locked(retry_at.unwrap_or(offset), resuming || retry_at.is_some());
                         eprintln!("vkpymusic: воспроизведение: {e}");
                     }
@@ -334,6 +308,7 @@ impl Player {
     }
 
     fn set_failed_locked(&self, offset: f64, can_retry: bool) {
+        self.cache.cancel(false);
         self.pcm_trace.lock().unwrap().take();
         *self.paused_pos.lock().unwrap() = offset;
         self.paused.store(can_retry, Ordering::SeqCst);
@@ -478,6 +453,7 @@ impl Player {
                 queue.push_back(t);
             }
         }
+        self.cache.queue(&queue);
         !queue.is_empty()
     }
 
@@ -575,7 +551,9 @@ impl Player {
 
     /// Очистить очередь (при остановке/смене воспроизведения).
     pub fn clear_queue(&self) {
-        self.queue.lock().unwrap().clear();
+        let mut q = self.queue.lock().unwrap();
+        q.clear();
+        self.cache.queue(&q);
     }
 
     /// Удалить трек из очереди по индексу. Возвращает true, если удалён.
@@ -590,6 +568,7 @@ impl Player {
         if q.get(index).is_some_and(|t| expected.is_none_or(|id| t.matches_id(id))) {
             let removed = q.remove(index);
             *self.removed.lock().unwrap() = removed;
+            self.cache.queue(&q);
             true
         } else {
             false
@@ -605,6 +584,7 @@ impl Player {
         }
         let track = q.remove(index).unwrap();
         q.insert(to, track);
+        self.cache.queue(&q);
         true
     }
 
@@ -635,7 +615,9 @@ impl Player {
 
     /// Добавление из медиатеки не сбрасывает текущий трек или очередь.
     pub fn enqueue_tracks(&self, tracks: impl IntoIterator<Item = Track>) {
-        self.queue.lock().unwrap().extend(tracks);
+        let mut q = self.queue.lock().unwrap();
+        q.extend(tracks);
+        self.cache.queue(&q);
     }
 
     /// Текущая позиция в секундах. После паузы возвращаем зафиксированную
@@ -669,6 +651,7 @@ impl Player {
     /// Отменяем только задачу и закрываем её ALSA-выход. Очередь, текущий трек
     /// и подкачка микса не трогаются.
     fn cancel_audio_locked(&self, gate: &mut AplayControl) -> (u32, u32) {
+        self.cache.cancel(false);
         self.pcm_trace.lock().unwrap().take();
         let generation = self.generation.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
         let pid = self.aplay_pid.swap(0, Ordering::SeqCst);
@@ -689,6 +672,7 @@ impl Player {
         self.clear_queue();
         *self.removed.lock().unwrap() = None;
         gate.previous.clear();
+        self.cache.cancel(true);
         *self.current.lock().unwrap() = None;
         *self.now.lock().unwrap() = Now::default();
     }
@@ -696,7 +680,6 @@ impl Player {
     pub(crate) fn reset_account(&self) {
         self.stop_and_clear();
         self.recent.lock().unwrap().clear();
-        self.cache.lock().unwrap().clear();
     }
 
     /// Ручная пауза отменяет право наблюдателя возобновлять этот трек.
@@ -792,29 +775,59 @@ impl Player {
     ) -> Result<(), String> {
         let current = || self.generation.load(Ordering::SeqCst) != gen_id;
 
-        // HLS-треки играем потоково: звук начинается после первого сегмента,
-        // остальные докачиваются на ходу (без 10-сек паузы на полную загрузку).
-        if track.url.contains("m3u8") || track.url.contains("hls") {
-            return self.stream_hls(&track.url, gen_id, offset_secs, retry_at, trace);
+        let key = Key::from(&track);
+        if key.hls() || self.cache.list(&key).is_some() {
+            return self.stream_hls(&track, gen_id, offset_secs, retry_at, trace, None);
         }
 
-        // Обычный mp3: декодируем целиком (с кешем по id) и пишем.
+        // Для MP3 используем один декодер на кешированный префикс и продолжение.
+        // Пишем небольшими порциями, не разворачивая весь файл в PCM.
         trace.phase("mp3-load-decode", None);
-        let decoded = self.decode_cached(&track, gen_id)?;
-        if current() {
-            return Ok(());
+        let mut reader = self.cache.reader(&key, Ticket::Playing(gen_id), &current);
+        if reader.fill_buf().map_err(|e| e.to_string())?.starts_with(b"#EXTM3U") {
+            let mut list = Vec::new();
+            reader.take(512 * 1024).read_to_end(&mut list).map_err(|e| e.to_string())?;
+            return Arc::clone(&self).stream_hls(&track, gen_id, offset_secs, retry_at, trace, Some(list));
         }
-
-        trace.phase("aplay-open", None);
-        let Some(mut sink) = AplaySink::spawn(&self, gen_id, spawn_aplay)? else {
-            return Ok(());
-        };
-
-        write_pcm(&mut sink, &decoded.pcm, decoded.sample_rate, offset_secs, &current, trace)
-            .map_err(|e| format!("запись в aplay: {e}"))?;
+        let mut decoder = Decoder::new(reader);
+        let mut output = None;
+        let mut pcm = Vec::new();
+        let mut skip = offset_secs;
+        let mut played = 0.0;
+        let mut rate = OUT_RATE;
+        loop {
+            if current() { return Ok(()); }
+            let end = match decoder.next_frame() {
+                Ok(frame) => {
+                    rate = frame.sample_rate as usize;
+                    mix_into(&frame, &mut pcm);
+                    false
+                }
+                Err(minimp3::Error::Eof) => true,
+                Err(e) => {
+                    *retry_at = Some(offset_secs + played);
+                    return Err(format!("декодирование MP3: {e}"));
+                }
+            };
+            if !end && pcm.len() < rate / 2 { continue; }
+            let duration = pcm.len() as f64 / rate as f64;
+            if skip < duration {
+                if output.is_none() {
+                    trace.phase("aplay-open", None);
+                    output = AplaySink::spawn(&self, gen_id, spawn_aplay)?;
+                }
+                let Some(sink) = output.as_mut() else { return Ok(()) };
+                write_pcm(sink, &pcm, rate, skip, &current, trace)
+                    .map_err(|e| format!("запись в aplay: {e}"))?;
+                played += duration - skip;
+            }
+            skip = (skip - duration).max(0.0);
+            pcm.clear();
+            if end { break; }
+        }
+        if output.is_none() { return Err("нет данных MP3 для воспроизведения".into()); }
         trace.phase("eof", None);
-        drop(sink);
-
+        drop(output);
         self.finish_track(gen_id);
         Ok(())
     }
@@ -824,21 +837,29 @@ impl Player {
     /// остальные сегменты докачиваем на ходу. Перемотка = пропуск сегментов.
     fn stream_hls(
         self: Arc<Self>,
-        url: &str,
+        track: &Track,
         gen_id: u32,
         offset_secs: f64,
         retry_at: &mut Option<f64>,
         trace: &Trace,
+        manifest: Option<Vec<u8>>,
     ) -> Result<(), String> {
         let current = || self.generation.load(Ordering::SeqCst) != gen_id;
-
+        let key = Key::from(track);
+        let ticket = Ticket::Playing(gen_id);
         trace.phase("hls-playlist", None);
         *retry_at = Some(offset_secs);
-        let pl_text = crate::curl::get_text(url)?;
-        if current() {
-            return Ok(());
-        }
-        let pl = crate::hls::parse_hls(url, pl_text.as_bytes())?;
+        let pl = if let Some(pl) = self.cache.list(&key) { pl } else {
+            let _priority = self.cache.demand();
+            let text = match manifest {
+                Some(bytes) => bytes,
+                None => crate::curl::media_bytes(&track.url, 512 * 1024, &current)?,
+            };
+            if current() { return Ok(()); }
+            let pl = Arc::new(crate::hls::HlsPlaylist::prepare(&track.url, &text, &current)?);
+            self.cache.save_list(&key, ticket, Arc::clone(&pl));
+            pl
+        };
         let total = pl.segment_count();
         if total == 0 {
             return Err("в HLS-плейлисте нет сегментов".into());
@@ -855,14 +876,21 @@ impl Player {
             if current() { return Ok(()); }
             let pos = if seg == start_seg { offset } else { pl.segment_start(seg) };
             *retry_at = Some(pos);
-            let decoded = pl.load_audio(seg, &current, |stype, audio| {
+            let decode = |kind, bytes: &[u8]| {
                 trace.phase("hls-decode", Some(seg + 1));
-                if stype == crate::hls::STREAM_AAC {
-                    decode_aac(audio)
-                } else {
-                    decode_mp3(audio)
-                }
-            }, || trace.phase("hls-download", Some(seg + 1)));
+                if kind == crate::hls::STREAM_AAC { decode_aac(bytes) } else { decode_mp3(bytes) }
+            };
+            let cached = self.cache.audio(&key, seg).and_then(|(kind, data)| decode(kind, &data).ok());
+            let decoded = if let Some(pcm) = cached {
+                Ok(Some(pcm))
+            } else {
+                let _priority = self.cache.demand();
+                pl.load_audio(seg, &current, |kind, audio| {
+                    let pcm = decode(kind, &audio)?;
+                    self.cache.save_audio(&key, ticket, seg, kind, audio);
+                    Ok(pcm)
+                }, || trace.phase("hls-download", Some(seg + 1)))
+            };
             let (pcm, sample_rate) = match decoded {
                 Ok(Some(data)) => data,
                 Ok(None) => return Ok(()),
@@ -912,49 +940,6 @@ impl Player {
         }
         false
     }
-
-    /// Декодировать трек, используя кеш по id. Если трек уже декодирован —
-    /// возвращаем из кеша без повторной загрузки и декодирования.
-    fn decode_cached(self: &Arc<Self>, track: &Track, generation: u32) -> Result<Arc<Decoded>, String> {
-        if let Some(d) = self.cache.lock().unwrap().get(&track.id) {
-            return Ok(Arc::clone(d));
-        }
-
-        // 1. Скачиваем mp3 через curl-impersonate: VK-CDN отвергает обычный ureq
-        // (не-MP3 ответ или отказ), из-за чего декодирование падало. Учитываем
-        // возможный лимит на размер, как раньше (50 МБ).
-        let full = crate::curl::get_bytes(&track.url)?;
-        let mut body = full;
-        if body.len() > MAX_BODY as usize {
-            body.truncate(MAX_BODY as usize);
-        }
-
-        // 2. Декодируем в моно PCM s16. Если это HLS (m3u8) — скачиваем сегменты,
-        // демуксуем MPEG-TS и декодируем mp3 или AAC. Иначе — прямой mp3.
-        let (pcm, sample_rate) = if track.url.contains("m3u8") || body.starts_with(b"#EXTM3U") {
-            decode_hls(&track.url, &body)?
-        } else {
-            decode_mp3(&body)?
-        };
-
-        // Кладём в кеш, соблюдая настраиваемый лимит `cache_max` (0 — кеш
-        // отключён). При переполнении вытесняем лишние, оставляя последние.
-        let max = self.cache_max.load(Ordering::SeqCst);
-        let decoded = Arc::new(Decoded { pcm, sample_rate });
-        if max > 0 {
-            let mut cache = self.cache.lock().unwrap();
-            if self.generation.load(Ordering::SeqCst) != generation { return Ok(decoded); }
-            if cache.len() >= max && !cache.contains_key(&track.id) {
-                // Удаляем самый старый ключ (порядок вставки в HashMap не
-                // гарантирован, но на практике достаточно освободить место).
-                if let Some(oldest) = cache.keys().next().cloned() {
-                    cache.remove(&oldest);
-                }
-            }
-            cache.insert(track.id.clone(), Arc::clone(&decoded));
-        }
-        Ok(decoded)
-    }
 }
 
 /// Потоковый вывод в aplay. Право запустить дочерний процесс принадлежит
@@ -967,6 +952,7 @@ struct AplaySink<'a> {
     player: &'a Player,
     generation: u32,
     start: AplayStart,
+    ready: bool,
 }
 
 impl<'a> AplaySink<'a> {
@@ -982,6 +968,7 @@ impl<'a> AplaySink<'a> {
             player,
             generation,
             start,
+            ready: false,
         }))
     }
 
@@ -1012,7 +999,7 @@ impl<'a> AplaySink<'a> {
         if self.is_cancelled() {
             return Ok(());
         }
-        match self.w.write_all(bytes) {
+        let result = match self.w.write_all(bytes) {
             Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {
                 if !self.restart()? || self.is_cancelled() {
                     return Ok(());
@@ -1032,7 +1019,12 @@ impl<'a> AplaySink<'a> {
                 result
             }
             result => result,
+        };
+        if !self.ready && result.is_ok() && !self.is_cancelled() {
+            self.ready = true;
+            self.player.cache.ready(self.generation);
         }
+        result
     }
 
     fn is_cancelled(&self) -> bool {
@@ -1369,17 +1361,6 @@ fn decode_mp3(body: &[u8]) -> Result<(Vec<i16>, usize), String> {
         return Err("не удалось декодировать mp3".into());
     }
     Ok((acc, sample_rate))
-}
-
-/// Скачать HLS, демуксуть MPEG-TS и декодировать (mp3 или AAC) в моно PCM.
-fn decode_hls(url: &str, playlist: &[u8]) -> Result<(Vec<i16>, usize), String> {
-    let (stream_type, audio) = crate::hls::fetch_hls(url, playlist)?;
-    if stream_type == crate::hls::STREAM_AAC {
-        decode_aac(&audio)
-    } else {
-        // stream_type 0x03/0x04 — mp3
-        decode_mp3(&audio)
-    }
 }
 
 /// Декодировать ADTS-AAC в моно PCM s16 через symphonia.

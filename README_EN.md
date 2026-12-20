@@ -4,6 +4,11 @@
 
 **[YaJarvis](https://github.com/newfpv/YaJarvis)** plugin (`kind: "rust"`, `api: 1`) that can **search for and play VK music right on the speaker**. It is a Rust package (a standalone binary), so unlike a Lua plugin it can download and decode audio itself and output sound through ALSA (`aplay`) — the same way the YaJarvis core does.
 
+## Version 1.4.4
+
+- The plugin preloads upcoming tracks during playback, updates its plan when the queue changes and gives network priority to the playing track.
+- One setting controls audio preloading. The default prepares the first 30 seconds of the next track. YaJarvis 0.10.28 remains the minimum version.
+
 ## Version 1.4.3
 
 - Switching VK accounts stops playback and clears the queue, history and caches. Changing the queue size or OTP preserves the session. On first launch the plugin associates a legacy saved token with the current login. Upgrade with your previous login before switching accounts.
@@ -70,7 +75,7 @@ VK does not serve music as a direct mp3 but as an **HLS stream** (m3u8 playlist 
 
 **Streaming start.** HLS tracks do not play "download everything → then play" but stream instead: the plugin quickly downloads only the playlist and the first (~5-second) segment, starts sound right away, and downloads/decodes the remaining segments on the fly. So the track starts almost instantly, without a ~10-second pause for a full download.
 
-**Decoded-audio cache.** Regular mp3 tracks are decoded into memory and cached by id (up to 20 tracks). This makes repeated starts and seeking of the same track instant — without re-downloading and re-decoding.
+**Audio cache.** The plugin keeps compressed audio for the current track, one previous track and the selected upcoming tracks in RAM. It loads whole HLS segments or 64 KiB MP3 blocks, so a preview can slightly exceed 30 seconds. When playback switches tracks, downloads resume at the next segment or byte. If the server ignores HTTP Range, the plugin skips the cached prefix in the full response. The cache holds up to 20 MiB. Low memory can cause evictions or stop preloading. A full stop or account change clears the audio cache.
 
 ## Jarvis player
 
@@ -142,7 +147,7 @@ Field order in the settings (in the YaJarvis panel):
 - `login` (text) — VK login (with the password).
 - `password` (password) — VK password.
 - `otp_code` (password) — sign-in confirmation code (the last 4 digits of the number VK will call on the first music request, or SMS/app code). Filled only for login+password auth with 2FA enabled.
-- `cache_tracks` (number, default 1) — how many decoded tracks to keep in memory for instant seeking/replay. `0` — don't cache (for speakers with ~10 MB of free memory). Set above the `pause_on_talk` setting.
+- `preload_tracks` (0–20, default 1) controls how many upcoming tracks to preload. Set `0` to disable background loading, `1` for the first 30 seconds of the next track, or `2` for the full next track and the first 30 seconds of the second. For higher values all selected positions before the last are loaded in full and the last gets a 30-second preview. Existing configurations may keep `cache_tracks`. The plugin ignores it.
 - `autoplay` controls playback when YaJarvis requests music without a specific search. Choose My Mix (default), shuffled liked songs, or resume the current queue. An empty queue falls back to My Mix. Stopping playback or restarting the plugin clears the queue.
 - `mix_queue` (number, default 20) — how many "My Mix" tracks to keep in the queue. VK serves the mix in batches and often less than requested, so the plugin keeps fetching batches until it reaches this number. Larger — less frequent refills but more VK requests at start; allowed range 1–50.
 - `pause_on_talk` (bool, enabled by default) — pause music while Jarvis is talking. Without it Jarvis's reply is inaudible over the music.

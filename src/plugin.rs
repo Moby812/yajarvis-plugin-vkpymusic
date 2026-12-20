@@ -126,7 +126,7 @@ impl VkPlugin {
             auth::load_token(&data_dir, &creds.login).unwrap_or_default()
         };
         let player = Player::new();
-        player.set_cache_max(cache_max_from(settings));
+        player.set_preload(preload_from(settings));
         VkPlugin {
             player,
             data_dir,
@@ -167,17 +167,14 @@ impl VkPlugin {
             .unwrap_or(true);
         *self.autoplay.lock().unwrap() = autoplay_from(settings);
         self.talk_enabled.store(on, Ordering::SeqCst);
-        self.player.set_cache_max(cache_max_from(settings));
+        self.player.set_preload(preload_from(settings));
         self.mix_queue.store(mix_queue_from(settings), Ordering::SeqCst);
     }
 }
 
-/// Прочитать лимит кеша декодированных треков из настроек (по умолчанию 1).
-fn cache_max_from(settings: &Map<String, Value>) -> usize {
-    match settings.get("cache_tracks").and_then(Value::as_u64) {
-        Some(n) => n.min(20) as usize,
-        None => 1,
-    }
+fn preload_from(settings: &Map<String, Value>) -> usize {
+    settings.get("preload_tracks").and_then(Value::as_u64)
+        .unwrap_or(1).min(crate::preload::MAX_AHEAD as u64) as usize
 }
 
 /// Сколько треков «Моего микса» набирать в очередь (настройка `mix_queue`).
@@ -1721,11 +1718,13 @@ mod tests {
         assert_eq!(mix_queue_from(&settings(json!({"mix_queue": 999}))), 50);
     }
 
-    /// Ограничение кеша треков осталось прежним (настройка над новой).
+    /// Старый размер кеша не задаёт число будущих треков.
     #[test]
-    fn cache_max_unchanged() {
-        assert_eq!(cache_max_from(&settings(json!({"cache_tracks": 5}))), 5);
-        assert_eq!(cache_max_from(&settings(json!({"cache_tracks": 99}))), 20);
-        assert_eq!(cache_max_from(&settings(json!({}))), 1);
+    fn preload_defaults_and_legacy_settings() {
+        assert_eq!(preload_from(&settings(json!({}))), 1);
+        assert_eq!(preload_from(&settings(json!({"cache_tracks": 10}))), 1);
+        assert_eq!(preload_from(&settings(json!({"preload_tracks": 0}))), 0);
+        assert_eq!(preload_from(&settings(json!({"preload_tracks": 2}))), 2);
+        assert_eq!(preload_from(&settings(json!({"preload_tracks": 99}))), 20);
     }
 }

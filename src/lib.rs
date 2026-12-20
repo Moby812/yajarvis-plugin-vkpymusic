@@ -4,6 +4,7 @@ pub mod curl;
 pub mod hls;
 pub mod mix;
 mod pcm_diag;
+mod preload;
 pub mod player;
 pub mod plugin;
 pub mod talk;
