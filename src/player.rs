@@ -11,13 +11,12 @@ use std::path::Path;
 use std::process::{Child, ChildStderr, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
 use crate::pcm_diag::{self, Trace};
 use crate::vk::Track;
 
 /// Частота вывода (48 кГц, как у ядра OUT_RATE).
-const OUT_RATE: usize = 48000;
+pub(crate) const OUT_RATE: usize = 48000;
 const MAX_BODY: u64 = 50 * 1024 * 1024;
 
 /// Декодированное аудио трека: моно PCM s16 и его частота дискретизации.
@@ -75,6 +74,7 @@ impl TalkPause {
 #[derive(Default)]
 struct AplayControl {
     previous: VecDeque<Track>,
+    pending_next: Option<u32>,
     pending_release: Vec<u32>,
     serial: u64,
     talk_pause: Option<TalkPause>,
@@ -104,8 +104,6 @@ pub struct Player {
     pcm_trace: Mutex<Option<(u32, Arc<Trace>)>>,
     dialog_active: AtomicBool,
     paused: AtomicBool,
-    /// Момент старта текущего трека для подсчёта позиции (op "state").
-    started_at: Mutex<Option<Instant>>,
     /// Позиция (сек) на момент паузы. Пока пауза активна, `pos()` возвращает
     /// это значение вместо 0 — иначе полоска прогресса сбрасывается в начало.
     paused_pos: Mutex<f64>,
@@ -131,9 +129,7 @@ pub struct Player {
     /// (есть колонки с ~10 МБ свободной памяти). Настраивается в settings.
     cache_max: AtomicUsize,
     /// Бесконечный источник треков (микс). `None` — обычная конечная очередь.
-    refill: Mutex<Option<Refill>>,
-    /// Идёт догрузка порции — защита от параллельных запросов.
-    refilling: AtomicBool,
+    refill: Mutex<Option<Arc<Mutex<Refill>>>>,
 }
 
 /// Максимум треков в списке «недавно играло» (в веб-панели ~12).
@@ -150,7 +146,6 @@ impl Player {
             pcm_trace: Mutex::new(None),
             dialog_active: AtomicBool::new(false),
             paused: AtomicBool::new(false),
-            started_at: Mutex::new(None),
             paused_pos: Mutex::new(0.0),
             generation: AtomicU32::new(0),
             cache: Mutex::new(HashMap::new()),
@@ -159,7 +154,6 @@ impl Player {
             removed: Mutex::new(None),
             cache_max: AtomicUsize::new(1),
             refill: Mutex::new(None),
-            refilling: AtomicBool::new(false),
         })
     }
 
@@ -178,11 +172,10 @@ impl Player {
         self.current.lock().unwrap().clone()
     }
 
-    /// Обновить состояние лайка текущего трека. Статус хранится только в `Now`;
-    /// при повторном включении трека его подтягивает из VK `sync_liked`, поэтому
-    /// отдельная in-memory карта не нужна.
-    pub fn set_liked(&self, liked: bool) {
-        self.now.lock().unwrap().liked = liked;
+    /// Ответ VK может прийти уже после автоматической смены трека.
+    pub fn set_liked(&self, id: &str, liked: bool) {
+        let mut now = self.now.lock().unwrap();
+        if now.id == id { now.liked = liked; }
     }
 
     /// Задать максимальное число декодированных треков в кеше (0 — кеш отключён).
@@ -208,15 +201,15 @@ impl Player {
 
     /// Сыграть трек в фоне. Останавливает предыдущий. Возвращается сразу.
     pub fn play(self: &Arc<Self>, track: Track) {
-        // Одиночный трек — конечное воспроизведение, подкачка микса не нужна.
-        self.clear_refill();
-        self.play_at(track, 0.0);
+        self.play_queue(track, Vec::new());
     }
 
-    /// Сыграть трек с заданной позиции (секунды).
-    fn play_at(self: &Arc<Self>, track: Track, offset_secs: f64) {
+    /// Старые панели: после unqueue выбранная запись уже находится в removed.
+    pub(crate) fn play_known(self: &Arc<Self>, id: &str) -> Option<Track> {
         let mut gate = self.aplay_gate.lock().unwrap();
-        self.play_at_locked(track, offset_secs, &mut gate);
+        let track = self.take_removed(id).or_else(|| self.take_by_id(id))?;
+        self.play_at_locked(track.clone(), 0.0, &mut gate);
+        Some(track)
     }
 
     fn play_at_locked(self: &Arc<Self>, track: Track, offset: f64, gate: &mut AplayControl) {
@@ -242,7 +235,7 @@ impl Player {
             paused: false,
             liked: track.liked,
         };
-        self.set_start(offset);
+        *self.paused_pos.lock().unwrap() = offset;
         self.artwork.select(crate::artwork::ArtworkKey::for_track(
             &track.id, &track.cover, &track.ring_cover,
         ));
@@ -261,13 +254,6 @@ impl Player {
             self.set_failed_locked(offset, false);
             eprintln!("vkpymusic: не удалось запустить воспроизведение: {e}");
         }
-    }
-
-    fn set_start(&self, offset: f64) {
-        let now = Instant::now();
-        *self.started_at.lock().unwrap() = Some(
-            now.checked_sub(std::time::Duration::from_secs_f64(offset)).unwrap_or(now)
-        );
     }
 
     fn spawn_track(
@@ -331,7 +317,7 @@ impl Player {
 
         eprintln!("{}", trace.summary(generation, pid));
         let (_, closed_pid) = self.cancel_audio_locked(&mut gate);
-        let pos = trace.offset; // Таймер шёл, но ALSA не приняла ни одного кадра.
+        let pos = trace.offset; // ALSA не приняла ни одного кадра.
         self.set_failed_locked(pos, true);
         if pid_alive(closed_pid) {
             eprintln!("vkpymusic: pcm-recovery: прежний aplay pid={pid} не завершился; оставил паузу pos={pos:.2}");
@@ -349,7 +335,6 @@ impl Player {
 
     fn set_failed_locked(&self, offset: f64, can_retry: bool) {
         self.pcm_trace.lock().unwrap().take();
-        *self.started_at.lock().unwrap() = None;
         *self.paused_pos.lock().unwrap() = offset;
         self.paused.store(can_retry, Ordering::SeqCst);
         let mut n = self.now.lock().unwrap();
@@ -383,10 +368,11 @@ impl Player {
     /// Играть очередь треков: первый сразу, остальные — в очередь.
     /// `first` — первый трек, `rest` — последующие (например, популярное артиста).
     pub fn play_queue(self: &Arc<Self>, first: Track, rest: Vec<Track>) {
-        // Конечная очередь — источник микса отключаем.
+        let mut gate = self.aplay_gate.lock().unwrap();
         self.clear_refill();
+        *self.removed.lock().unwrap() = None;
         *self.queue.lock().unwrap() = rest.into();
-        self.play_at(first, 0.0);
+        self.play_at_locked(first, 0.0, &mut gate);
     }
 
     /// Играть бесконечный поток: первый трек сразу, остальные — в очередь, а
@@ -416,113 +402,112 @@ impl Player {
     ) where
         F: Fn(u32) -> Result<(Vec<Track>, Option<u32>), String> + Send + 'static,
     {
-        *self.refill.lock().unwrap() = Some(Refill {
+        let mut gate = self.aplay_gate.lock().unwrap();
+        *self.refill.lock().unwrap() = Some(Arc::new(Mutex::new(Refill {
             append: next_append,
             load: Box::new(load),
-        });
-        self.refilling.store(false, Ordering::SeqCst);
+        })));
+        *self.removed.lock().unwrap() = None;
         *self.queue.lock().unwrap() = rest.into();
-        self.play_at(first, 0.0);
+        self.play_at_locked(first, 0.0, &mut gate);
     }
 
     /// Пока VK подбирал треки, плеер мог перейти к другой записи или остановиться.
     pub(crate) fn start_radio(
         self: &Arc<Self>, seed: &str, first: Track, rest: Vec<Track>, source: Refill,
     ) -> bool {
-        let mut refill = self.refill.lock().unwrap();
         let mut gate = self.aplay_gate.lock().unwrap();
         let now = self.status();
         if !now.playing || now.id != seed { return false; }
-        *refill = Some(source);
+        *self.refill.lock().unwrap() = Some(Arc::new(Mutex::new(source)));
+        *self.removed.lock().unwrap() = None;
         *self.queue.lock().unwrap() = rest.into();
         self.play_at_locked(first, 0.0, &mut gate);
         true
     }
 
     pub(crate) fn can_next(&self) -> bool {
-        self.queue_len() > 0 || self.refilling.load(Ordering::SeqCst)
-            || self.refill.try_lock().is_ok_and(|r| r.is_some())
+        self.queue_len() > 0 || self.has_refill()
     }
 
-    /// Отключить бесконечную подкачку (обычная очередь, стоп).
     pub fn clear_refill(&self) {
         *self.refill.lock().unwrap() = None;
-        self.refilling.store(false, Ordering::SeqCst);
     }
 
-    /// Активен ли бесконечный источник.
     pub fn has_refill(&self) -> bool {
         self.refill.lock().unwrap().is_some()
     }
 
-    /// Подгрузить следующую порцию бесконечного потока в конец очереди.
-    ///
-    /// Вызывается, когда очередь опустела. Возвращает `true`, если в очередь
-    /// что-то добавилось. Ошибка сети не считается концом потока: номер порции
-    /// не сдвигается, поэтому следующий вызов повторит попытку.
     pub fn refill(&self) -> bool {
-        // Защита от параллельных вызовов: подкачка идёт в фоновом потоке
-        // воспроизведения, но `next()` из UI может прийти одновременно.
-        if self.refilling.swap(true, Ordering::SeqCst) {
+        self.refill_for(None)
+    }
+
+    fn refill_for(&self, generation: Option<u32>) -> bool {
+        let source = self.refill.lock().unwrap().clone();
+        let Some(source) = source else { return false };
+        // Сеть занимает только загрузчик конкретной подборки. Stop и смена
+        // источника не ждут VK. Второй запрос после EOF проверяет очередь заново.
+        let mut loader = source.lock().unwrap();
+        if !self.refill.lock().unwrap().as_ref().is_some_and(|s| Arc::ptr_eq(s, &source)) {
             return false;
         }
-        // Обновление очереди и смещения относится к тому же источнику, что и запрос.
-        let mut guard = self.refill.lock().unwrap();
-        let Some(r) = guard.as_mut() else {
-            self.refilling.store(false, Ordering::SeqCst);
-            return false;
-        };
-        let append = r.append;
-        let loaded = (r.load)(append);
-        let (loaded, next_append) = match loaded {
-            Ok(v) => v,
+        if let Some(g) = generation {
+            if self.generation.load(Ordering::SeqCst) != g { return false; }
+            if self.queue_len() > 0 { return true; }
+        }
+        let append = loader.append;
+        let result = (loader.load)(append);
+        let mut slot = self.refill.lock().unwrap();
+        if !slot.as_ref().is_some_and(|s| Arc::ptr_eq(s, &source)) { return false; }
+        let (tracks, next) = match result {
+            Ok(page) => page,
             Err(e) => {
                 eprintln!("vkpymusic: догрузка очереди: {e}");
-                self.refilling.store(false, Ordering::SeqCst);
                 return false;
             }
         };
-
-        if loaded.is_empty() {
-            // Поток исчерпан — дальше не просим.
-            *guard = None;
-            self.refilling.store(false, Ordering::SeqCst);
+        if tracks.is_empty() {
+            *slot = None;
             return false;
         }
-
-        {
-            let mut q = self.queue.lock().unwrap();
-            // Не добавляем треки, которые уже стоят в очереди или играют.
-            let now_id = self.now.lock().unwrap().id.clone();
-            for t in loaded {
-                if t.id == now_id || q.iter().any(|x| x.id == t.id) {
-                    continue;
-                }
-                q.push_back(t);
+        loader.append = next.unwrap_or_else(|| append.saturating_add(1));
+        let now_id = self.now.lock().unwrap().id.clone();
+        let mut queue = self.queue.lock().unwrap();
+        for t in tracks {
+            if t.id != now_id && !queue.iter().any(|x| x.id == t.id) {
+                queue.push_back(t);
             }
         }
-        // Загрузчик мог сходить за несколько порций (добор) — тогда он вернул
-        // актуальный номер следующей. Иначе продолжаем со следующей.
-        r.append = next_append.unwrap_or(append + 1);
-        self.refilling.store(false, Ordering::SeqCst);
-        self.queue_len() > 0
+        !queue.is_empty()
     }
 
-    /// Включить следующий трек из очереди. false — очередь пуста/не играем.
     pub fn next(self: &Arc<Self>) -> bool {
-        let generation = self.generation.load(Ordering::SeqCst);
-        for refill in [true, false] {
-            let mut gate = self.aplay_gate.lock().unwrap();
-            if self.generation.load(Ordering::SeqCst) != generation { return false; }
-            let next = self.queue.lock().unwrap().pop_front();
-            if let Some(t) = next {
-                self.play_at_locked(t, 0.0, &mut gate);
-                return true;
-            }
-            drop(gate);
-            if !refill || !self.refill() { break; }
+        self.advance(self.generation.load(Ordering::SeqCst), false)
+    }
+
+    /// RPC выполняются последовательно. Пустую очередь пополняем в фоне,
+    /// чтобы ядро могло прислать stop, не дожидаясь ответа VK.
+    pub(crate) fn next_command(self: &Arc<Self>, expected: &str) -> Result<Option<Track>, String> {
+        let mut gate = self.aplay_gate.lock().unwrap();
+        if !expected.is_empty() && !self.current_track().is_some_and(|t| t.matches_id(expected)) {
+            return Err("Трек уже сменился.".into());
         }
-        false
+        let next = self.queue.lock().unwrap().pop_front();
+        if let Some(track) = next {
+            self.play_at_locked(track.clone(), 0.0, &mut gate);
+            return Ok(Some(track));
+        }
+        if !self.has_refill() { return Err("Очередь пуста.".into()); }
+        let generation = self.generation.load(Ordering::SeqCst);
+        if gate.pending_next == Some(generation) { return Ok(None); }
+        let player = Arc::clone(self);
+        std::thread::Builder::new().name("vk-next".into()).spawn(move || {
+            player.advance(generation, false);
+            let mut gate = player.aplay_gate.lock().unwrap();
+            if gate.pending_next == Some(generation) { gate.pending_next = None; }
+        }).map_err(|e| e.to_string())?;
+        gate.pending_next = Some(generation);
+        Ok(None)
     }
 
     pub fn can_previous(&self) -> bool {
@@ -555,25 +540,37 @@ impl Player {
         self.recent.lock().unwrap().iter().take(limit).cloned().collect()
     }
 
+    pub(crate) fn legacy_ids(&self, audio: i64) -> Vec<String> {
+        let mut ids = Vec::new();
+        let mut collect = |t: &Track| {
+            if t.audio_id == audio { ids.push(t.id.clone()); }
+        };
+        self.current.lock().unwrap().iter().for_each(&mut collect);
+        self.removed.lock().unwrap().iter().for_each(&mut collect);
+        self.queue.lock().unwrap().iter().for_each(&mut collect);
+        self.recent.lock().unwrap().iter().for_each(&mut collect);
+        ids
+    }
+
     /// Найти трек по id (в «сейчас», очереди и недавно играло). Используется
     /// для op `play_id` — клика по треку в списке очереди/истории. Если трек
     /// нашёлся в очереди, вынимаем его оттуда.
     pub fn take_by_id(&self, id: &str) -> Option<Track> {
         // Текущий трек (переключаем на него заново).
         if let Some(t) = self.current.lock().unwrap().as_ref() {
-            if t.id == id {
+            if t.matches_id(id) {
                 return Some(t.clone());
             }
         }
         // Очередь: вынимаем найденный трек.
         {
             let mut q = self.queue.lock().unwrap();
-            if let Some(pos) = q.iter().position(|t| t.id == id) {
+            if let Some(pos) = q.iter().position(|t| t.matches_id(id)) {
                 return q.remove(pos);
             }
         }
         // Недавно играло.
-        self.recent.lock().unwrap().iter().find(|t| t.id == id).cloned()
+        self.recent.lock().unwrap().iter().find(|t| t.matches_id(id)).cloned()
     }
 
     /// Очистить очередь (при остановке/смене воспроизведения).
@@ -590,7 +587,7 @@ impl Player {
 
     pub fn unqueue_checked(&self, index: usize, expected: Option<&str>) -> bool {
         let mut q = self.queue.lock().unwrap();
-        if q.get(index).is_some_and(|t| expected.is_none_or(|id| id == t.id)) {
+        if q.get(index).is_some_and(|t| expected.is_none_or(|id| t.matches_id(id))) {
             let removed = q.remove(index);
             *self.removed.lock().unwrap() = removed;
             true
@@ -601,8 +598,8 @@ impl Player {
 
     pub fn move_queued(&self, index: usize, to: usize, expected: &str, target: &str) -> bool {
         let mut q = self.queue.lock().unwrap();
-        if q.get(index).map(|t| t.id.as_str()) != Some(expected)
-            || q.get(to).map(|t| t.id.as_str()) != Some(target)
+        if !q.get(index).is_some_and(|t| t.matches_id(expected))
+            || !q.get(to).is_some_and(|t| t.matches_id(target))
         {
             return false;
         }
@@ -614,7 +611,7 @@ impl Player {
     pub fn play_queued(self: &Arc<Self>, index: usize, expected: &str) -> bool {
         let mut gate = self.aplay_gate.lock().unwrap();
         let mut q = self.queue.lock().unwrap();
-        if q.get(index).map(|t| t.id.as_str()) != Some(expected) {
+        if !q.get(index).is_some_and(|t| t.matches_id(expected)) {
             return false;
         }
         let track = q.remove(index).unwrap();
@@ -633,7 +630,7 @@ impl Player {
     /// Взять трек, удалённый последним через `unqueue` (для `play_id`).
     pub fn take_removed(&self, id: &str) -> Option<Track> {
         let mut removed = self.removed.lock().unwrap();
-        if removed.as_ref().is_some_and(|track| track.id == id) { removed.take() } else { None }
+        if removed.as_ref().is_some_and(|track| track.matches_id(id)) { removed.take() } else { None }
     }
 
     /// Добавление из медиатеки не сбрасывает текущий трек или очередь.
@@ -644,18 +641,17 @@ impl Player {
     /// Текущая позиция в секундах. После паузы возвращаем зафиксированную
     /// позицию (`paused_pos`), чтобы ядро не сбрасывало полоску в начало.
     pub fn pos(&self) -> f64 {
+        self.progress().0
+    }
+
+    /// Отдельный Trace на поколение: запоздалые записи не двигают новый трек.
+    pub(crate) fn progress(&self) -> (f64, bool) {
         let n = self.now.lock().unwrap();
-        if !n.playing {
-            return 0.0;
+        if !n.playing { return (0.0, false); }
+        if !n.paused && let Some((_, trace)) = self.pcm_trace.lock().unwrap().as_ref() {
+            return trace.position();
         }
-        if n.paused {
-            return *self.paused_pos.lock().unwrap();
-        }
-        let start = self.started_at.lock().unwrap();
-        match *start {
-            Some(t) => t.elapsed().as_secs_f64(),
-            None => 0.0,
-        }
+        (*self.paused_pos.lock().unwrap(), false)
     }
 
     /// Остановить воспроизведение.
@@ -687,9 +683,20 @@ impl Player {
 
     /// Полная остановка: гасим звук и отключаем бесконечную подкачку.
     pub fn stop_and_clear(&self) {
+        let mut gate = self.aplay_gate.lock().unwrap();
+        self.stop_locked(&mut gate);
         self.clear_refill();
         self.clear_queue();
-        self.stop();
+        *self.removed.lock().unwrap() = None;
+        gate.previous.clear();
+        *self.current.lock().unwrap() = None;
+        *self.now.lock().unwrap() = Now::default();
+    }
+
+    pub(crate) fn reset_account(&self) {
+        self.stop_and_clear();
+        self.recent.lock().unwrap().clear();
+        self.cache.lock().unwrap().clear();
     }
 
     /// Ручная пауза отменяет право наблюдателя возобновлять этот трек.
@@ -712,7 +719,6 @@ impl Player {
             eprintln!("{}", trace.summary(generation, pid));
         }
         let (generation, pid) = self.cancel_audio_locked(gate);
-        *self.started_at.lock().unwrap() = None;
         *self.paused_pos.lock().unwrap() = pos;
         self.paused.store(true, Ordering::SeqCst);
         self.now.lock().unwrap().paused = true;
@@ -742,7 +748,6 @@ impl Player {
         let pos = *self.paused_pos.lock().unwrap();
         let generation = self.generation.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
         launch(track, generation, pos)?;
-        self.set_start(pos);
         self.paused.store(false, Ordering::SeqCst);
         self.now.lock().unwrap().paused = false;
         eprintln!("vkpymusic: продолжение pos={pos:.2}; поколение={generation}");
@@ -795,7 +800,7 @@ impl Player {
 
         // Обычный mp3: декодируем целиком (с кешем по id) и пишем.
         trace.phase("mp3-load-decode", None);
-        let decoded = self.decode_cached(&track)?;
+        let decoded = self.decode_cached(&track, gen_id)?;
         if current() {
             return Ok(());
         }
@@ -886,28 +891,31 @@ impl Player {
     }
 
     fn finish_track(self: &Arc<Self>, gen_id: u32) {
-        // Отмена и снятие трека с очереди должны быть атомарны друг относительно друга.
-        // Подкачку микса (сетевой вызов) при этом делаем без замка аудиовыхода.
+        self.advance(gen_id, true);
+    }
+
+    fn advance(self: &Arc<Self>, gen_id: u32, at_end: bool) -> bool {
         for refill in [true, false] {
             let mut gate = self.aplay_gate.lock().unwrap();
-            if self.generation.load(Ordering::SeqCst) != gen_id { return; }
+            if self.generation.load(Ordering::SeqCst) != gen_id { return false; }
             let next = self.queue.lock().unwrap().pop_front();
             if let Some(track) = next {
                 self.play_at_locked(track, 0.0, &mut gate);
-                return;
+                return true;
             }
             if refill {
                 drop(gate);
-                self.refill();
-            } else {
+                self.refill_for(Some(gen_id));
+            } else if at_end {
                 self.set_failed_locked(0.0, false);
             }
         }
+        false
     }
 
     /// Декодировать трек, используя кеш по id. Если трек уже декодирован —
     /// возвращаем из кеша без повторной загрузки и декодирования.
-    fn decode_cached(self: &Arc<Self>, track: &Track) -> Result<Arc<Decoded>, String> {
+    fn decode_cached(self: &Arc<Self>, track: &Track, generation: u32) -> Result<Arc<Decoded>, String> {
         if let Some(d) = self.cache.lock().unwrap().get(&track.id) {
             return Ok(Arc::clone(d));
         }
@@ -935,6 +943,7 @@ impl Player {
         let decoded = Arc::new(Decoded { pcm, sample_rate });
         if max > 0 {
             let mut cache = self.cache.lock().unwrap();
+            if self.generation.load(Ordering::SeqCst) != generation { return Ok(decoded); }
             if cache.len() >= max && !cache.contains_key(&track.id) {
                 // Удаляем самый старый ключ (порядок вставки в HashMap не
                 // гарантирован, но на практике достаточно освободить место).
@@ -1504,8 +1513,76 @@ mod tests {
         }
     }
 
-    /// Подкачка живёт, пока очередь не опустеет, и переживает смену трека:
-    /// `play_at` вызывает `stop()`, который не должен сбрасывать источник.
+    #[test]
+    fn solo_discards_old_queue_but_legacy_click_keeps_it() {
+        let p = Player::new();
+        p.play_stream(track("seed"), vec![track("old"), track("keep")], |_| Ok(vec![]));
+        assert!(p.unqueue(0));
+        assert_eq!(p.play_known("old").unwrap().id, "old");
+        assert_eq!(p.queue_preview(1)[0].id, "keep");
+        assert!(p.has_refill());
+        p.play(track("solo"));
+        assert!(!p.has_refill());
+        assert_eq!(p.queue_len(), 0);
+        assert!(!p.next());
+        p.stop_and_clear();
+    }
+
+    #[test]
+    fn stop_during_network_fetch_does_not_wait_or_revive_the_old_stream() {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+        let p = Player::new();
+        let (entered, waiting) = channel();
+        let (release, blocked) = channel();
+        p.play_stream(track("seed"), vec![], move |_| {
+            entered.send(()).unwrap();
+            blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+            Ok(vec![track("late")])
+        });
+        let worker = Arc::clone(&p);
+        let job = std::thread::spawn(move || worker.refill());
+        waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+        let (done, stopped) = channel();
+        let controller = Arc::clone(&p);
+        let stop = std::thread::spawn(move || {
+            controller.stop_and_clear();
+            done.send(()).unwrap();
+        });
+        let result = stopped.recv_timeout(Duration::from_secs(1));
+        release.send(()).unwrap();
+        stop.join().unwrap();
+        assert!(result.is_ok());
+        assert!(!job.join().unwrap());
+        assert_eq!(p.queue_len(), 0);
+        assert!(!p.has_refill());
+        assert!(p.current_track().is_none());
+    }
+
+    #[test]
+    fn next_command_does_not_block_on_refill_or_replace_a_new_queue() {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+        let p = Player::new();
+        let (entered, waiting) = channel();
+        let (release, blocked) = channel();
+        p.play_stream(track("seed"), vec![], move |_| {
+            entered.send(()).unwrap();
+            blocked.recv_timeout(Duration::from_secs(3)).unwrap();
+            Ok(vec![track("stale")])
+        });
+        assert!(p.next_command("seed").unwrap().is_none());
+        waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+        let old = p.refill.lock().unwrap().clone().unwrap();
+        p.play_queue(track("new"), vec![track("keep")]);
+        release.send(()).unwrap();
+        drop(old.lock().unwrap());
+        assert_eq!(p.current_track().unwrap().id, "new");
+        assert_eq!(p.queue_len(), 1);
+        assert_eq!(p.queue_preview(1)[0].id, "keep");
+        p.stop_and_clear();
+    }
+
     #[test]
     fn radio_replaces_queue_only_for_matching_track_and_refills() {
         let p = Player::new();
@@ -1579,8 +1656,9 @@ mod tests {
             Ok(vec![track(&format!("n{append}"))])
         });
         assert!(p.has_refill());
-        // Смена трека (внутри play_at вызывается stop) не должна сбрасывать источник.
-        p.play_at(track("b"), 0.0);
+        // Старый play_id внутри очереди сохраняет источник.
+        p.enqueue_tracks([track("b")]);
+        p.play_known("b").unwrap();
         assert!(p.has_refill(), "смена трека не должна отключать подкачку");
 
         // Первая подкачка берёт порцию 1 и ставит её в очередь.
@@ -1762,7 +1840,7 @@ mod tests {
             id: t.id.clone(), duration: t.duration, playing: true, ..Now::default()
         };
         *player.current.lock().unwrap() = Some(t);
-        player.set_start(4.0);
+        *player.paused_pos.lock().unwrap() = 4.0;
     }
 
     fn resume_mock(player: &Arc<Player>) -> (Track, u32, f64) {

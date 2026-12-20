@@ -18,7 +18,7 @@
 
 use crate::vk::{Track, VkError};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 /// Эндпоинт внутреннего API: методы каталога и миксов работают только по POST.
@@ -532,7 +532,8 @@ fn is_internal_error(e: &VkError) -> bool {
 /// Радио всегда привязано к исходной записи VK, даже после смены трека.
 pub(crate) struct TrackRadio {
     target: String,
-    seen: HashSet<String>,
+    seed: (i64, i64),
+    recent: VecDeque<(i64, i64)>,
 }
 
 impl TrackRadio {
@@ -541,7 +542,18 @@ impl TrackRadio {
             return Err("Для этой записи нет идентификатора VK.".into());
         }
         let target = format!("{}_{}", track.owner_id, track.audio_id);
-        Ok(Self { seen: HashSet::from([target.clone()]), target })
+        Ok(Self { target, seed: (track.owner_id, track.audio_id), recent: VecDeque::new() })
+    }
+
+    fn accept(&mut self, t: &Track) -> bool {
+        const WINDOW: usize = 512;
+        let key = (t.owner_id, t.audio_id);
+        if key.0 == 0 || key.1 <= 0 || key == self.seed || self.recent.contains(&key) {
+            return false;
+        }
+        if self.recent.len() == WINDOW { self.recent.pop_front(); }
+        self.recent.push_back(key);
+        true
     }
 
     pub(crate) fn page(&mut self, token: &str, offset: u32) -> Result<(Vec<Track>, u32), String> {
@@ -570,7 +582,7 @@ impl TrackRadio {
             // Смещение считается по ответу VK до фильтрации дублей и недоступных записей.
             offset = offset.saturating_add(rows.len() as u32);
             let tracks: Vec<_> = tracks_from(&response).into_iter()
-                .filter(|t| t.owner_id != 0 && t.audio_id > 0 && self.seen.insert(t.id.clone()))
+                .filter(|t| self.accept(t))
                 .collect();
             if !tracks.is_empty() { return Ok((tracks, offset)); }
             if response["count"].as_u64().is_some_and(|n| n <= u64::from(offset)) { break; }
@@ -692,11 +704,7 @@ fn track_from(v: &Value) -> Option<Track> {
     }
     let owner_id = v.get("owner_id").and_then(Value::as_i64).unwrap_or(0);
     let audio_id = v.get("id").and_then(Value::as_i64).unwrap_or(0);
-    let id = if audio_id != 0 {
-        format!("{}_{}", owner_id, audio_id)
-    } else {
-        format!("{}|{}", artist, title)
-    };
+    let id = crate::vk::track_id(owner_id, audio_id, &artist, &title);
     let (cover, ring_cover) = crate::vk::track_covers(v);
     Some(Track {
         id,
@@ -861,6 +869,22 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn radio_bounds_recent_ids_and_never_repeats_seed() {
+        let seed = fake_track("1_1");
+        let mut radio = TrackRadio::new(&seed).unwrap();
+        let mut t = seed.clone();
+        for n in 2..=1025 {
+            t.audio_id = n;
+            assert!(radio.accept(&t));
+        }
+        assert_eq!(radio.recent.len(), 512);
+        assert!(!radio.accept(&seed));
+        assert!(!radio.accept(&t));
+        t.audio_id = 2;
+        assert!(radio.accept(&t));
+    }
+
+    #[test]
     fn track_radio_uses_original_vk_ids_and_raw_page_offsets() {
         let mut seed = fake_track("vktrack:-12:8");
         seed.owner_id = -12;
@@ -874,7 +898,7 @@ mod tests {
         }).unwrap();
         assert_eq!(offset, 4);
         assert_eq!(first.len(), 1);
-        assert_eq!(first[0].id, "-12_9");
+        assert_eq!(first[0].id, "vktrack:-12:9");
         let (second, offset) = radio.page_with(offset, |params| {
             assert!(params.contains(&("target_audio", "-12_8".into())));
             assert!(params.contains(&("offset", "4".into())));
@@ -882,7 +906,7 @@ mod tests {
         }).unwrap();
         assert_eq!(offset, 6);
         assert_eq!(second.len(), 1);
-        assert_eq!(second[0].id, "-12_11");
+        assert_eq!(second[0].id, "vktrack:-12:11");
     }
 
     #[test]
@@ -951,7 +975,7 @@ mod tests {
             ]
         });
         let t = track_from(&v).expect("трек разобран");
-        assert_eq!(t.id, "-2000_42");
+        assert_eq!(t.id, "vktrack:-2000:42");
         assert_eq!(t.url, "https://cdn/a.m3u8");
         assert_eq!(t.cover, "big.jpg");
         assert_eq!(t.duration, 200);

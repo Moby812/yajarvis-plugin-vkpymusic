@@ -304,24 +304,15 @@ fn run_curl_inner(
         return checked_segment_response(output);
     }
 
-    // Если тело пустое — выводим диагностику: код возврата и stderr (иначе
-    // непонятно, что вернул curl).
+    // Для диагностики пустого ответа достаточно кода завершения.
     if output.stdout.is_empty() {
         let code = output
             .status
             .code()
             .map(|c| c.to_string())
             .unwrap_or_else(|| "?".into());
-        if url.contains("access_token=") || url.contains("access_key=") {
-            // URL и stderr запроса к VK не должны утечь в диагностику.
-            eprintln!("vkpymusic: curl пустой ответ VK (exit {code})");
-        } else {
-            let err = String::from_utf8_lossy(&output.stderr);
-            eprintln!(
-                "vkpymusic: curl пустой ответ (exit {code}), url={url}\nstderr: {}",
-                err.trim()
-            );
-        }
+        // Подписанный адрес CDN и параметры авторизации могут попасть и в stderr.
+        eprintln!("vkpymusic: curl вернул пустой ответ (exit {code})");
     }
 
     Ok(output.stdout)

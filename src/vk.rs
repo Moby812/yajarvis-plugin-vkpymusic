@@ -408,11 +408,32 @@ fn playlist_track(v: &Value) -> Option<Track> {
     track_from(v).map(with_catalog_id)
 }
 
-pub(crate) fn with_catalog_id(mut t: Track) -> Track {
-    if t.owner_id != 0 && t.audio_id > 0 {
-        // Числовые ID аудио могут совпадать у разных владельцев.
-        t.id = format!("vktrack:{}:{}", t.owner_id, t.audio_id);
+pub(crate) fn track_id(owner: i64, audio: i64, artist: &str, title: &str) -> String {
+    if owner != 0 && audio > 0 {
+        format!("vktrack:{owner}:{audio}")
+    } else if audio > 0 {
+        audio.to_string()
+    } else {
+        format!("{artist}|{title}")
     }
+}
+
+impl Track {
+    /// Старые панели хранят owner_audio или только число. Сам кеш всегда
+    /// использует полный ключ, а не его сокращённый вариант.
+    pub(crate) fn matches_id(&self, id: &str) -> bool {
+        if self.id == id { return true; }
+        if self.audio_id <= 0 { return false; }
+        let (owner, audio) = match id.split_once('_') {
+            Some((owner, audio)) => (owner.parse::<i64>().ok(), audio),
+            None => (Some(self.owner_id), id),
+        };
+        owner == Some(self.owner_id) && audio.parse::<i64>() == Ok(self.audio_id)
+    }
+}
+
+pub(crate) fn with_catalog_id(mut t: Track) -> Track {
+    t.id = track_id(t.owner_id, t.audio_id, &t.artist, &t.title);
     t
 }
 
@@ -518,11 +539,7 @@ fn track_from(v: &Value) -> Option<Track> {
     let owner_id = v.get("owner_id").and_then(Value::as_i64).unwrap_or(0);
     let audio_id = v.get("id").and_then(Value::as_i64).unwrap_or(0);
     // Если числового id нет, генерируем стабильный ключ из title+artist.
-    let id = if audio_id != 0 {
-        audio_id.to_string()
-    } else {
-        format!("{}|{}", artist, title)
-    };
+    let id = track_id(owner_id, audio_id, &artist, &title);
     let (cover, ring_cover) = track_covers(v);
     Some(Track {
         id,
