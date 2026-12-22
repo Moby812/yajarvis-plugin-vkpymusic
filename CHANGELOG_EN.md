@@ -2,7 +2,7 @@
 
 [Back to the guide](README_EN.md) · [Русский](CHANGELOG.md)
 
-## Version 1.6.0
+## Version 2.0.0
 
 - Upgraded to `jarvis-plugin-sdk` 0.11.2 and **API 2** (`serve_rpc`, minimum YaJarvis version **0.11.2**). Network and blocking operations now run on `spawn_blocking`, keeping pause, stop, volume and dialog events responsive during playlist and library fetches.
 - Removed network calls from fast voice commands (`command`, 2 s timeout) so My Mix, 2FA code submission and token checks can no longer trigger supervisor restarts. Added the `vk_check_token` tool.
