@@ -1,11 +1,14 @@
-//! Запуск бандл-бинаря curl_chrome110 (проект curl-impersonate).
+//! Запуск бандл-бинаря curl-impersonate с TLS/HTTP2-отпечатком Chrome 110.
 //!
 //! VK отклоняет запросы, чей TLS-отпечаток (JA3/JA4) и HTTP/2-заголовки выглядят
-//! как у ботов (обычный curl, ureq). Библиотека vkpymusic обходит это через
-//! `curl_cffi` с `impersonate="chrome110"`. Плагин делает то же самое, но бандлит
-//! бинарь `curl_chrome110` и вызывает его для всех запросов к oauth и API аудио.
+//! как у ботов (обычный curl, ureq). Плагин бандлит статический бинарь
+//! `curl-impersonate` и корневые сертификаты `cacert.pem`, передавая URL и тело
+//! POST через stdin (`--config -`), чтобы секреты не попадали в `/proc/<pid>/cmdline`.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 
 /// User-Agent мобильного VK-клиента, как в TokenReceiver (VkMobileClient).
 const USER_AGENT: &str =
@@ -25,65 +28,88 @@ const INTERNAL_USER_AGENT: &str =
 /// установкой.
 const DEVICE_FILE: &str = "vk_device.txt";
 
-/// Гарантировать право на исполнение для curl_chrome110 и curl-impersonate.
-/// Некоторые zip-установщики плагинов не сохраняют exec-бит, и запуск падает
-/// с "Permission denied (os error 13)". Поэтому выставляем его перед каждым запуском.
-///
-/// `bin` — путь к каталогу бандла (`<data>/../curl-impersonate`). Внутри лежат
-/// два файла: обёртка `curl_chrome110` и сам бинарь `curl-impersonate`.
-///
-/// ВАЖНО: раньше здесь вызывался `canonicalize(bin)` и результат трактовался как
-/// файл-обёртка. Если `bin` — каталог (а это штатная раскладка плагина), то
-/// `canonicalize` возвращает сам каталог, и `Command::new` пытался запустить
-/// каталог: «Permission denied (os error 13)». Теперь ищем исполняемые файлы
-/// внутри каталога, а если передан файл — работаем с ним и его соседом.
+const SYSTEM_CA_BUNDLES: &[&str] = &[
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/ssl/cert.pem",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Bundle {
+    exe: PathBuf,
+    cacert: PathBuf,
+}
+
+static BUNDLE: OnceLock<Bundle> = OnceLock::new();
+
 #[cfg(unix)]
-fn ensure_executable(bin: &Path) -> Result<(), String> {
+fn ensure_executable(exe: &Path) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
 
-    let path = std::fs::canonicalize(bin)
-        .map_err(|e| format!("не найден бандл curl-impersonate: {e}"))?;
-
-    // Каталог бандла: передан каталог — берём его, передан файл — его каталог.
-    let dir = if path.is_dir() {
-        path
-    } else {
-        path.parent()
-            .ok_or_else(|| "нет каталога бандла".to_string())?
-            .to_path_buf()
-    };
-
-    // Оба файла бандла: обёртка и сам бинарь. Отсутствие хотя бы одного — ошибка:
-    // без бинаря обёртка всё равно не запустится, а понятное сообщение лучше
-    // «Permission denied».
-    let files = [dir.join("curl_chrome110"), dir.join("curl-impersonate")];
-    for f in &files {
-        if !f.is_file() {
-            return Err(format!("в бандле нет файла {}", f.display()));
-        }
-    }
-
-    for f in &files {
-        let mut perm = std::fs::metadata(f)
-            .map_err(|e| format!("метаданные {}: {e}", f.display()))?
-            .permissions();
-        perm.set_mode(perm.mode() | 0o111); // +x
-        std::fs::set_permissions(f, perm).map_err(|e| format!("chmod {}: {e}", f.display()))?;
+    let mut perm = std::fs::metadata(exe)
+        .map_err(|e| format!("метаданные {}: {e}", exe.display()))?
+        .permissions();
+    if perm.mode() & 0o111 != 0o111 {
+        perm.set_mode(perm.mode() | 0o111);
+        std::fs::set_permissions(exe, perm)
+            .map_err(|e| format!("chmod {}: {e}", exe.display()))?;
     }
     Ok(())
 }
 
 #[cfg(not(unix))]
-fn ensure_executable(_bin: &Path) -> Result<(), String> {
+fn ensure_executable(_exe: &Path) -> Result<(), String> {
     Ok(())
+}
+
+/// Найти `cacert.pem` рядом с `curl-impersonate` или в системных путях.
+fn find_cacert(bundle_dir: &Path) -> Result<PathBuf, String> {
+    let bundled = bundle_dir.join("cacert.pem");
+    if bundled.is_file() {
+        return Ok(bundled);
+    }
+    for candidate in SYSTEM_CA_BUNDLES {
+        let p = Path::new(candidate);
+        if p.is_file() {
+            return Ok(p.to_path_buf());
+        }
+    }
+    Err(format!(
+        "не найден файл корневых сертификатов cacert.pem (ожидался в {})",
+        bundle_dir.display()
+    ))
+}
+
+/// Разрешить путь к бинарю `curl-impersonate`, проверить права `+x` и найти `cacert.pem`.
+/// Вызывается один раз за жизнь процесса и кешируется в `BUNDLE`.
+fn resolve_bundle(imp: &Path) -> Result<Bundle, String> {
+    let path = std::fs::canonicalize(imp)
+        .map_err(|e| format!("не найден бандл curl-impersonate: {e}"))?;
+    let exe = resolve_exe(&path);
+    if !exe.is_file() {
+        return Err(format!("в бандле нет файла {}", exe.display()));
+    }
+    ensure_executable(&exe)?;
+    let dir = exe
+        .parent()
+        .ok_or_else(|| "нет каталога бандла".to_string())?;
+    let cacert = find_cacert(dir)?;
+    Ok(Bundle { exe, cacert })
+}
+
+fn bundle() -> Result<&'static Bundle, String> {
+    if let Some(b) = BUNDLE.get() {
+        return Ok(b);
+    }
+    let dir = std::env::current_dir().map_err(|_| "Нет текущего каталога.".to_string())?;
+    let imp = dir.join("..").join("curl-impersonate");
+    let resolved = resolve_bundle(&imp)?;
+    Ok(BUNDLE.get_or_init(|| resolved))
 }
 
 /// Выполнить GET-запрос к VK и вернуть тело ответа (stdout).
 ///
-/// Обёртка curl_chrome110 имитирует Chrome на десктопе (Windows) и шлёт
-/// браузерные заголовки, из-за чего VK отказывает аудио-методам («приложение
-/// недоступно для прослушивания музыки»). Поэтому здесь вызывается сам бинарь
-/// `curl-impersonate` с TLS/HTTP2-флагами Chrome 110 (тот же отпечаток), но с
+/// Вызывается сам бинарь `curl-impersonate` с TLS/HTTP2-флагами Chrome 110 и
 /// мобильными VK-заголовками — как у curl_cffi(impersonate="chrome110") в vkpymusic.
 ///
 /// Обрабатываются все HTTP-статусы: VK возвращает полезное тело даже при 401/403.
@@ -93,59 +119,48 @@ pub fn get_text(url: &str) -> Result<String, String> {
 }
 
 /// Выполнить GET-запрос и вернуть сырые байты тела ответа.
-/// Используется для скачивания mp3: VK-CDN тоже может отвергнуть обычный ureq,
+/// Используется для скачивания mp3: VK-CDN тоже может отвергнуть обычный клиент,
 /// поэтому качаем через curl-impersonate с тем же мобильным UA и отпечатком Chrome 110.
 pub fn get_bytes(url: &str) -> Result<Vec<u8>, String> {
-    let dir = std::env::current_dir().map_err(|_| "Нет текущего каталога.".to_string())?;
-    let imp = dir.join("..").join("curl-impersonate");
-    ensure_executable(&imp)?;
-
-    let output = run_curl(&imp, &[], false, url, 60)?;
-
-    Ok(output)
+    let b = bundle()?;
+    run_curl(b, &[], false, url, None, 60)
 }
 
 /// У HLS тело пригодно для декодирования только после успешной передачи.
 pub(crate) fn get_hls_segment(url: &str) -> Result<Vec<u8>, String> {
-    let dir = std::env::current_dir().map_err(|_| "Нет текущего каталога.".to_string())?;
-    let imp = dir.join("..").join("curl-impersonate");
-    ensure_executable(&imp)?;
-    run_curl_inner(&imp, &["--fail", "--connect-timeout", "3"], false, url, 8, true)
+    let b = bundle()?;
+    run_curl_inner(b, &["--fail", "--connect-timeout", "3"], false, url, None, 8, true)
 }
 
 /// Библиотека должна ответить до тайм-аута вызова плагина.
 pub(crate) fn get_text_limited(url: &str, seconds: u64) -> Result<String, String> {
-    let dir = std::env::current_dir().map_err(|_| "Нет текущего каталога.".to_string())?;
-    let imp = dir.join("..").join("curl-impersonate");
-    ensure_executable(&imp)?;
-    let bytes = run_curl(&imp, &[], false, url, seconds)?;
+    let b = bundle()?;
+    let bytes = run_curl(b, &[], false, url, None, seconds)?;
     if bytes.is_empty() { return Err("VK не прислал ответ за отведённое время.".into()); }
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Выполнить POST-запрос с телом `application/x-www-form-urlencoded`.
 ///
-/// Используется для внутреннего музыкального API VK (`api.vk.ru`, `v=8.154`):
+/// Используется для внутреннего музыкального API VK (`api.vk.ru`):
 /// эти методы принимаются только POST-ом и только с заголовками Android-клиента.
+/// Тело запроса (включая `access_token`) передаётся через stdin (`--config -`),
+/// а не в аргументах командной строки.
 pub(crate) fn post_form(url: &str, body: &str, headers: &[(&str, &str)], seconds: u64) -> Result<Vec<u8>, String> {
-    let dir = std::env::current_dir().map_err(|_| "Нет текущего каталога.".to_string())?;
-    let imp = dir.join("..").join("curl-impersonate");
-    ensure_executable(&imp)?;
+    let b = bundle()?;
 
     let mut args: Vec<String> = vec![
         "--request".into(),
         "POST".into(),
         "--header".into(),
         "Content-Type: application/x-www-form-urlencoded".into(),
-        "--data-raw".into(),
-        body.to_string(),
     ];
     for (k, v) in headers {
         args.push("--header".into());
         args.push(format!("{}: {}", k, v));
     }
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    run_curl(&imp, &refs, true, url, seconds)
+    run_curl(b, &refs, true, url, Some(body), seconds)
 }
 
 /// Заголовки Android-клиента для внутреннего музыкального API.
@@ -205,13 +220,8 @@ fn random_device_id() -> String {
 
 /// Путь, который нужно передать в `Command::new`.
 ///
-/// `imp` — каталог бандла (`<data>/../curl-impersonate`), но может прийти и
-/// файл-обёртка. Если это каталог, запускаем бинарь `curl-impersonate` внутри
-/// него; иначе — переданный путь как есть.
-///
-/// Регрессия: раньше путь не разрешался и в `Command::new` попадал каталог —
-/// ядро пыталось выполнить его и падало с «Permission denied (os error 13)»,
-/// из-за чего не работал ни один запрос к VK.
+/// `imp` — либо сам бинарь (`<data>/../curl-impersonate`), либо каталог бандла.
+/// Если передан каталог, запускаем `curl-impersonate` внутри него.
 fn resolve_exe(imp: &Path) -> PathBuf {
     if imp.is_dir() {
         imp.join("curl-impersonate")
@@ -220,30 +230,63 @@ fn resolve_exe(imp: &Path) -> PathBuf {
     }
 }
 
+/// Экранирование значения для двойных кавычек в формате `curl --config`.
+fn curl_config_escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\r' => out.push_str("\\r"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\0' => {}
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Сформировать stdin-конфигурацию curl: URL и POST-данные передаются через
+/// канал stdin (`--config -`), поэтому токены, пароли и подписанные ссылки не
+/// светятся в `/proc/<pid>/cmdline`.
+fn build_config(url: &str, post_body: Option<&str>) -> String {
+    let mut cfg = format!("url = \"{}\"\n", curl_config_escape(url));
+    if let Some(body) = post_body {
+        cfg.push_str(&format!("data-raw = \"{}\"\n", curl_config_escape(body)));
+    }
+    cfg
+}
+
 /// Общая обёртка запуска curl-impersonate с отпечатком Chrome 110.
 fn run_curl(
-    imp: &Path,
+    bundle: &Bundle,
     extra: &[&str],
     custom_headers: bool,
     url: &str,
+    post_body: Option<&str>,
     seconds: u64,
 ) -> Result<Vec<u8>, String> {
-    run_curl_inner(imp, extra, custom_headers, url, seconds, false)
+    run_curl_inner(bundle, extra, custom_headers, url, post_body, seconds, false)
 }
 
-fn curl_command(imp: &Path, extra: &[&str], custom_headers: bool, seconds: u64, encoding: &str) -> std::process::Command {
-    let exe = resolve_exe(imp);
-    let mut cmd = std::process::Command::new(&exe);
+fn curl_command(
+    bundle: &Bundle,
+    extra: &[&str],
+    custom_headers: bool,
+    seconds: u64,
+    encoding: &str,
+) -> Command {
+    let mut cmd = Command::new(&bundle.exe);
     cmd.arg("--silent")
-        // -k: статический musl-бинарь не встраивает корневые CA-сертификаты, а на
-        // колонке системного CA-бандла нет — curl падает с exit 77 (CURLE_SSL_CACERT_BADFILE).
-        // Отключение проверки сертификата НЕ меняет TLS-отпечаток (JA3/JA4), т.к. тот
-        // задаётся ciphers/расширениями в ClientHello — имитация Chrome 110 сохраняется.
-        .arg("--insecure")
+        // Проверяем сертификат сервера по бандлу cacert.pem (Mozilla CA).
+        // Это не влияет на TLS-отпечаток (JA3/JA4), который формируется в ClientHello.
+        .arg("--cacert")
+        .arg(&bundle.cacert)
         .arg("--location")
         .arg("--max-time")
         .arg(seconds.to_string())
-        // TLS/HTTP2-отпечаток Chrome 110 (как в обёртке curl_chrome110)
+        // TLS/HTTP2-отпечаток Chrome 110
         .arg("--ciphers")
         .arg("TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-RSA-AES128-SHA:ECDHE-RSA-AES256-SHA:AES128-GCM-SHA256:AES256-GCM-SHA384:AES128-SHA:AES256-SHA")
         .arg("--split-cookies")
@@ -274,9 +317,7 @@ fn curl_command(imp: &Path, extra: &[&str], custom_headers: bool, seconds: u64, 
             .arg("-H")
             .arg("Accept-Language: ru-RU,ru;q=0.9")
             .arg("-H")
-            .arg(format!("Accept-Encoding: {encoding}"))
-            .arg("-H")
-            .arg("Connection: keep-alive");
+            .arg(format!("Accept-Encoding: {encoding}"));
     }
 
     for a in extra {
@@ -287,22 +328,36 @@ fn curl_command(imp: &Path, extra: &[&str], custom_headers: bool, seconds: u64, 
 }
 
 fn run_curl_inner(
-    imp: &Path,
+    bundle: &Bundle,
     extra: &[&str],
     custom_headers: bool,
     url: &str,
+    post_body: Option<&str>,
     seconds: u64,
     require_complete: bool,
 ) -> Result<Vec<u8>, String> {
-    let mut cmd = curl_command(imp, extra, custom_headers, seconds.max(1), "gzip, deflate, br");
-    let output = cmd
+    let mut cmd = curl_command(bundle, extra, custom_headers, seconds.max(1), "gzip, deflate, br");
+    let config = build_config(url, post_body);
+    let mut child = cmd
         // Собираем тело в stdout отдельно от диагностики (--fail выключен,
         // чтобы читать JSON даже при ошибках статуса).
         .arg("--output")
         .arg("-")
-        .arg(url)
-        .output()
+        .arg("--config")
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("Не удалось запустить curl-impersonate: {e}"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(config.as_bytes());
+    }
+
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("Ошибка ожидания curl-impersonate: {e}"))?;
 
     if require_complete {
         // Не пишем подписанную ссылку и stderr curl в журнал.
@@ -333,18 +388,25 @@ pub(crate) struct Media<'a> {
 
 impl<'a> Media<'a> {
     pub(crate) fn open(url: &str, offset: usize, cancelled: &'a dyn Fn() -> bool) -> std::io::Result<Self> {
-        use std::{io::Error, process::Stdio};
+        use std::io::Error;
         if cancelled() { return Err(Error::other("загрузка отменена")); }
-        let imp = std::env::current_dir()?.join("../curl-impersonate");
-        ensure_executable(&imp).map_err(Error::other)?;
+        let b = bundle().map_err(Error::other)?;
         // Потребитель читает MP3 в темпе воспроизведения. Ограничиваем ожидание
         // очередного блока, а не время жизни соединения целиком.
-        let mut cmd = curl_command(&imp, &["--fail", "--connect-timeout", "4"], false, 0, "identity");
+        let mut cmd = curl_command(b, &["--fail", "--connect-timeout", "4"], false, 0, "identity");
         if offset != 0 {
             cmd.args(["--include", "--range", &format!("{offset}-")]);
         }
-        let child = cmd.args(["--output", "-", "--url", url])
-            .stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+        let config = build_config(url, None);
+        let mut child = cmd
+            .args(["--output", "-", "--config", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(config.as_bytes())?;
+        }
         Ok(Self { child, cancelled, done: false })
     }
 }
@@ -431,31 +493,39 @@ mod tests {
         assert_eq!(checked_segment_response(response(0, b"complete")).unwrap(), b"complete");
     }
 
-    /// Регрессия: `run_curl` должен запускать ФАЙЛ бандла, а не каталог.
-    ///
-    /// Раньше в `Command::new` попадал каталог `<data>/../curl-impersonate`, и
-    /// любой запрос к VK падал с «Permission denied (os error 13)»: ядро
-    /// пыталось выполнить каталог. Тест фиксирует, что путь резолвится в файл.
+    /// Регрессия: `resolve_bundle` должен резолвить бинарь и `cacert.pem` и не требовать `curl_chrome110`.
     #[test]
-    fn resolves_bundle_dir_to_executable() {
+    fn resolves_bundle_dir_and_cacert_without_wrapper() {
         let dir = std::env::temp_dir().join(format!("vkpymusic-curl-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
-        // Каталог бандла с двумя файлами, как в релизном архиве.
-        let wrapper = dir.join("curl_chrome110");
         let binary = dir.join("curl-impersonate");
-        std::fs::write(&wrapper, b"#!/bin/sh\n").unwrap();
+        let cacert = dir.join("cacert.pem");
         std::fs::write(&binary, b"#!/bin/sh\n").unwrap();
+        std::fs::write(&cacert, b"-----BEGIN CERTIFICATE-----\n").unwrap();
 
-        // Передан каталог — запускать нужно файл внутри, а не сам каталог.
-        let resolved = resolve_exe(&dir);
-        assert_eq!(resolved, binary);
-        assert!(resolved.is_file(), "должен резолвиться в файл, а не в каталог");
-
-        // Передан файл — возвращается он сам.
-        assert_eq!(resolve_exe(&binary), binary);
+        let from_dir = resolve_bundle(&dir).unwrap();
+        let from_file = resolve_bundle(&binary).unwrap();
+        let expected_exe = std::fs::canonicalize(&binary).unwrap();
+        let expected_ca = std::fs::canonicalize(&cacert).unwrap();
+        assert_eq!(from_dir.exe, expected_exe);
+        assert_eq!(from_dir.cacert, expected_ca);
+        assert_eq!(from_file, from_dir);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_escapes_special_chars_and_keeps_secrets_in_stdin_format() {
+        let cfg = build_config(
+            "https://oauth.vk.com/token?password=a\"b\\c\n",
+            Some("access_token=secret\"1&v=5.131"),
+        );
+        assert_eq!(
+            cfg,
+            "url = \"https://oauth.vk.com/token?password=a\\\"b\\\\c\\n\"\n\
+             data-raw = \"access_token=secret\\\"1&v=5.131\"\n"
+        );
     }
 }

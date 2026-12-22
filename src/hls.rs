@@ -251,15 +251,39 @@ fn attr<'a>(body: &'a str, name: &str) -> Option<String> {
     None
 }
 
-/// Склеить относительный URL с базой.
+/// Склеить относительный URL с базой без двойного слеша и с учётом корневых путей.
 fn join_url(base: &str, rel: &str) -> String {
     if rel.starts_with("http://") || rel.starts_with("https://") {
         return rel.to_string();
     }
-    let rel = rel.trim_start_matches('/');
-    let slash = base.rfind('/');
-    match slash {
-        Some(idx) => format!("{}/{}", &base[..idx + 1], rel),
+    if rel.starts_with("//") {
+        if let Some((scheme, _)) = base.split_once("://") {
+            return format!("{scheme}:{rel}");
+        }
+        return format!("https:{rel}");
+    }
+    // Убираем query/fragment базы, чтобы `/` внутри параметров не ломал каталог.
+    let base_clean = base.split(['?', '#']).next().unwrap_or(base);
+    if rel.starts_with('/') {
+        if let Some(scheme_end) = base_clean.find("://") {
+            let after_scheme = scheme_end + 3;
+            let origin_end = base_clean[after_scheme..]
+                .find('/')
+                .map(|i| after_scheme + i)
+                .unwrap_or(base_clean.len());
+            return format!("{}{}", &base_clean[..origin_end], rel);
+        }
+        return rel.to_string();
+    }
+    if let Some(scheme_end) = base_clean.find("://") {
+        let after_scheme = scheme_end + 3;
+        return match base_clean[after_scheme..].rfind('/') {
+            Some(idx) => format!("{}{}", &base_clean[..=after_scheme + idx], rel),
+            None => format!("{base_clean}/{rel}"),
+        };
+    }
+    match base_clean.rfind('/') {
+        Some(idx) => format!("{}{}", &base_clean[..=idx], rel),
         None => rel.to_string(),
     }
 }
@@ -566,6 +590,30 @@ mod recovery_tests {
         }, &|| cancelled.get(), |_| cancelled.set(true)).unwrap();
         assert!(result.is_none());
         assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn join_url_avoids_double_slash_and_handles_root_relative_and_query_paths() {
+        assert_eq!(
+            join_url("https://cdn.example/dir/index.m3u8?token=a/b", "seg0.ts"),
+            "https://cdn.example/dir/seg0.ts"
+        );
+        assert_eq!(
+            join_url("https://cdn.example/dir/index.m3u8", "/root/seg0.ts"),
+            "https://cdn.example/root/seg0.ts"
+        );
+        assert_eq!(
+            join_url("https://cdn.example/dir/index.m3u8", "//other.cdn/seg0.ts"),
+            "https://other.cdn/seg0.ts"
+        );
+        assert_eq!(
+            join_url("https://cdn.example", "seg0.ts"),
+            "https://cdn.example/seg0.ts"
+        );
+        assert_eq!(
+            join_url("https://cdn.example/dir/index.m3u8", "https://abs.cdn/x.ts"),
+            "https://abs.cdn/x.ts"
+        );
     }
 
     #[test]

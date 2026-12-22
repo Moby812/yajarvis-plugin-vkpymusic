@@ -1,7 +1,0 @@
-requests>=2.34.2
-aiofiles>=25.1.0
-selenium>=4.44.0
-webdriver-manager>=4.1.1
-curl-cffi>=0.15.0
-av>=17.0.1
-cryptography>=42.0.0

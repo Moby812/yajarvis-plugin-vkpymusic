@@ -114,7 +114,6 @@ impl AplayControl {
 
 pub struct Player {
     now: Mutex<Now>,
-    artwork: crate::artwork::RingArtwork,
     /// Текущий трек (для перемотки). None — ничего не играет/не выбрано.
     current: Mutex<Option<Track>>,
     /// PID дочернего aplay текущего сеанса.
@@ -154,7 +153,6 @@ impl Player {
     pub fn new() -> Arc<Player> {
         Arc::new(Player {
             now: Mutex::new(Now::default()),
-            artwork: crate::artwork::RingArtwork::default(),
             current: Mutex::new(None),
             aplay_pid: AtomicU32::new(0),
             aplay_gate: Mutex::new(AplayControl::default()),
@@ -174,13 +172,7 @@ impl Player {
     }
 
     pub fn status(&self) -> Now {
-        let mut now = self.now.lock().unwrap().clone();
-        if now.playing && now.ring_cover.is_empty()
-            && let Some(thumbnail) = self.artwork.current(&now.id, &now.cover)
-        {
-            now.ring_cover = thumbnail;
-        }
-        now
+        self.now.lock().unwrap().clone()
     }
 
     /// Текущий трек (клонируется) или None, если ничего не играет/не выбрано.
@@ -236,9 +228,6 @@ impl Player {
             liked: track.liked,
         };
         *self.paused_pos.lock().unwrap() = offset;
-        self.artwork.select(crate::artwork::ArtworkKey::for_track(
-            &track.id, &track.cover, &track.ring_cover,
-        ));
 
         if record {
             let mut rec = self.recent.lock().unwrap();
@@ -279,24 +268,26 @@ impl Player {
             })
             ?;
         *self.pcm_trace.lock().unwrap() = Some((generation, Arc::clone(&trace)));
-        let player = Arc::downgrade(self);
-        let trace = Arc::downgrade(&trace);
-        let _ = std::thread::Builder::new().name("vk-pcm-diag".into()).stack_size(128 * 1024).spawn(move || {
-            loop {
-                {
-                    let (Some(player), Some(trace)) = (player.upgrade(), trace.upgrade()) else { break };
-                    let active = player.pcm_trace.lock().unwrap().as_ref()
-                        .is_some_and(|(g, t)| *g == generation && Arc::ptr_eq(t, &trace));
-                    if !active || player.generation.load(Ordering::SeqCst) != generation { break; }
-                    let pid = player.aplay_pid.load(Ordering::SeqCst);
-                    trace.sample(pid);
-                    if trace.startup_stalled(pid) {
-                        player.recover_pcm_start(generation, pid, &trace);
+        if pcm_diag::available() {
+            let player = Arc::downgrade(self);
+            let trace = Arc::downgrade(&trace);
+            let _ = std::thread::Builder::new().name("vk-pcm-diag".into()).stack_size(128 * 1024).spawn(move || {
+                loop {
+                    {
+                        let (Some(player), Some(trace)) = (player.upgrade(), trace.upgrade()) else { break };
+                        let active = player.pcm_trace.lock().unwrap().as_ref()
+                            .is_some_and(|(g, t)| *g == generation && Arc::ptr_eq(t, &trace));
+                        if !active || player.generation.load(Ordering::SeqCst) != generation { break; }
+                        let pid = player.aplay_pid.load(Ordering::SeqCst);
+                        trace.sample(pid);
+                        if trace.startup_stalled(pid) {
+                            player.recover_pcm_start(generation, pid, &trace);
+                        }
                     }
+                    std::thread::sleep(pcm_diag::INTERVAL);
                 }
-                std::thread::sleep(pcm_diag::INTERVAL);
-            }
-        });
+            });
+        }
         Ok(())
     }
 
@@ -361,9 +352,6 @@ impl Player {
         let mut n = self.now.lock().unwrap();
         n.playing = can_retry;
         n.paused = can_retry;
-        if !can_retry {
-            self.artwork.select(None);
-        }
     }
 
     fn clamp_position(secs: f64, duration: u64) -> f64 {
@@ -866,7 +854,7 @@ impl Player {
     fn stream(
         self: Arc<Self>, track: Track, gen_id: u32, offset_secs: f64, retry_at: &mut Option<f64>, trace: &Trace,
     ) -> Result<(), String> {
-        let current = || self.generation.load(Ordering::SeqCst) != gen_id;
+        let current = || self.generation.load(Ordering::Acquire) != gen_id;
 
         let key = Key::from(&track);
         if key.hls() || self.cache.list(&key).is_some() {
@@ -937,7 +925,7 @@ impl Player {
         trace: &Trace,
         manifest: Option<Vec<u8>>,
     ) -> Result<(), String> {
-        let current = || self.generation.load(Ordering::SeqCst) != gen_id;
+        let current = || self.generation.load(Ordering::Acquire) != gen_id;
         let key = Key::from(track);
         let ticket = Ticket::Playing(gen_id);
         trace.phase("hls-playlist", None);
@@ -1274,10 +1262,35 @@ fn scale_sample(sample: i16, gain: &mut f32, target: f32) -> i16 {
     (sample as f32 * *gain).round() as i16
 }
 
-/// Ресемплировать моно PCM s16 до OUT_RATE и записать в aplay через `sink`.
+/// Линейная интерполяция одного выходного сэмпла для `sample_rate` → `OUT_RATE`.
+#[inline]
+fn resample_linear(acc: &[i16], i: u64, sample_rate: usize) -> i16 {
+    let last = acc.len() - 1;
+    if sample_rate == OUT_RATE {
+        return acc[(i as usize).min(last)];
+    }
+    let out_rate = OUT_RATE as u64;
+    let num = i * sample_rate as u64;
+    let idx = (num / out_rate) as usize;
+    let rem = (num % out_rate) as i64;
+    let s0 = acc[idx.min(last)] as i64;
+    if rem == 0 || idx >= last {
+        return s0 as i16;
+    }
+    let s1 = acc[idx + 1] as i64;
+    let diff = (s1 - s0) * rem;
+    let half = (out_rate / 2) as i64;
+    let rounded = if diff >= 0 {
+        (diff + half) / out_rate as i64
+    } else {
+        (diff - half) / out_rate as i64
+    };
+    (s0 + rounded).clamp(i16::MIN as i64, i16::MAX as i64) as i16
+}
+
+/// Ресемплировать моно PCM s16 до OUT_RATE (линейная интерполяция) и записать в aplay через `sink`.
 /// `start_secs` — с какой позиции начать (перемотка). `cancel` — проверка
-/// отмены (поколение). Разрыв канала (broken pipe) обрабатывает сам `sink`,
-/// перезапуская aplay, поэтому ошибка здесь возникает только при повторном сбое.
+/// отмены (поколение), вызывается раз на буфер (~85 мс), а не на каждый сэмпл.
 fn write_pcm(
     sink: &mut AplaySink,
     acc: &[i16],
@@ -1286,6 +1299,9 @@ fn write_pcm(
     cancel: &dyn Fn() -> bool,
     trace: &Trace,
 ) -> std::io::Result<()> {
+    if acc.is_empty() || sample_rate == 0 || cancel() {
+        return Ok(());
+    }
     // Число выходных сэмплов зависит от соотношения частот: при апсемплинге
     // (44.1 кГц → 48 кГц) их больше, чем входных. Считаем по формуле, иначе
     // хвост трека обрезался.
@@ -1295,23 +1311,22 @@ fn write_pcm(
     let mut out_buf = Vec::with_capacity(8192);
     let mut target = sink.player.target_gain();
     while i < out_total {
-        let src = i * sample_rate as u64 / OUT_RATE as u64;
-        let s = acc[src.min(acc.len() as u64 - 1) as usize];
+        let s = resample_linear(acc, i, sample_rate);
         let s = if target == 1.0 && sink.gain == 1.0 { s } else {
             scale_sample(s, &mut sink.gain, target)
         };
         out_buf.extend_from_slice(&s.to_le_bytes());
+        i += 1;
         if out_buf.len() >= 8192 {
+            if cancel() {
+                return Ok(());
+            }
             trace.write_start();
             let result = sink.write_all(&out_buf);
             trace.write_end((result.is_ok() && !cancel()).then_some(out_buf.len()));
             result?;
             out_buf.clear();
             target = sink.player.target_gain();
-        }
-        i += 1;
-        if cancel() {
-            break;
         }
     }
     if !out_buf.is_empty() && !cancel() {
@@ -1383,12 +1398,22 @@ fn pid_alive(_pid: u32) -> bool {
     false
 }
 
+fn aplay_path() -> &'static str {
+    for candidate in ["/usr/bin/aplay", "/bin/aplay", "/usr/local/bin/aplay"] {
+        if Path::new(candidate).exists() {
+            return candidate;
+        }
+    }
+    "aplay"
+}
+
 fn spawn_aplay() -> Result<(Child, ChildStdin), String> {
-    let mut cmd = Command::new(if Path::new("/usr/bin/aplay").exists() {
-        "/usr/bin/aplay"
-    } else {
-        "aplay"
-    });
+    let exe = aplay_path();
+    let mut cmd = Command::new(exe);
+    if exe == "aplay" && std::env::var_os("PATH").is_none() {
+        // Ядро запускает Rust-плагин с env_clear(); без PATH поиск "aplay" всегда падает.
+        cmd.env("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+    }
     cmd.args([
         "-q",
         "-D",
@@ -1725,6 +1750,22 @@ mod tests {
             Err("aplay".into())
         });
         assert_eq!(result, Err("aplay".into()));
+    }
+
+    #[test]
+    fn linear_resampler_passes_48k_and_interpolates_upsampling() {
+        let ramp = [0i16, 1000, 2000, -1000];
+        assert_eq!(resample_linear(&ramp, 0, OUT_RATE), 0);
+        assert_eq!(resample_linear(&ramp, 1, OUT_RATE), 1000);
+        assert_eq!(resample_linear(&ramp, 3, OUT_RATE), -1000);
+        assert_eq!(resample_linear(&ramp, 99, OUT_RATE), -1000);
+
+        // 24 кГц → 48 кГц: нечётные индексы ровно посередине между соседними сэмплами.
+        assert_eq!(resample_linear(&ramp, 0, 24_000), 0);
+        assert_eq!(resample_linear(&ramp, 1, 24_000), 500);
+        assert_eq!(resample_linear(&ramp, 2, 24_000), 1000);
+        assert_eq!(resample_linear(&ramp, 3, 24_000), 1500);
+        assert_eq!(resample_linear(&ramp, 5, 24_000), 500);
     }
 
     #[test]
