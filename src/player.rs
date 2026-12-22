@@ -11,6 +11,7 @@ use std::path::Path;
 use std::process::{Child, ChildStderr, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::pcm_diag::{self, Trace};
 use crate::vk::Track;
@@ -18,6 +19,14 @@ use crate::preload::{Cache, Key, Ticket};
 
 /// Частота вывода (48 кГц, как у ядра OUT_RATE).
 pub(crate) const OUT_RATE: usize = 48000;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum TalkMode {
+    #[default]
+    Pause,
+    Duck,
+    Unchanged,
+}
 
 /// Состояние плеера, видимое из обработчика запросов.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -65,8 +74,25 @@ impl TalkPause {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(crate) enum Repeat {
+    #[default]
+    Off,
+    One,
+    All,
+}
+
+impl Repeat {
+    pub(crate) fn mode(self) -> &'static str {
+        match self { Self::Off => "off", Self::One => "one", Self::All => "all" }
+    }
+}
+
 #[derive(Default)]
 struct AplayControl {
+    repeat: Repeat,
+    // Уже сыгранная часть конечной очереди. Новые записи идут до следующего круга.
+    cycle: VecDeque<Track>,
     previous: VecDeque<Track>,
     pending_next: Option<u32>,
     pending_release: Vec<u32>,
@@ -97,6 +123,8 @@ pub struct Player {
     aplay_gate: Mutex<AplayControl>,
     pcm_trace: Mutex<Option<(u32, Arc<Trace>)>>,
     dialog_active: AtomicBool,
+    talk_mode: Mutex<TalkMode>,
+    gain: AtomicU32,
     paused: AtomicBool,
     /// Позиция (сек) на момент паузы. Пока пауза активна, `pos()` возвращает
     /// это значение вместо 0 — иначе полоска прогресса сбрасывается в начало.
@@ -111,7 +139,7 @@ pub struct Player {
     queue: Mutex<VecDeque<Track>>,
     /// Недавно проигранные треки («недавно играло»), свежие — в начале.
     /// Ограничено `RECENT_MAX`, чтобы кеш не рос бесконечно.
-    recent: Mutex<VecDeque<Track>>,
+    recent: Mutex<VecDeque<(Track, u64)>>,
     /// Трек, удалённый из очереди через `unqueue`. UI при клике по треку в
     /// «Очереди» сначала шлёт `unqueue`, потом `play_id` — сохранённый здесь
     /// трек позволяет `play_id` найти и проиграть его после удаления.
@@ -120,8 +148,7 @@ pub struct Player {
     refill: Mutex<Option<Arc<Mutex<Refill>>>>,
 }
 
-/// Максимум треков в списке «недавно играло» (в веб-панели ~12).
-const RECENT_MAX: usize = 12;
+pub(crate) const RECENT_MAX: usize = 50;
 
 impl Player {
     pub fn new() -> Arc<Player> {
@@ -133,6 +160,8 @@ impl Player {
             aplay_gate: Mutex::new(AplayControl::default()),
             pcm_trace: Mutex::new(None),
             dialog_active: AtomicBool::new(false),
+            talk_mode: Mutex::new(TalkMode::default()),
+            gain: AtomicU32::new(1.0f32.to_bits()),
             paused: AtomicBool::new(false),
             paused_pos: Mutex::new(0.0),
             generation: AtomicU32::new(0),
@@ -186,12 +215,12 @@ impl Player {
     fn play_at_locked(self: &Arc<Self>, track: Track, offset: f64, gate: &mut AplayControl) {
         if let Some(old) = self.current_track().filter(|old| old.id != track.id) {
             gate.previous.push_front(old);
-            gate.previous.truncate(RECENT_MAX);
+            gate.previous.truncate(12);
         }
-        self.start_track_locked(track, offset, gate);
+        self.start_track_locked(track, offset, gate, true);
     }
 
-    fn start_track_locked(self: &Arc<Self>, track: Track, offset: f64, gate: &mut AplayControl) {
+    fn start_track_locked(self: &Arc<Self>, track: Track, offset: f64, gate: &mut AplayControl, record: bool) {
         self.stop_locked(gate);
         *self.current.lock().unwrap() = Some(track.clone());
         let generation = self.generation.load(Ordering::SeqCst);
@@ -211,14 +240,12 @@ impl Player {
             &track.id, &track.cover, &track.ring_cover,
         ));
 
-        // Перемотка и повторный Play не дублируют трек в истории.
-        {
+        if record {
             let mut rec = self.recent.lock().unwrap();
-            rec.retain(|t| t.id != track.id);
-            rec.push_front(track.clone());
-            while rec.len() > RECENT_MAX {
-                rec.pop_back();
-            }
+            rec.retain(|(t, _)| t.id != track.id);
+            let ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
+            rec.push_front((track.clone(), ms as u64));
+            rec.truncate(RECENT_MAX);
         }
 
         if let Err(e) = self.spawn_track(track, generation, offset, false, false) {
@@ -275,6 +302,25 @@ impl Player {
 
     pub(crate) fn set_dialog_active(&self, active: bool) {
         self.dialog_active.store(active, Ordering::SeqCst);
+    }
+
+    pub(crate) fn set_talk_mode(&self, mode: TalkMode) {
+        *self.talk_mode.lock().unwrap() = mode;
+    }
+
+    pub(crate) fn talk_mode(&self) -> TalkMode {
+        *self.talk_mode.lock().unwrap()
+    }
+
+    pub(crate) fn set_gain(&self, gain: f64) {
+        self.gain.store((gain.clamp(0.0, 1.0) as f32).to_bits(), Ordering::Relaxed);
+    }
+
+    fn target_gain(&self) -> f32 {
+        if self.talk_mode() != TalkMode::Duck { return 1.0; }
+        let gain = f32::from_bits(self.gain.load(Ordering::Relaxed));
+        // На старом ядре события диалога могут приходить без volume.
+        if self.dialog_active.load(Ordering::Relaxed) { gain.min(0.18) } else { gain }
     }
 
     fn recover_pcm_start(self: &Arc<Self>, generation: u32, pid: u32, trace: &Trace) {
@@ -335,7 +381,8 @@ impl Player {
         if self.paused.load(Ordering::SeqCst) {
             *self.paused_pos.lock().unwrap() = target;
         } else {
-            self.play_at_locked(track, target, &mut gate);
+            // Перемотка не меняет время начала прослушивания.
+            self.start_track_locked(track, target, &mut gate, false);
         }
         true
     }
@@ -345,6 +392,7 @@ impl Player {
     pub fn play_queue(self: &Arc<Self>, first: Track, rest: Vec<Track>) {
         let mut gate = self.aplay_gate.lock().unwrap();
         self.clear_refill();
+        gate.cycle.clear();
         *self.removed.lock().unwrap() = None;
         *self.queue.lock().unwrap() = rest.into();
         self.play_at_locked(first, 0.0, &mut gate);
@@ -378,6 +426,7 @@ impl Player {
         F: Fn(u32) -> Result<(Vec<Track>, Option<u32>), String> + Send + 'static,
     {
         let mut gate = self.aplay_gate.lock().unwrap();
+        gate.cycle.clear();
         *self.refill.lock().unwrap() = Some(Arc::new(Mutex::new(Refill {
             append: next_append,
             load: Box::new(load),
@@ -394,6 +443,7 @@ impl Player {
         let mut gate = self.aplay_gate.lock().unwrap();
         let now = self.status();
         if !now.playing || now.id != seed { return false; }
+        gate.cycle.clear();
         *self.refill.lock().unwrap() = Some(Arc::new(Mutex::new(source)));
         *self.removed.lock().unwrap() = None;
         *self.queue.lock().unwrap() = rest.into();
@@ -402,7 +452,34 @@ impl Player {
     }
 
     pub(crate) fn can_next(&self) -> bool {
-        self.queue_len() > 0 || self.has_refill()
+        self.queue_len() > 0 || self.has_refill() || !self.aplay_gate.lock().unwrap().cycle.is_empty()
+    }
+
+    pub(crate) fn repeat(&self) -> Repeat {
+        self.aplay_gate.lock().unwrap().repeat
+    }
+
+    pub(crate) fn set_repeat(&self, repeat: Repeat) {
+        let mut gate = self.aplay_gate.lock().unwrap();
+        gate.repeat = repeat;
+        if repeat != Repeat::All { gate.cycle.clear(); }
+    }
+
+    fn next_locked(&self, gate: &mut AplayControl, at_end: bool) -> Option<Track> {
+        if at_end && gate.repeat == Repeat::One {
+            return self.current_track();
+        }
+        let cycle = gate.repeat == Repeat::All && !self.has_refill();
+        let mut queue = self.queue.lock().unwrap();
+        if cycle && (at_end || !queue.is_empty() || !gate.cycle.is_empty()) {
+            if let Some(current) = self.current_track() {
+                gate.cycle.push_back(current);
+            }
+            if queue.is_empty() {
+                std::mem::swap(&mut *queue, &mut gate.cycle);
+            }
+        }
+        queue.pop_front()
     }
 
     pub fn clear_refill(&self) {
@@ -468,7 +545,7 @@ impl Player {
         if !expected.is_empty() && !self.current_track().is_some_and(|t| t.matches_id(expected)) {
             return Err("Трек уже сменился.".into());
         }
-        let next = self.queue.lock().unwrap().pop_front();
+        let next = self.next_locked(&mut gate, false);
         if let Some(track) = next {
             self.play_at_locked(track.clone(), 0.0, &mut gate);
             return Ok(Some(track));
@@ -493,11 +570,17 @@ impl Player {
     pub fn previous(self: &Arc<Self>) -> bool {
         let mut gate = self.aplay_gate.lock().unwrap();
         let Some(track) = gate.previous.pop_front() else { return false };
+        if gate.cycle.back().is_some_and(|t| t.id == track.id) {
+            gate.cycle.pop_back();
+        } else if gate.repeat == Repeat::All && !self.has_refill() {
+            let mut queue = self.queue.lock().unwrap();
+            if queue.back().is_some_and(|t| t.id == track.id) { queue.pop_back(); }
+        }
         if let Some(current) = self.current_track() {
             self.queue.lock().unwrap().push_front(current);
         }
         // Не записываем обратный переход в историю, иначе «назад» зациклится.
-        self.start_track_locked(track, 0.0, &mut gate);
+        self.start_track_locked(track, 0.0, &mut gate, true);
         true
     }
 
@@ -513,7 +596,11 @@ impl Player {
 
     /// Недавно проигранные треки («недавно играло»), свежие — в начале.
     pub fn recent_tracks(&self, limit: usize) -> Vec<Track> {
-        self.recent.lock().unwrap().iter().take(limit).cloned().collect()
+        self.recent.lock().unwrap().iter().take(limit).map(|(t, _)| t.clone()).collect()
+    }
+
+    pub(crate) fn history(&self) -> Vec<(Track, u64)> {
+        self.recent.lock().unwrap().iter().cloned().collect()
     }
 
     pub(crate) fn legacy_ids(&self, audio: i64) -> Vec<String> {
@@ -524,7 +611,7 @@ impl Player {
         self.current.lock().unwrap().iter().for_each(&mut collect);
         self.removed.lock().unwrap().iter().for_each(&mut collect);
         self.queue.lock().unwrap().iter().for_each(&mut collect);
-        self.recent.lock().unwrap().iter().for_each(&mut collect);
+        self.recent.lock().unwrap().iter().for_each(|(t, _)| collect(t));
         ids
     }
 
@@ -546,7 +633,7 @@ impl Player {
             }
         }
         // Недавно играло.
-        self.recent.lock().unwrap().iter().find(|t| t.matches_id(id)).cloned()
+        self.recent.lock().unwrap().iter().find(|(t, _)| t.matches_id(id)).map(|(t, _)| t.clone())
     }
 
     /// Очистить очередь (при остановке/смене воспроизведения).
@@ -588,14 +675,18 @@ impl Player {
         true
     }
 
-    pub fn play_queued(self: &Arc<Self>, index: usize, expected: &str) -> bool {
+    pub fn play_queued(self: &Arc<Self>, index: usize, expected: Option<&str>) -> bool {
         let mut gate = self.aplay_gate.lock().unwrap();
+        let cycle = gate.repeat == Repeat::All && !self.has_refill();
         let mut q = self.queue.lock().unwrap();
-        if !q.get(index).is_some_and(|t| t.matches_id(expected)) {
+        if !q.get(index).is_some_and(|t| expected.is_none_or(|id| t.matches_id(id))) {
             return false;
         }
         let track = q.remove(index).unwrap();
         drop(q);
+        if cycle && let Some(old) = self.current_track() {
+            gate.cycle.push_back(old);
+        }
         // Переход внутри микса сохраняет источник подкачки.
         self.play_at_locked(track, 0.0, &mut gate);
         true
@@ -672,6 +763,8 @@ impl Player {
         self.clear_queue();
         *self.removed.lock().unwrap() = None;
         gate.previous.clear();
+        gate.cycle.clear();
+        gate.repeat = Repeat::Off;
         self.cache.cancel(true);
         *self.current.lock().unwrap() = None;
         *self.now.lock().unwrap() = Now::default();
@@ -869,38 +962,37 @@ impl Player {
         // Сколько секунд пропустить внутри первого сегмента.
         let skip_in_first = offset - pl.segment_start(start_seg);
 
-        // Не занимаем ALSA, пока не получили первый пригодный для вывода буфер.
         let mut output = None;
-        let mut seg = start_seg;
-        while seg < total {
-            if current() { return Ok(()); }
-            let pos = if seg == start_seg { offset } else { pl.segment_start(seg) };
-            *retry_at = Some(pos);
+        let load = |seg, stopped: &AtomicBool| {
+            let cancelled = || current() || stopped.load(Ordering::Acquire);
+            if cancelled() { return Ok(None); }
             let decode = |kind, bytes: &[u8]| {
-                trace.phase("hls-decode", Some(seg + 1));
                 if kind == crate::hls::STREAM_AAC { decode_aac(bytes) } else { decode_mp3(bytes) }
             };
-            let cached = self.cache.audio(&key, seg).and_then(|(kind, data)| decode(kind, &data).ok());
-            let decoded = if let Some(pcm) = cached {
-                Ok(Some(pcm))
-            } else {
-                let _priority = self.cache.demand();
-                pl.load_audio(seg, &current, |kind, audio| {
-                    let pcm = decode(kind, &audio)?;
-                    self.cache.save_audio(&key, ticket, seg, kind, audio);
-                    Ok(pcm)
-                }, || trace.phase("hls-download", Some(seg + 1)))
-            };
-            let (pcm, sample_rate) = match decoded {
-                Ok(Some(data)) => data,
-                Ok(None) => return Ok(()),
-                Err(e) => {
-                    if let Some(sink) = &output {
-                        AplaySink::mark_expected_stop(sink);
-                    }
-                    return Err(format!("HLS: сегмент {} из {} после трёх попыток: {e}. Пауза на {pos:.2} с", seg + 1, total));
+            if let Some((kind, data)) = self.cache.audio(&key, seg)
+                && let Ok(pcm) = decode(kind, &data)
+            {
+                return Ok(Some(pcm));
+            }
+            let _priority = self.cache.demand();
+            pl.load_audio(seg, &cancelled, |kind, audio| {
+                let pcm = decode(kind, &audio)?;
+                self.cache.save_audio(&key, ticket, seg, kind, audio);
+                Ok(pcm)
+            })
+        };
+        // Только поток вывода меняет позицию повтора и фазу диагностики.
+        // Ошибка загрузки следующего сегмента не обрывает текущий.
+        trace.phase("hls-prepare", Some(start_seg + 1));
+        pipe_segments(start_seg..total, load, |seg, decoded| {
+            let pos = if seg == start_seg { offset } else { pl.segment_start(seg) };
+            *retry_at = Some(pos);
+            let (pcm, sample_rate) = decoded.map_err(|e| {
+                if let Some(sink) = &output {
+                    AplaySink::mark_expected_stop(sink);
                 }
-            };
+                format!("HLS: сегмент {} из {} после трёх попыток: {e}. Пауза на {pos:.2} с", seg + 1, total)
+            })?;
             if output.is_none() {
                 trace.phase("aplay-open", None);
                 output = AplaySink::spawn(&self, gen_id, spawn_aplay)?;
@@ -909,8 +1001,13 @@ impl Player {
             let start_secs = if seg == start_seg { skip_in_first } else { 0.0 };
             write_pcm(sink, &pcm, sample_rate, start_secs, &current, trace)
                 .map_err(|e| format!("запись в aplay: {e}"))?;
-            seg += 1;
-        }
+            if seg + 1 < total {
+                *retry_at = Some(pl.segment_start(seg + 1));
+                trace.phase("hls-prepare", Some(seg + 2));
+            }
+            Ok(())
+        })?;
+        if current() { return Ok(()); }
         trace.phase("eof", None);
         drop(output);
 
@@ -926,7 +1023,7 @@ impl Player {
         for refill in [true, false] {
             let mut gate = self.aplay_gate.lock().unwrap();
             if self.generation.load(Ordering::SeqCst) != gen_id { return false; }
-            let next = self.queue.lock().unwrap().pop_front();
+            let next = self.next_locked(&mut gate, at_end && refill);
             if let Some(track) = next {
                 self.play_at_locked(track, 0.0, &mut gate);
                 return true;
@@ -942,6 +1039,36 @@ impl Player {
     }
 }
 
+/// Канал без очереди: загрузчик готовит ровно один сегмент, пока предыдущий
+/// передаётся в aplay. При выходе потребителя отменяем запрос и разблокируем send.
+fn pipe_segments<T: Send>(
+    segments: std::ops::Range<usize>,
+    load: impl Fn(usize, &AtomicBool) -> Result<Option<T>, String> + Send,
+    mut play: impl FnMut(usize, Result<T, String>) -> Result<(), String>,
+) -> Result<(), String> {
+    let stopped = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::sync_channel(0);
+        let stop = &stopped;
+        std::thread::Builder::new().name("vk-hls".into()).stack_size(512 * 1024)
+            .spawn_scoped(scope, move || {
+                for seg in segments {
+                    let result = match load(seg, stop) {
+                        Ok(Some(data)) => Ok(data),
+                        Ok(None) => break,
+                        Err(e) => Err(e),
+                    };
+                    let failed = result.is_err();
+                    if tx.send((seg, result)).is_err() || failed { break; }
+                }
+            }).map_err(|e| format!("Не удалось запустить загрузчик HLS: {e}"))?;
+        let result = rx.iter().try_for_each(|(seg, data)| play(seg, data));
+        stopped.store(true, Ordering::Release);
+        drop(rx);
+        result
+    })
+}
+
 /// Потоковый вывод в aplay. Право запустить дочерний процесс принадлежит
 /// только текущему поколению; отмена и публикация PID идут под одним замком.
 type AplayStart = fn() -> Result<(Child, ChildStdin), String>;
@@ -953,6 +1080,7 @@ struct AplaySink<'a> {
     generation: u32,
     start: AplayStart,
     ready: bool,
+    gain: f32,
 }
 
 impl<'a> AplaySink<'a> {
@@ -969,6 +1097,7 @@ impl<'a> AplaySink<'a> {
             generation,
             start,
             ready: false,
+            gain: player.target_gain(),
         }))
     }
 
@@ -976,6 +1105,14 @@ impl<'a> AplaySink<'a> {
         player: &Player, gate: &mut AplayControl, start: AplayStart,
     ) -> Result<(Child, ChildStdin), String> {
         let (mut child, stdin) = start()?;
+        // 64 КиБ уже записанного PCM задерживают приглушение почти на 0,7 с.
+        // Если ядро Linux не меняет размер канала, сохраняем штатный буфер.
+        #[cfg(target_os = "linux")]
+        if player.talk_mode() == TalkMode::Duck {
+            use std::os::fd::AsRawFd;
+            // SAFETY: stdin владеет дескриптором до завершения вызова.
+            unsafe { libc::fcntl(stdin.as_raw_fd(), libc::F_SETPIPE_SZ, 8192); }
+        }
         let pid = child.id();
         let stopping = Arc::new(AtomicBool::new(false));
         if let Some(stderr) = child.stderr.take() {
@@ -1130,6 +1267,13 @@ fn kill_child(child: &mut Child) {
     let _ = child.wait();
 }
 
+// Ограничиваем скорость изменения усиления, включая границы сегментов HLS.
+fn scale_sample(sample: i16, gain: &mut f32, target: f32) -> i16 {
+    const STEP: f32 = 1.0 / (OUT_RATE / 5) as f32;
+    *gain += (target - *gain).clamp(-STEP, STEP);
+    (sample as f32 * *gain).round() as i16
+}
+
 /// Ресемплировать моно PCM s16 до OUT_RATE и записать в aplay через `sink`.
 /// `start_secs` — с какой позиции начать (перемотка). `cancel` — проверка
 /// отмены (поколение). Разрыв канала (broken pipe) обрабатывает сам `sink`,
@@ -1149,9 +1293,13 @@ fn write_pcm(
     let start_out = (start_secs.max(0.0) * OUT_RATE as f64) as u64;
     let mut i = start_out;
     let mut out_buf = Vec::with_capacity(8192);
+    let mut target = sink.player.target_gain();
     while i < out_total {
         let src = i * sample_rate as u64 / OUT_RATE as u64;
         let s = acc[src.min(acc.len() as u64 - 1) as usize];
+        let s = if target == 1.0 && sink.gain == 1.0 { s } else {
+            scale_sample(s, &mut sink.gain, target)
+        };
         out_buf.extend_from_slice(&s.to_le_bytes());
         if out_buf.len() >= 8192 {
             trace.write_start();
@@ -1159,6 +1307,7 @@ fn write_pcm(
             trace.write_end((result.is_ok() && !cancel()).then_some(out_buf.len()));
             result?;
             out_buf.clear();
+            target = sink.player.target_gain();
         }
         i += 1;
         if cancel() {
@@ -1277,15 +1426,44 @@ fn spawn_aplay() -> Result<(Child, ChildStdin), String> {
     Ok((child, stdin))
 }
 
+#[derive(Default)]
+struct UnderrunLog {
+    last: Option<Instant>,
+    skipped: u64,
+}
+
+impl UnderrunLog {
+    // У каждого процесса свой счётчик. Другие ошибки выводим без ограничений.
+    fn report(&mut self, msg: &str, now: Instant) -> bool {
+        if !msg.starts_with("underrun!!!") { return true; }
+        if self.last.is_some_and(|last| now.duration_since(last) < Duration::from_secs(60)) {
+            self.skipped += 1;
+            return false;
+        }
+        self.last = Some(now);
+        true
+    }
+
+    fn summary(&mut self, pid: u32) {
+        let count = std::mem::take(&mut self.skipped);
+        if count > 0 {
+            eprintln!("vkpymusic: aplay pid={pid} underrun: ещё {count} повторов");
+        }
+    }
+}
+
 /// Читаем stderr параллельно, чтобы заполненный канал не остановил aplay.
 /// Неразумно длинная строка обрезается; общий объём вывода не растёт в памяти.
 fn log_aplay_stderr(pid: u32, mut stderr: ChildStderr, stopping: &AtomicBool) {
     let mut buf = [0; 512];
     let mut line = Vec::with_capacity(1024);
     let mut truncated = false;
-    let emit = |line: &[u8], truncated| {
+    let mut underruns = UnderrunLog::default();
+    let mut emit = |line: &[u8], truncated| {
         let msg = String::from_utf8_lossy(line);
         let msg = msg.trim();
+        if !underruns.report(msg, Instant::now()) { return; }
+        if msg.starts_with("underrun!!!") { underruns.summary(pid); }
         if !msg.is_empty() && (truncated || !expected_stop_eintr(msg, stopping)) {
             let suffix = if truncated { "…" } else { "" };
             eprintln!("vkpymusic: aplay pid={pid} stderr: {msg}{suffix}");
@@ -1315,6 +1493,7 @@ fn log_aplay_stderr(pid: u32, mut stderr: ChildStderr, stopping: &AtomicBool) {
         }
     }
     emit(&line, truncated);
+    underruns.summary(pid);
 }
 
 fn expected_stop_eintr(line: &str, stopping: &AtomicBool) -> bool {
@@ -1492,6 +1671,139 @@ mod tests {
             genre: 0,
             liked: false,
         }
+    }
+
+    #[test]
+    fn hls_prepares_one_segment_while_playing_and_preserves_order() {
+        let (sent, prepared) = std::sync::mpsc::channel();
+        let mut played = Vec::new();
+        pipe_segments(3..7, |seg, _| {
+            sent.send(seg).unwrap();
+            Ok(Some(seg))
+        }, |seg, pcm| {
+            assert_eq!(seg, pcm?);
+            played.push(seg);
+            if seg == 3 {
+                assert_eq!(prepared.recv_timeout(Duration::from_secs(2)).unwrap(), 3);
+                assert_eq!(prepared.recv_timeout(Duration::from_secs(2)).unwrap(), 4);
+                assert!(prepared.try_recv().is_err());
+            }
+            Ok(())
+        }).unwrap();
+        assert_eq!(played, [3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn hls_error_is_delivered_after_the_last_good_segment() {
+        let mut played = Vec::new();
+        let err = pipe_segments(0..4, |seg, _| match seg {
+            0 => Ok(Some(0)),
+            1 => Err("CDN".into()),
+            _ => panic!("read past failed segment"),
+        }, |_, pcm| {
+            played.push(pcm?);
+            Ok(())
+        }).unwrap_err();
+        assert_eq!(played, [0]);
+        assert_eq!(err, "CDN");
+    }
+
+    #[test]
+    fn hls_writer_failure_cancels_the_download_in_progress() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let result = pipe_segments(0..3, |seg, stop| {
+            if seg == 0 { return Ok(Some(())); }
+            tx.send(()).unwrap();
+            let start = Instant::now();
+            while !stop.load(Ordering::Acquire) {
+                assert!(start.elapsed() < Duration::from_secs(2));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(None)
+        }, |_, _| {
+            rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            Err("aplay".into())
+        });
+        assert_eq!(result, Err("aplay".into()));
+    }
+
+    #[test]
+    fn repeated_underruns_are_counted_without_hiding_other_errors() {
+        let mut log = UnderrunLog::default();
+        let start = Instant::now();
+        assert!(log.report("underrun!!! (at least 5202.417 ms long)", start));
+        for i in 1..28 {
+            assert!(!log.report("underrun!!! (at least 5151.681 ms long)", start + Duration::from_secs(i)));
+        }
+        assert!(log.report("aplay: pcm_write: write error", start + Duration::from_secs(30)));
+        assert_eq!(log.skipped, 27);
+        assert!(log.report("underrun!!!", start + Duration::from_secs(60)));
+        log.summary(1);
+        assert_eq!(log.skipped, 0);
+    }
+
+    #[test]
+    fn repeat_one_only_restarts_on_natural_end() {
+        let p = Player::new();
+        p.play_queue(track("a"), vec![track("b")]);
+        p.set_repeat(Repeat::One);
+        let old = p.generation.load(Ordering::SeqCst);
+        p.finish_track(old);
+        assert_ne!(p.generation.load(Ordering::SeqCst), old);
+        assert_eq!(p.status().id, "a");
+        assert_eq!(p.queue_len(), 1);
+        assert_eq!(p.history().len(), 1);
+        p.next_command("a").unwrap();
+        p.finish_track(old);
+        assert_eq!(p.status().id, "b");
+        p.stop_and_clear();
+        assert_eq!(p.repeat(), Repeat::Off);
+    }
+
+    #[test]
+    fn repeat_all_handles_previous_edits_and_new_sources() {
+        let p = Player::new();
+        p.play_queue(track("a"), vec![track("b"), track("c")]);
+        p.set_repeat(Repeat::All);
+        assert!(p.next());
+        assert!(p.previous());
+        assert!(p.unqueue(1));
+        p.enqueue_tracks([track("d")]);
+        for id in ["b", "d", "a", "b", "d"] {
+            assert!(p.can_next());
+            p.finish_track(p.generation.load(Ordering::SeqCst));
+            assert_eq!(p.status().id, id);
+        }
+        p.play(track("solo"));
+        p.finish_track(p.generation.load(Ordering::SeqCst));
+        assert_eq!(p.status().id, "solo");
+        p.play_stream(track("x"), vec![track("y")], |_| Ok(vec![track("z")]));
+        assert!(p.next());
+        assert!(p.next());
+        assert_eq!(p.status().id, "z");
+        p.stop_and_clear();
+    }
+
+    #[test]
+    fn gain_ramps_in_both_directions_and_respects_opt_out() {
+        let p = Player::new();
+        p.set_gain(0.5);
+        assert_eq!(p.target_gain(), 1.0);
+        p.set_talk_mode(TalkMode::Duck);
+        let mut gain = p.target_gain();
+        assert_eq!(gain, 0.5);
+        p.set_dialog_active(true);
+        let quiet = p.target_gain();
+        assert_eq!(quiet, 0.18);
+        assert!(scale_sample(10000, &mut gain, quiet) > 4900);
+        for _ in 0..OUT_RATE / 5 { scale_sample(10000, &mut gain, quiet); }
+        assert_eq!(scale_sample(-10000, &mut gain, quiet), -1800);
+        p.set_dialog_active(false);
+        assert!(scale_sample(10000, &mut gain, p.target_gain()) < 1900);
+        for _ in 0..OUT_RATE / 5 { scale_sample(10000, &mut gain, p.target_gain()); }
+        assert_eq!(gain, 0.5);
+        p.set_gain(0.0);
+        assert_eq!(p.target_gain(), 0.0);
     }
 
     #[test]
@@ -1897,6 +2209,29 @@ mod tests {
         gate.stderr_stop = Some((12, Arc::clone(&b))); // PID может быть переиспользован
         assert!(!expected_stop_eintr(line, &b));
         assert!(expected_stop_eintr(line, &a));
+    }
+
+    #[test]
+    fn dialog_does_not_override_a_core_pause_in_duck_or_unchanged_mode() {
+        for mode in [TalkMode::Duck, TalkMode::Unchanged] {
+            let player = Player::new();
+            set_test_track(&player);
+            player.set_talk_mode(mode);
+            let mut dialog = crate::talk::DialogPause::default();
+            let mut event = |kind| dialog.on_event(
+                &serde_json::json!({"type":kind}), player.talk_mode() == TalkMode::Pause, &player,
+            );
+            event("dialog.listening");
+            assert!(!player.status().paused);
+            assert_eq!(player.target_gain(), if mode == TalkMode::Duck { 0.18 } else { 1.0 });
+            event("dialog.ended");
+            assert_eq!(player.target_gain(), 1.0);
+            // YaJarvis 0.11.2 sends music.pause before dialog.listening.
+            assert!(player.pause());
+            event("dialog.listening");
+            event("dialog.ended");
+            assert!(player.status().paused);
+        }
     }
 
     #[test]

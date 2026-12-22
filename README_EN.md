@@ -1,6 +1,6 @@
 # VKpyMusic for YaJarvis
 
-**Version 1.5.0** · [Changelog](CHANGELOG_EN.md) · [Русский](README_RU.md)
+**Version 1.5.1** · [Changelog](CHANGELOG_EN.md) · [Русский](README_RU.md)
 
 [![Downloads across all releases](https://img.shields.io/github/downloads/Moby812/yajarvis-plugin-vkpymusic/total.svg)](https://github.com/Moby812/yajarvis-plugin-vkpymusic/releases)
 
@@ -44,13 +44,21 @@ if receiver.auth():
 | “Включи Кино Кукушка” | Play a specific song and replace the queue |
 | “Включи группу Кино” or “Включи джаз” | Queue up to 44 tracks by artist or genre |
 | “Включи мой микс” or “Микс” | Start personalized VK recommendations |
-| “Включи понравившиеся” | Shuffle songs from My Music |
+| “Включи понравившиеся” | Play My Music in order. Add “вперемешку” to shuffle |
+| “Включи повтор”, “Выключи повтор” | Repeat the current song or turn repeat off |
 | “Назад” or “Дальше” | Go to the previous or next track |
 | “Пауза”, “Продолжи музыку”, “Стоп музыка” | Pause, resume or stop playback |
 | “Что играет?” | Get the current title and artist |
-| “Поставь лайк” or “Убери лайк” | Like or unlike the current track |
+| “Поставь лайк” | Like the current track and save it to My Music in VK |
+| “Убери лайк” | Unlike the track and remove it from My Music in VK |
 
-The player supports cover art, seeking and a history of the last 12 tracks. Panels with queue editing let you reorder tracks or play a queued song while keeping the remaining entries.
+VK may assign a different ID to a saved track. The plugin keeps up to 512 pairs of original and saved IDs in `data/vk_copies.json` on the speaker. The file contains only account and track IDs. It stores no audio or access tokens. Once full, the oldest pair is replaced first.
+
+For older songs without a stored pair, the plugin looks for a single track in My Music with the same artist, title, duration and audio file path. The search is limited to five seconds and 10,000 tracks. If the scan is incomplete or there is no unique match, the plugin only removes the like. In that case, select the saved track in “Мне нравится” and unlike it there. “Дизлайк” does not delete tracks.
+
+The player supports cover art, seeking and a history of up to 50 distinct tracks. YaJarvis 0.11.0 and later merges history across sources by playback time. You can reorder the queue, start liked songs at a selected track or append them to the queue.
+
+Choose repeat one or repeat all in the panel. Repeat all loops the current song and the remaining queue. My Mix and track radio continue fetching new songs. Next skips a song even when repeat one is active. Stop clears repeat.
 
 **Play similar tracks** starts a radio queue based on the current song. The new queue replaces the old one when VK returns playable recommendations. If the request fails or VK finds no matches, the queue stays intact.
 
@@ -61,11 +69,15 @@ The player supports cover art, seeking and a history of the last 12 tracks. Pane
 | `preload_tracks` | 1 | Number of upcoming tracks to preload, from 0 to 20 |
 | `mix_queue` | 20 | My Mix selection and queue size, from 1 to 50 |
 | `autoplay` | Мой микс | What to play without a query. Choose My Mix, liked tracks or resume queue. An empty queue falls back to My Mix |
-| `pause_on_talk` | On | Pause music while Jarvis speaks |
+| `talk_mode` | Пауза | Choose «Пауза» to pause, «Приглушение» to lower the volume gradually or «Без изменений» to leave playback unchanged |
+
+**When you wake YaJarvis 0.11.2**, the core sends VK the same pause command as the player button before the conversation starts. The plugin honors that command in every mode. Ducking works while the core allows playback to continue.
+
+After upgrading, select your preferred mode and save the settings. Until the first save, the plugin honors your previous settings even though the panel initially displays «Пауза».
 
 **Queue size and preloading.** VK supplies My Mix in batches. The plugin requests more tracks as playback continues. The `mix_queue` setting controls the My Mix queue size. The `preload_tracks` setting controls background audio downloads for any queue.
 
-- `0` disables preloading.
+- `0` disables preloading upcoming songs. During HLS playback the player still prepares one segment ahead within the current song.
 - `1` prepares the first 30 seconds of the next track.
 - `2` prepares the full next track and the first 30 seconds of the second.
 - `3` and higher prepare every selected position before the last in full and the first 30 seconds of the last.
