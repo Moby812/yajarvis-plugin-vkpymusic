@@ -95,14 +95,16 @@ impl HlsPlaylist {
     // Повторяем весь шаг до появления декодированного аудио.
     pub(crate) fn load_audio<T>(
         &self, i: usize, cancelled: &impl Fn() -> bool,
-        decode: impl Fn(u8, Vec<u8>) -> Result<T, String>, downloading: impl Fn(),
+        decode: impl Fn(u8, Vec<u8>) -> Result<T, String>,
     ) -> Result<Option<T>, String> {
-        let seg = self.inner.segments.get(i).ok_or("HLS: сегмент вне плейлиста")?;
+        if i >= self.segment_count() { return Err("HLS: сегмент вне плейлиста".into()); }
         retry_segment(|| {
-            downloading();
-            let data = seg.load()?;
+            // Загрузка следующего сегмента должна прерываться при pause/seek/stop.
+            let started = std::time::Instant::now();
+            let (kind, audio) = self.prepare_segment(i, &|| {
+                cancelled() || started.elapsed() >= std::time::Duration::from_secs(8)
+            })?;
             if cancelled() { return Err("отменено".into()); }
-            let (kind, audio) = demux_ts(&data)?;
             decode(kind, audio)
         }, cancelled, std::thread::sleep)
     }

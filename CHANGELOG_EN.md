@@ -2,6 +2,16 @@
 
 [Back to the guide](README_EN.md) · [Русский](CHANGELOG.md)
 
+## Version 1.5.1
+
+- The player downloads and decodes the next HLS segment while the current one plays. This reduces gaps between segments. Repeated `aplay` underruns are grouped into a summary.
+- Liking a track saves it to My Music in VK. Unliking removes the copy by its saved ID. For older tracks, the plugin looks for a unique match in the library. It reports when VK does not confirm a save or removal.
+- Added repeat one and repeat all for finite queues. Next still skips the current song in repeat one mode.
+- Liked songs use the same list as the VK library, up to 600 entries. Start at a selected song, shuffle or append songs to the queue without replacing the current track.
+- History now includes playback timestamps for up to 50 distinct songs. Seeking preserves the original timestamp.
+- A single selector lets you pause, gradually lower the volume or leave playback unchanged during conversations. Ducking supports MP3 and HLS. The plugin honors previous settings until the first save.
+- When you wake YaJarvis 0.11.2, the core pauses VK before the conversation starts. In ducking and unchanged modes, the plugin logs this command.
+
 ## Version 1.5.0
 
 This version includes the changes from builds 1.4.3 and 1.4.4. For users upgrading from 1.4.2, the main player change is background preloading for MP3 and HLS.

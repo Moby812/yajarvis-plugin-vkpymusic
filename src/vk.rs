@@ -390,11 +390,15 @@ fn read_library_pages<T>(
     }
 }
 
+pub(crate) fn current_user_id(token: &str, deadline: Instant) -> Result<i64, VkError> {
+    library_get(token, "users.get", &[], deadline)?
+        .as_array().and_then(|v| v.first()).and_then(|v| v.get("id")).and_then(number)
+        .filter(|n| *n > 0).ok_or_else(|| VkError("VK не вернул ID текущего пользователя.".into()))
+}
+
 pub(crate) fn saved_playlists(token: &str) -> Result<LibraryPage<Playlist>, VkError> {
     let deadline = Instant::now() + LIBRARY_BUDGET;
-    let user = library_get(token, "users.get", &[], deadline)?
-        .as_array().and_then(|v| v.first()).and_then(|v| v.get("id")).and_then(number)
-        .filter(|n| *n > 0).ok_or_else(|| VkError("VK не вернул ID текущего пользователя.".into()))?;
+    let user = current_user_id(token, deadline)?;
     let mut seen = HashSet::new();
     read_library_pages(
         |offset, count| library_get(token, "audio.getPlaylists", &[
@@ -565,78 +569,173 @@ fn is_access_denied(e: &VkError) -> bool {
         || e.0.to_lowercase().contains("access denied")
 }
 
-/// Поставить или убрать лайк треку через VK API.
-///
-/// Используем оба механизма сразу:
-/// - `likes.add` / `likes.delete` (`type=audio`) — собственно лайк;
-/// - `audio.add` — добавление в «Мои аудиозаписи» (для него нужен доступ к
-///   аудио в токене). Именно `audio.add` попадает в «понравившиеся».
-///
-/// VK по-разному разрешает лайкать треки из очереди: на часть прав нет
-/// (access denied). Это не сбой, поэтому на такие треки не падаем сырой
-/// ошибкой, а даём понятное сообщение. Если `likes.add` запрещён, но
-/// `audio.add` прошёл — лайк всё равно считается поставленным.
-///
-/// Возвращает новое состояние лайка (`true` — лайк стоит).
-pub fn set_like(token: &str, track: &Track, liked: bool) -> Result<bool, VkError> {
-    if track.owner_id == 0 || track.audio_id == 0 {
-        return Err(VkError(
-            "У трека нет идентификатора VK, поставить лайк нельзя.".into(),
-        ));
+/// Лайк относится к исходному треку, удалять можно только свою копию.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LikeTarget {
+    pub original: (i64, i64),
+    pub user: Option<i64>,
+    pub copy: Option<i64>,
+}
+
+impl LikeTarget {
+    pub fn new(track: &Track, user: Option<i64>) -> Self {
+        Self {
+            original: (track.owner_id, track.audio_id),
+            user,
+            copy: (user == Some(track.owner_id)).then_some(track.audio_id),
+        }
     }
-    let owner = track.owner_id.to_string();
-    let item = track.audio_id.to_string();
-    if liked {
-        // 1) Лайк. Access denied не пробрасываем — всё равно пробуем сохранить
-        //    в «Мои аудиозаписи»; другие ошибки — это настоящий сбой.
-        match api_get(
-            token,
-            "likes.add",
-            &[
-                ("type", "audio".to_string()),
-                ("owner_id", owner.clone()),
-                ("item_id", item.clone()),
-            ],
-        ) {
-            Err(e) if !is_access_denied(&e) => return Err(e),
-            _ => {}
+}
+
+// Подпись ссылки и сервер CDN могут меняться. У разных версий песни
+// может быть одна обложка альбома, поэтому сравниваем путь к самому аудио.
+fn audio_path(url: &str) -> Option<&str> {
+    let url = url.split(['?', '#']).next()?;
+    let url = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))?;
+    let (host, path) = url.split_once('/')?;
+    if host.is_empty() || path.is_empty() || path.ends_with('/') { return None; }
+    if matches!(path, "index.m3u8" | "playlist.m3u8" | "audio.mp3") { return None; }
+    Some(path)
+}
+
+fn same_recording(track: &Track, row: &Value) -> bool {
+    if row["duration"].as_u64() != Some(track.duration)
+        || row["artist"].as_str().map(str::trim) != Some(track.artist.trim())
+        || row["title"].as_str().map(str::trim) != Some(track.title.trim())
+    {
+        return false;
+    }
+    audio_path(&track.url).is_some_and(|path| row["url"].as_str().and_then(audio_path) == Some(path))
+}
+
+// Ищем старую копию без кеширования всей медиатеки. Незавершённый поиск
+// не доказывает уникальность, даже если на первой странице было совпадение.
+fn find_old_copy(
+    track: &Track, user: i64, mut fetch: impl FnMut(usize) -> Option<Value>,
+) -> Option<i64> {
+    audio_path(&track.url)?;
+    if track.duration == 0 || track.artist.trim().is_empty() || track.title.trim().is_empty() {
+        return None;
+    }
+    let mut found = None;
+    let mut offset = 0;
+    let mut total = None;
+    loop {
+        let response = fetch(offset)?;
+        let rows = response["items"].as_array()?;
+        let count = usize::try_from(number(&response["count"])?).ok()?;
+        if count > 10_000 || total.is_some_and(|n| n != count) || rows.is_empty()
+            || rows.len() > LIBRARY_PAGE_SIZE || offset + rows.len() > count
+        {
+            return None;
         }
-        // 2) Сохранение в «Мои аудиозаписи». Это основная операция: именно она
-        //    добавляет трек в «понравившиеся». Если и она запрещена — понятная
-        //    ошибка вместо сырого «VK ошибка 15».
-        // Сначала проверяем, не добавлен ли трек уже (лайк уже стоит) — иначе
-        // повторный лайк добавит дубликат в «Мою музыку».
-        if let Ok(true) = is_liked(token, track) {
-            return Ok(true);
-        }
-        if let Err(e) = api_get(
-            token,
-            "audio.add",
-            &[
-                ("audio_id", item.clone()),
-                ("owner_id", owner.clone()),
-            ],
-        ) {
-            if is_access_denied(&e) {
-                return Err(VkError(
-                    "VK не позволяет сохранить этот трек (доступ запрещён).".into(),
-                ));
+        total = Some(count);
+        for row in rows {
+            if number(&row["owner_id"]) == Some(user) && same_recording(track, row) {
+                if found.is_some() { return None; }
+                found = Some(number(&row["id"]).filter(|id| *id > 0)?);
             }
-            return Err(e);
         }
-        Ok(true)
-    } else {
-        api_get(
-            token,
-            "likes.delete",
-            &[
-                ("type", "audio".to_string()),
-                ("owner_id", owner),
-                ("item_id", item),
-            ],
-        )?;
-        Ok(false)
+        offset += rows.len();
+        if offset == count { return found; }
     }
+}
+
+pub(crate) fn old_copy(token: &str, track: &Track, user: i64) -> Option<i64> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    find_old_copy(track, user, |offset| {
+        library_get(token, "audio.get", &[
+            ("owner_id", user.to_string()), ("offset", offset.to_string()),
+            ("count", LIBRARY_PAGE_SIZE.to_string()),
+        ], deadline).ok()
+    })
+}
+
+pub fn set_like(token: &str, track: &Track, liked: bool) -> Result<bool, VkError> {
+    let user = current_user_id(token, Instant::now() + Duration::from_secs(5)).ok();
+    let mut target = LikeTarget::new(track, user);
+    if !liked && target.copy.is_none() && let Some(user) = user {
+        target.copy = old_copy(token, track, user);
+    }
+    set_like_with_saved(token, target, liked).map(|_| liked)
+}
+
+pub(crate) fn set_like_with_saved(
+    token: &str, target: LikeTarget, liked: bool,
+) -> Result<Option<i64>, VkError> {
+    let deadline = Instant::now() + Duration::from_secs(9);
+    change_like(target, liked, |method, params| {
+        let left = deadline.saturating_duration_since(Instant::now()).as_secs();
+        if left == 0 { return Err(VkError("VK не успел подтвердить операцию.".into())); }
+        api_get_with(token, method, params, |url| crate::curl::get_text_limited(url, left))
+    })
+}
+
+fn change_like(
+    target: LikeTarget, liked: bool,
+    mut call: impl FnMut(&str, &[(&str, String)]) -> Result<Value, VkError>,
+) -> Result<Option<i64>, VkError> {
+    let LikeTarget { original: (owner, audio), user, copy: saved_id } = target;
+    if owner == 0 || audio <= 0 {
+        return Err(VkError("У трека нет идентификатора VK, поставить лайк нельзя.".into()));
+    }
+    let params = [
+        ("type", "audio".to_owned()),
+        ("owner_id", owner.to_string()),
+        ("item_id", audio.to_string()),
+    ];
+    if !liked {
+        let user = user.filter(|id| *id > 0)
+            .ok_or_else(|| VkError("Не удалось проверить владельца «Моей музыки». Повторите ещё раз.".into()))?;
+        let marked = match call("likes.delete", &params) {
+            Ok(_) => true,
+            // Некоторые записи VK позволяет только сохранить, без likes.add.
+            Err(e) if saved_id.is_some() && is_access_denied(&e) => false,
+            Err(e) => return Err(e),
+        };
+        if let Some(copy) = saved_id.filter(|id| *id > 0) {
+            let result = call("audio.delete", &[
+                ("owner_id", user.to_string()),
+                ("audio_id", copy.to_string()),
+            ]);
+            match result {
+                Ok(v) if v == true || number(&v) == Some(1) => {}
+                _ if marked => return Err(VkError(
+                    "Лайк снят, но VK не подтвердил удаление песни из «Моей музыки». Повторите удаление.".into(),
+                )),
+                _ => return Err(VkError("VK не подтвердил удаление песни из «Моей музыки».".into())),
+            }
+        }
+        return Ok(None);
+    }
+
+    // VK иногда разрешает сохранить трек, но запрещает поставить отметку.
+    let marked = match call("likes.add", &params) {
+        Ok(_) => true,
+        Err(e) if saved_id.is_none() && is_access_denied(&e) => false,
+        Err(e) => return Err(e),
+    };
+    if saved_id.is_some() { return Ok(saved_id); }
+    let saved = call("audio.add", &[
+        ("audio_id", audio.to_string()),
+        ("owner_id", owner.to_string()),
+    ]).and_then(|v| {
+        number(&v).or_else(|| number(&v["id"])).or_else(|| number(&v["audio_id"]))
+            .filter(|id| *id > 0)
+            .ok_or_else(|| VkError("VK не подтвердил добавление трека.".into()))
+    });
+    saved.map(Some).map_err(|e| {
+        let reason = if is_access_denied(&e) {
+            "VK не разрешает сохранить этот трек.".to_owned()
+        } else {
+            e.to_string()
+        };
+        if marked {
+            VkError(format!("Лайк поставлен, но добавление в «Мою музыку» не подтверждено. {reason}"))
+        } else {
+            VkError(reason)
+        }
+    })
 }
 
 /// Выбрать наибольший из вариантов обложки `photo_<размер>` (чем больше ключ, тем больше фото).
@@ -818,6 +917,133 @@ pub fn token_from(settings: &Map<String, Value>) -> Option<String> {
 mod library_tests {
     use super::*;
     use serde_json::json;
+
+    fn original() -> LikeTarget {
+        LikeTarget { original: (-7, 18), user: Some(10), copy: None }
+    }
+
+    #[test]
+    fn shared_album_art_and_generic_urls_never_identify_a_copy() {
+        let mut row = json!({"artist":"A","title":"B","duration":180,"id":909,"owner_id":10,
+                             "url":"https://cdn.test/music/123/index.m3u8?key=old",
+                             "album":{"thumb":{"photo_600":"https://cdn.test/album.jpg"}}});
+        let mut track = track_from(&row).unwrap();
+        assert!(!track.cover.is_empty());
+        row["url"] = json!("https://cdn.test/music/456/index.m3u8");
+        assert!(!same_recording(&track, &row));
+        track.url = "https://cdn.test/index.m3u8?track=123".into();
+        row["url"] = json!("https://cdn.test/index.m3u8?track=456");
+        assert!(!same_recording(&track, &row));
+    }
+
+    #[test]
+    fn old_copy_requires_a_unique_owned_recording_and_complete_pages() {
+        let row = json!({"artist":"A","title":"B","duration":180,"id":909,"owner_id":10,
+                         "url":"https://cdn.test/music/123/index.m3u8?key=old"});
+        let mut track = track_from(&row).unwrap();
+        track.owner_id = -7;
+        track.audio_id = 18;
+        track.url = "https://other.test/music/123/index.m3u8?key=new".into();
+        let mut other = row.clone();
+        other["id"] = json!(777);
+        other["url"] = json!("https://cdn.test/music/456/index.m3u8");
+        let fetch = |offset| Some(json!({"count":2,"items":[if offset == 0 { &other } else { &row }]}));
+        assert_eq!(find_old_copy(&track, 10, fetch), Some(909));
+        assert_eq!(find_old_copy(&track, 11, fetch), None);
+        assert_eq!(find_old_copy(&track, 10, |offset| (offset == 0).then(|| json!({"count":2,"items":[row]}))), None);
+        other["url"] = row["url"].clone();
+        assert_eq!(find_old_copy(&track, 10, |_| Some(json!({"count":2,"items":[row,other]}))), None);
+        track.duration += 1;
+        assert!(!same_recording(&track, &row));
+    }
+
+    #[test]
+    fn a_like_must_also_save_the_original_audio() {
+        let mut calls = Vec::new();
+        let copy = change_like(original(), true, |method, params| {
+            calls.push(method.to_owned());
+            assert!(params.contains(&("owner_id", "-7".into())));
+            match method {
+                "likes.add" => {
+                    assert!(params.contains(&("item_id", "18".into())));
+                    Ok(json!({"likes":1}))
+                }
+                "audio.add" => {
+                    assert!(params.contains(&("audio_id", "18".into())));
+                    Ok(json!(909))
+                }
+                _ => panic!("unexpected call {method}"),
+            }
+        }).unwrap();
+        assert_eq!(calls, ["likes.add", "audio.add"]);
+        assert_eq!(copy, Some(909));
+        let target = LikeTarget { copy, ..original() };
+        assert_eq!(change_like(target, true, |method, _| {
+            assert_eq!(method, "likes.add");
+            Ok(json!({"likes":1}))
+        }).unwrap(), copy);
+        calls.clear();
+        let result = change_like(target, false, |method, params| {
+            calls.push(method.to_owned());
+            match method {
+                "likes.delete" => {
+                    assert!(params.contains(&("owner_id", "-7".into())));
+                    assert!(params.contains(&("item_id", "18".into())));
+                    Ok(json!({"likes":0}))
+                }
+                "audio.delete" => {
+                    assert!(params.contains(&("owner_id", "10".into())));
+                    assert!(params.contains(&("audio_id", "909".into())));
+                    Ok(json!(1))
+                }
+                _ => panic!(),
+            }
+        }).unwrap();
+        assert_eq!(calls, ["likes.delete", "audio.delete"]);
+        assert_eq!(result, None);
+    }
+
+    #[test]
+    fn unlike_requires_exact_copy_and_confirmed_delete() {
+        change_like(original(), false, |method, _| {
+            assert_eq!(method, "likes.delete");
+            Ok(json!({"likes":0}))
+        }).unwrap();
+        let target = LikeTarget { copy: Some(909), ..original() };
+        assert!(change_like(LikeTarget { user: None, ..target }, false, |_, _| panic!()).is_err());
+        for result in [json!(false), json!(0), Value::Null] {
+            let err = change_like(target, false, |method, _| match method {
+                "likes.delete" => Ok(json!({"likes":0})),
+                "audio.delete" => Ok(result.clone()),
+                _ => panic!(),
+            }).unwrap_err();
+            assert!(err.0.contains("не подтвердил удаление"));
+        }
+        change_like(target, false, |method, _| match method {
+            "likes.delete" => Err(VkError("VK ошибка 15".into())),
+            "audio.delete" => Ok(json!(true)),
+            _ => panic!(),
+        }).unwrap();
+    }
+
+    #[test]
+    fn denied_reaction_still_attempts_save_but_failed_save_is_not_success() {
+        let copy = change_like(original(), true, |method, _| match method {
+            "likes.add" => Err(VkError("VK ошибка 15: Access denied".into())),
+            "audio.add" => Ok(json!("909")),
+            _ => panic!(),
+        }).unwrap();
+        assert_eq!(copy, Some(909));
+        for response in [Ok(Value::Null), Ok(json!(0)), Err(VkError("Таймаут".into()))] {
+            let mut save = Some(response);
+            let error = change_like(original(), true, |method, _| match method {
+                "likes.add" => Ok(json!({"likes":1})),
+                "audio.add" => save.take().unwrap(),
+                _ => panic!(),
+            }).unwrap_err();
+            assert!(error.0.contains("Лайк поставлен"));
+        }
+    }
 
     #[test]
     fn track_art_uses_the_same_original_even_if_a_smaller_url_exists() {
