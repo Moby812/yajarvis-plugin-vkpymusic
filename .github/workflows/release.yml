@@ -21,18 +21,17 @@ jobs:
       - name: Prepare curl-impersonate binaries
         run: |
           set -e
-          # Готовый статический (musl) бинарь под arm64 из релизов форка.
-          # В архиве лежат ОБА файла: curl-impersonate (статический бинарь) и
-          # curl_chrome110 (shell-обёртка, вызывает curl-impersonate из того же каталога).
+          # Готовый статический (musl) бинарь под arm64 и бандл корневых сертификатов.
           VER=v2.3.3
           mkdir -p curl-impersonate-arm64
           curl -sSL -A "ci" -o /tmp/ci-arm64.tgz \
             "https://github.com/lexiforest/curl-impersonate/releases/download/$VER/curl-impersonate-$VER.aarch64-linux-musl.tar.gz"
           # Имена без префикса './' (файлы лежат в корне архива).
-          tar xzf /tmp/ci-arm64.tgz -C curl-impersonate-arm64 curl-impersonate curl_chrome110
-          chmod +x curl-impersonate-arm64/curl-impersonate curl-impersonate-arm64/curl_chrome110
+          tar xzf /tmp/ci-arm64.tgz -C curl-impersonate-arm64 curl-impersonate
+          chmod +x curl-impersonate-arm64/curl-impersonate
           # Обрезаем отладочную информацию — критично для колонки с малым объёмом.
           aarch64-linux-gnu-strip curl-impersonate-arm64/curl-impersonate
+          curl -sSL -A "ci" -o curl-impersonate-arm64/cacert.pem "https://curl.se/ca/cacert.pem"
           echo "curl-impersonate-arm64 готов"
       - name: Build arm64 package
         run: |
@@ -45,12 +44,12 @@ jobs:
           rm -rf "$out" "$zipname"
           mkdir -p "$out"
           cp "target/$target/release/$BIN" "$out/$BIN"
-          # Бандл curl-impersonate (Chrome 110): нужны ОБА файла.
-          cp "curl-impersonate-$arch/curl_chrome110" "$out/curl_chrome110"
+          # Бандл curl-impersonate и корневые сертификаты для проверки TLS.
           cp "curl-impersonate-$arch/curl-impersonate" "$out/curl-impersonate"
-          chmod +x "$out/curl_chrome110" "$out/curl-impersonate"
+          cp "curl-impersonate-$arch/cacert.pem" "$out/cacert.pem"
+          chmod +x "$out/curl-impersonate"
           jq --arg a "$arch" '.arch = $a' plugin.json > "$out/plugin.json"
-          jq -e --arg a "$arch" '.kind == "rust" and .api == 1 and .arch == $a' "$out/plugin.json" >/dev/null
+          jq -e --arg a "$arch" '.kind == "rust" and .api == 2 and .arch == $a' "$out/plugin.json" >/dev/null
           (cd "$out" && zip -r "../../$zipname" .)
           echo "built $zipname"
       - name: Publish GitHub Release

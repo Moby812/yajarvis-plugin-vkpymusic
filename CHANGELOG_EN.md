@@ -2,6 +2,17 @@
 
 [Back to the guide](README_EN.md) · [Русский](CHANGELOG.md)
 
+## Version 1.6.0
+
+- Upgraded to `jarvis-plugin-sdk` 0.11.2 and **API 2** (`serve_rpc`, minimum YaJarvis version **0.11.2**). Network and blocking operations now run on `spawn_blocking`, keeping pause, stop, volume and dialog events responsive during playlist and library fetches.
+- Removed network calls from fast voice commands (`command`, 2 s timeout) so My Mix, 2FA code submission and token checks can no longer trigger supervisor restarts. Added the `vk_check_token` tool.
+- Added interactive plugin card actions (`panel.action`): **«Войти в VK»** (with a modal 2FA code prompt) and **«Проверить токен»**.
+- Hardened `curl-impersonate` requests: restored TLS verification via a bundled `cacert.pem` (`--cacert` instead of `--insecure`), and moved URLs and POST bodies (passwords, tokens, signed CDN links) to stdin (`--config -`) so secrets never appear in `/proc/<pid>/cmdline`. Cached binary resolution and `+x` check via `OnceLock`, and removed the unused `curl_chrome110` wrapper from release archives.
+- Removed local cover resizing (`artwork.rs`) along with 5 heavy dependencies (`image`, `ureq`, `rustls`, `base64`), delegating cover decoding up to 2400×2400 px directly to YaJarvis core.
+- Improved audio quality and runtime efficiency: switched resampling from nearest-neighbor to linear interpolation, moved cancellation checks from per-sample to per-chunk, avoided spawning the `vk-pcm-diag` thread when `/proc/asound/card0/pcm0p/sub0/status` is absent, and supplied a fallback `PATH` for `aplay`.
+- Fixed bugs in `vk::genre_id` (aligned with VK's official `audio.getPopular` genre table) and `hls::join_url` (no double slashes; proper handling of root-relative, protocol-relative and query-bearing base URLs).
+- Cleaned up unused legacy Python `vkpymusic` files from the repository.
+
 ## Version 1.5.1
 
 - The player downloads and decodes the next HLS segment while the current one plays. This reduces gaps between segments. Repeated `aplay` underruns are grouped into a summary.

@@ -1,7 +1,8 @@
 //! Пассивный снимок вывода Станции Миди. Не открывает PCM и не слушает микрофон.
 use std::collections::VecDeque;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const HISTORY: usize = 6;
@@ -9,6 +10,13 @@ pub(crate) const INTERVAL: Duration = Duration::from_secs(1);
 const STALL_AGE: Duration = Duration::from_secs(3);
 const MAX_STARTUP_BYTES: u64 = 144_000; // 1.5 секунды 48 кГц, mono s16.
 const MIDI_STATUS: &str = "/proc/asound/card0/pcm0p/sub0/status";
+
+/// Есть ли на этой колонке файл статуса PCM (Станция Миди).
+/// На других моделях не запускаем фоновый поток опроса procfs раз в секунду.
+pub(crate) fn available() -> bool {
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| Path::new(MIDI_STATUS).exists())
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Pcm {

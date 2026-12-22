@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-const NO_TOKEN: &str = "Не получен VK токен для аудио. Укажите логин и пароль в настройках (или готовый токен) и проверьте токен командой «проверь вк токен».";
+const NO_TOKEN: &str = "Не получен VK токен для аудио. Укажите логин и пароль в настройках и нажмите «Войти в VK» (или вставьте готовый токен).";
 
 const LIKED_SECTION: &str = "liked";
 const MIX_SECTION: &str = "vk-mix";
@@ -209,7 +209,7 @@ pub struct VkPlugin {
     creds: Arc<Mutex<Creds>>,
     configured_token: Mutex<Option<String>>,
     autoplay: Mutex<String>,
-    dialog_pause: Mutex<DialogPause>,
+    dialog_pause: Arc<Mutex<DialogPause>>,
     library: Arc<Mutex<LibraryCache>>,
     /// Сколько треков «Моего микса» набирать в очередь (настройка `mix_queue`).
     /// Меняется на лету через `configure`, поэтому в `AtomicUsize`.
@@ -240,7 +240,7 @@ impl VkPlugin {
             configured_token: Mutex::new(configured_token),
             creds: Arc::new(Mutex::new(creds)),
             library: Arc::new(Mutex::new(LibraryCache::default())),
-            dialog_pause: Mutex::new(DialogPause::default()),
+            dialog_pause: Arc::new(Mutex::new(DialogPause::default())),
             autoplay: Mutex::new(autoplay_from(settings)),
             mix_queue: Arc::new(AtomicUsize::new(mix_queue_from(settings))),
         }
@@ -321,7 +321,170 @@ fn tools() -> Vec<Value> {
                 "required": ["code"]
             }
         }),
+        json!({
+            "type": "function",
+            "name": "vk_check_token",
+            "description": "Проверяет действительность текущего токена ВКонтакте и возвращает имя профиля.",
+            "parameters": {
+                "type": "object",
+                "properties": {}
+            }
+        }),
     ]
+}
+
+fn handle_command(text: &str, player: &Arc<Player>) -> Value {
+    // Быстрые команды вызываются ядром с жёстким таймаутом 2 с — здесь допустимы
+    // только мгновенные локальные действия без сетевых обращений к VK.
+    // Запросы вроде «включи мой микс», «проверь вк токен» и «вк код ...»
+    // возвращают null и идут через music.play / инструменты / panel.action.
+    match text {
+        "стоп музыка" | "останови музыку" => {
+            player.stop_and_clear();
+            json!("Остановил музыку.")
+        }
+        "пауза" => {
+            if player.pause() {
+                json!("Пауза.")
+            } else {
+                Value::Null
+            }
+        }
+        "продолжи музыку" | "продолжить" => {
+            if player.resume() {
+                json!("Продолжил.")
+            } else {
+                Value::Null
+            }
+        }
+        "что играет" | "какая музыка" => json!(status(player)),
+        _ => Value::Null,
+    }
+}
+
+fn clip_message(msg: &str) -> String {
+    let trimmed = msg.trim();
+    if trimmed.is_empty() {
+        return "Готово.".into();
+    }
+    let clipped: String = trimmed.chars().take(480).collect();
+    clipped
+}
+
+fn panel_reply(message: &str, prompt: Option<Value>) -> Value {
+    let mut out = json!({"message": clip_message(message)});
+    if let Some(p) = prompt {
+        out["prompt"] = p;
+    }
+    out
+}
+
+fn code_prompt() -> Value {
+    json!({
+        "step": "code",
+        "label": "Код подтверждения VK",
+        "type": "password",
+    })
+}
+
+fn handle_panel_action(
+    params: &Value,
+    token: &Arc<Mutex<String>>,
+    creds: &Arc<Mutex<Creds>>,
+    data_dir: &Path,
+) -> Value {
+    handle_panel_action_with(
+        params,
+        token,
+        creds,
+        data_dir,
+        auth::request_token,
+        auth::submit_code,
+        vk::check_token,
+    )
+}
+
+fn handle_panel_action_with(
+    params: &Value,
+    token: &Arc<Mutex<String>>,
+    creds: &Arc<Mutex<Creds>>,
+    data_dir: &Path,
+    req_token: impl Fn(&Creds) -> Result<String, AuthErr>,
+    send_code: impl Fn(&Creds, &str) -> Result<String, AuthErr>,
+    verify_token: impl Fn(&str) -> Result<String, vk::VkError>,
+) -> Value {
+    let action = params["action"].as_str().unwrap_or("");
+    let step = params["step"].as_str().unwrap_or("");
+    let value = params["value"].as_str().unwrap_or("").trim();
+
+    match action {
+        "vk-login" => {
+            if step == "code" {
+                if value.is_empty() || !value.chars().all(|c| c.is_ascii_digit()) {
+                    return panel_reply(
+                        "Укажите цифровой код подтверждения VK.",
+                        Some(code_prompt()),
+                    );
+                }
+                let c = creds.lock().unwrap().clone();
+                if !c.valid() {
+                    return panel_reply(
+                        "Заполните логин и пароль VK в настройках и сохраните.",
+                        None,
+                    );
+                }
+                return match send_code(&c, value) {
+                    Ok(tok) => {
+                        *token.lock().unwrap() = tok.clone();
+                        auth::save_token(data_dir, &c.login, &tok);
+                        panel_reply("Вход выполнен, токен VK сохранён.", None)
+                    }
+                    Err(AuthErr::CodeRequested(m)) => panel_reply(&m, Some(code_prompt())),
+                    Err(AuthErr::Message(m)) => panel_reply(&m, None),
+                };
+            }
+
+            let existing = current_token(token);
+            if !existing.is_empty() {
+                if let Ok(name) = verify_token(&existing) {
+                    return panel_reply(&format!("Вход уже выполнен. Профиль: {name}."), None);
+                }
+            }
+            let c = creds.lock().unwrap().clone();
+            if !c.valid() {
+                return panel_reply(
+                    "Заполните логин и пароль VK в настройках (или вставьте готовый токен) и сохраните.",
+                    None,
+                );
+            }
+            match req_token(&c) {
+                Ok(tok) => {
+                    *token.lock().unwrap() = tok.clone();
+                    auth::save_token(data_dir, &c.login, &tok);
+                    panel_reply("Вход выполнен, токен VK сохранён.", None)
+                }
+                Err(AuthErr::CodeRequested(m)) => panel_reply(&m, Some(code_prompt())),
+                Err(AuthErr::Message(m)) => panel_reply(&m, None),
+            }
+        }
+        "vk-check" => {
+            let existing = current_token(token);
+            if existing.is_empty() {
+                let c = creds.lock().unwrap().clone();
+                let msg = if c.valid() {
+                    "Токен ещё не получен. Нажмите «Войти в VK», чтобы войти по логину и паролю."
+                } else {
+                    "Токен не задан. Заполните логин и пароль и нажмите «Войти в VK», либо вставьте готовый токен."
+                };
+                return panel_reply(msg, None);
+            }
+            match verify_token(&existing) {
+                Ok(name) => panel_reply(&format!("Токен действителен. Профиль: {name}."), None),
+                Err(e) => panel_reply(&e.to_string(), None),
+            }
+        }
+        _ => panel_reply("Неизвестное действие плагина.", None),
+    }
 }
 
 impl Plugin for VkPlugin {
@@ -334,19 +497,32 @@ impl Plugin for VkPlugin {
     }
 
     fn request(&self, method: &str, params: Value) -> Response<'_> {
-        if method == "event" {
+        if method == "volume" {
+            let player = Arc::clone(&self.player);
             return Box::pin(async move {
-                self.dialog_pause.lock().unwrap().on_event(
-                    &params,
-                    self.player.talk_mode() == TalkMode::Pause,
-                    &self.player,
-                );
+                let gain = params["v"].as_f64().ok_or("Не указана громкость.")?;
+                player.set_gain(gain);
+                Ok(Value::Null)
+            });
+        }
+        if method == "event" {
+            let dialog_pause = Arc::clone(&self.dialog_pause);
+            let player = Arc::clone(&self.player);
+            return Box::pin(async move {
+                tokio::task::spawn_blocking(move || {
+                    dialog_pause.lock().unwrap().on_event(
+                        &params,
+                        player.talk_mode() == TalkMode::Pause,
+                        &player,
+                    );
+                })
+                .await
+                .map_err(|e| format!("Ошибка обработки события: {e}"))?;
                 Ok(Value::Null)
             });
         }
         let autoplay = self.autoplay.lock().unwrap().clone();
         let method = method.to_owned();
-        let params = params.clone();
         let player = Arc::clone(&self.player);
         let token = Arc::clone(&self.token);
         let creds = Arc::clone(&self.creds);
@@ -357,83 +533,13 @@ impl Plugin for VkPlugin {
         let mix_queue = Arc::clone(&self.mix_queue);
 
         Box::pin(async move {
-            match method.as_str() {
+            tokio::task::spawn_blocking(move || match method.as_str() {
                 "command" => {
                     let text = params.as_str().unwrap_or("");
                     eprintln!("vkpymusic: command <<< {:?}", text);
-                    let mix_queue = mix_queue.load(Ordering::SeqCst);
-                    // «вк код <число>» — ввод кода двухфакторного подтверждения VK.
-                    if let Some(code) = text.strip_prefix("вк код ") {
-                        let code = code.trim();
-                        if !code.is_empty() && code.chars().all(|c| c.is_ascii_digit()) {
-                            return match submit_code(&creds, &token, &data_dir, code) {
-                                Ok(msg) => Ok(json!(msg)),
-                                Err(AuthErr::Message(m)) => Ok(json!(m)),
-                                Err(AuthErr::CodeRequested(m)) => Ok(json!(m)),
-                            };
-                        }
-                    }
-                    match text {
-                        "стоп музыка" | "останови музыку" => {
-                            player.stop_and_clear();
-                            Ok(json!("Остановил музыку."))
-                        }
-                        "пауза" => {
-                            if player.pause() {
-                                Ok(json!("Пауза."))
-                            } else {
-                                Ok(Value::Null)
-                            }
-                        }
-                        "продолжи музыку" | "продолжить" => {
-                            if player.resume() {
-                                Ok(json!("Продолжил."))
-                            } else {
-                                Ok(Value::Null)
-                            }
-                        }
-                        "что играет" | "какая музыка" => {
-                            Ok(json!(status(&player)))
-                        }
-                        // «включи мой микс», «мой микс», «включи микс», «микс».
-                        //
-                        // ВАЖНО: быстрая команда вызывается с таймаутом 2 с
-                        // (plugins/mod.rs → command_outcome), а микс делает
-                        // несколько сетевых запросов к VK. Поэтому здесь только
-                        // явные формулировки, а полноценное включение — через
-                        // op `play`/`play_playlist` (там таймаут 70 с). Если
-                        // микс не успел, ядро откатится к модели, и та вызовет
-                        // play_music с «мой микс».
-                        "включи мой микс" | "мой микс" | "включи микс" | "микс" => {
-                            let msg = ensure_token(&creds, &token, &data_dir);
-                            if !msg.is_empty() {
-                                return Ok(json!(msg));
-                            }
-                            let t = current_token(&token);
-                            match play_mix(&player, &t, mix_queue) {
-                                Ok((found, track)) => Ok(json!(format!(
-                                    "Включил {}: {} - {}.",
-                                    found.title, track.artist, track.title
-                                ))),
-                                Err(e) => Ok(json!(e)),
-                            }
-                        }
-                        "проверь вк токен" | "статус вк музыки" => {
-                            let msg = ensure_token(&creds, &token, &data_dir);
-                            if !msg.is_empty() {
-                                return Ok(json!(msg));
-                            }
-                            let t = current_token(&token);
-                            match vk::check_token(&t) {
-                                Ok(name) => {
-                                    Ok(json!(format!("Токен действителен. Профиль: {}", name)))
-                                }
-                                Err(e) => Ok(json!(e.to_string())),
-                            }
-                        }
-                        _ => Ok(Value::Null),
-                    }
+                    Ok(handle_command(text, &player))
                 }
+                "panel.action" => Ok(handle_panel_action(&params, &token, &creds, &data_dir)),
                 "tool" => {
                     let name = params["name"].as_str().unwrap_or("");
                     let args = &params["arguments"];
@@ -481,6 +587,18 @@ impl Plugin for VkPlugin {
                                 }
                             }
                         }
+                        "vk_check_token" => {
+                            let msg = ensure_token(&creds, &token, &data_dir);
+                            if !msg.is_empty() {
+                                msg
+                            } else {
+                                let t = current_token(&token);
+                                match vk::check_token(&t) {
+                                    Ok(name) => format!("Токен действителен. Профиль: {name}"),
+                                    Err(e) => e.to_string(),
+                                }
+                            }
+                        }
                         _ => "Неизвестный инструмент.".to_string(),
                     };
                     Ok(json!(result))
@@ -496,18 +614,12 @@ impl Plugin for VkPlugin {
                     } else {
                         (op, args)
                     };
-                    match handle_music(op, &args, &player, &token, &creds, &data_dir, mix_queue, &library) {
-                        Ok(v) => Ok(v),
-                        Err(e) => Err(e),
-                    }
-                }
-                "volume" => {
-                    let gain = params["v"].as_f64().ok_or("Не указана громкость.")?;
-                    player.set_gain(gain);
-                    Ok(Value::Null)
+                    handle_music(op, &args, &player, &token, &creds, &data_dir, mix_queue, &library)
                 }
                 _ => Ok(Value::Null),
-            }
+            })
+            .await
+            .map_err(|e| format!("Ошибка выполнения запроса: {e}"))?
         })
     }
 
@@ -1994,5 +2106,119 @@ mod tests {
         assert_eq!(preload_from(&settings(json!({"preload_tracks": 0}))), 0);
         assert_eq!(preload_from(&settings(json!({"preload_tracks": 2}))), 2);
         assert_eq!(preload_from(&settings(json!({"preload_tracks": 99}))), 20);
+    }
+
+    #[test]
+    fn manifest_declares_api_2_min_core_and_panel_actions() {
+        let manifest: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
+        assert_eq!(manifest["version"], "1.6.0");
+        assert_eq!(manifest["api"], 2);
+        assert_eq!(manifest["min_core"], "0.11.2");
+        let actions = manifest["actions"].as_array().unwrap();
+        assert_eq!(actions.len(), 2);
+        assert_eq!(actions[0]["id"], "vk-login");
+        assert_eq!(actions[1]["id"], "vk-check");
+    }
+
+    #[test]
+    fn fast_commands_never_trigger_network_calls() {
+        let player = Player::new();
+        assert_eq!(handle_command("что играет", &player), json!("Сейчас ничего не играет."));
+        assert_eq!(handle_command("стоп музыка", &player), json!("Остановил музыку."));
+        assert_eq!(handle_command("включи мой микс", &player), Value::Null);
+        assert_eq!(handle_command("мой микс", &player), Value::Null);
+        assert_eq!(handle_command("проверь вк токен", &player), Value::Null);
+        assert_eq!(handle_command("вк код 1234", &player), Value::Null);
+    }
+
+    #[test]
+    fn panel_action_handles_two_factor_login_and_token_check() {
+        let dir = std::env::temp_dir().join(format!(
+            "vk-panel-action-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let token = Arc::new(Mutex::new(String::new()));
+        let creds = Arc::new(Mutex::new(Creds {
+            login: "user@example.com".into(),
+            password: "secret".into(),
+            otp_code: String::new(),
+        }));
+
+        // Проверка без токена не запускает сетевую авторизацию.
+        let check_empty = handle_panel_action_with(
+            &json!({"action": "vk-check", "step": "", "value": ""}),
+            &token,
+            &creds,
+            &dir,
+            |_| panic!("vk-check must not log in"),
+            |_, _| panic!(),
+            |_| panic!(),
+        );
+        assert!(check_empty["prompt"].is_null());
+        assert!(check_empty["message"].as_str().unwrap().contains("Войти в VK"));
+
+        // Вход с 2FA возвращает prompt для ввода кода.
+        let step1 = handle_panel_action_with(
+            &json!({"action": "vk-login", "step": "", "value": ""}),
+            &token,
+            &creds,
+            &dir,
+            |_| Err(AuthErr::CodeRequested("Введите код из СМС.".into())),
+            |_, _| panic!(),
+            |_| panic!(),
+        );
+        assert_eq!(step1["prompt"]["step"], "code");
+        assert_eq!(step1["prompt"]["type"], "password");
+
+        // Нецифровой код повторяет запрос кода без похода в VK.
+        let bad_code = handle_panel_action_with(
+            &json!({"action": "vk-login", "step": "code", "value": "abc"}),
+            &token,
+            &creds,
+            &dir,
+            |_| panic!(),
+            |_, _| panic!(),
+            |_| panic!(),
+        );
+        assert_eq!(bad_code["prompt"]["step"], "code");
+
+        // Валидный код сохраняет токен и завершает диалог.
+        let step2 = handle_panel_action_with(
+            &json!({"action": "vk-login", "step": "code", "value": "1234"}),
+            &token,
+            &creds,
+            &dir,
+            |_| panic!(),
+            |_, code| {
+                assert_eq!(code, "1234");
+                Ok("fresh-tok".into())
+            },
+            |_| panic!(),
+        );
+        assert!(step2["prompt"].is_null());
+        assert_eq!(current_token(&token), "fresh-tok");
+        assert_eq!(auth::load_token(&dir, "user@example.com").as_deref(), Some("fresh-tok"));
+
+        // Проверка после входа возвращает профиль.
+        let check_ok = handle_panel_action_with(
+            &json!({"action": "vk-check", "step": "", "value": ""}),
+            &token,
+            &creds,
+            &dir,
+            |_| panic!(),
+            |_, _| panic!(),
+            |t| {
+                assert_eq!(t, "fresh-tok");
+                Ok("Иван Иванов".into())
+            },
+        );
+        assert!(check_ok["message"].as_str().unwrap().contains("Иван Иванов"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

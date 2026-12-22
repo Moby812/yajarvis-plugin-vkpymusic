@@ -1,6 +1,6 @@
 # VKpyMusic for YaJarvis
 
-**Version 1.5.1** · [Changelog](CHANGELOG_EN.md) · [Русский](README_RU.md)
+**Version 1.6.0** · [Changelog](CHANGELOG_EN.md) · [Русский](README_RU.md)
 
 [![Downloads across all releases](https://img.shields.io/github/downloads/Moby812/yajarvis-plugin-vkpymusic/total.svg)](https://github.com/Moby812/yajarvis-plugin-vkpymusic/releases)
 
@@ -8,7 +8,7 @@ VKpyMusic searches for and plays VK music on a speaker running [YaJarvis](https:
 
 ## Installation
 
-You need an **ARM64** speaker with YaJarvis **0.10.28 or newer**, `aplay` and a VK account with music access.
+You need an **ARM64** speaker with YaJarvis **0.11.2 or newer**, `aplay` and a VK account with music access.
 
 1. In the web panel, open **Connections → Plugins → Unofficial (community)** and install `vkpymusic`. For manual installation, download `jarvis-plugin-arm64.zip` from [Releases](https://github.com/Moby812/yajarvis-plugin-vkpymusic/releases) and upload the ZIP intact.
 2. Choose one sign-in method below.
@@ -16,10 +16,10 @@ You need an **ARM64** speaker with YaJarvis **0.10.28 or newer**, `aplay` and a 
 
 ## VK sign-in
 
-- **Login and password.** Fill in `login` and `password`. The plugin attempts to sign in on the first music request. If VK asks for a code, enter it in `otp_code` or say “ВК код” followed by the digits.
+- **Login and password.** Fill in `login` and `password`, save settings, and click **«Войти в VK»** on the plugin card. If VK requires a 2FA code (call, SMS, or authenticator app), the panel prompts for the code interactively. As a fallback, you can fill `otp_code` or submit the code by voice.
 - **Existing token.** Leave login and password blank and paste a token with access to `audio.*` into `token`. Use this option if VK requires a captcha on a computer.
 
-Say “Проверь ВК токен” to check the token. Switching accounts stops playback and clears the queue, history and cache. If you are upgrading from a version before 1.4.3 and plan to switch accounts, first start the updated plugin with your previous login.
+Click **«Проверить токен»** on the plugin card or say “Проверь ВК токен” to check the token. Switching accounts stops playback and clears the queue, history and cache. If you are upgrading from a version before 1.4.3 and plan to switch accounts, first start the updated plugin with your previous login.
 
 <details>
 <summary>How to obtain a token on a computer</summary>
@@ -104,10 +104,10 @@ The script fetches the `curl-impersonate` bundle through `scripts/fetch_curl.sh`
 <details>
 <summary>Plugin internals and catalog publishing</summary>
 
-- The plugin runs as a standalone Rust process using API 1. YaJarvis routes `play_music` to the VK source via the `music` RPC. The `vk_search`, `vk_login` and `vk_submit_code` tools handle search without playback, sign-in and confirmation codes.
-- The player supports direct MP3 and HLS. For HLS, it parses M3U8 playlists, decrypts AES-128-CBC segments when needed and extracts MP3 or AAC from MPEG-TS. The plugin uses `minimp3` and `symphonia` to decode audio for mono output via `aplay`.
+- The plugin runs as a standalone Rust process using API 2 (concurrent RPC with non-blocking request handling). YaJarvis routes `play_music` to the VK source via the `music` RPC. Card actions `vk-login` and `vk-check` use `panel.action`, while `vk_search`, `vk_login`, `vk_submit_code` and `vk_check_token` tools serve the voice assistant.
+- The player supports direct MP3 and HLS. For HLS, it parses M3U8 playlists, decrypts AES-128-CBC segments when needed and extracts MP3 or AAC from MPEG-TS. The plugin uses `minimp3` and `symphonia` with linear-interpolation resampling to output 48 kHz mono audio via `aplay`.
 - Preloading uses whole HLS segments or 64 KiB MP3 blocks, so a preview can slightly exceed 30 seconds. Downloads resume at the next segment or byte. If the server ignores HTTP Range, the player skips the cached prefix in the full response.
-- The archive includes `curl-impersonate` and `curl_chrome110`. For requests through this client, the plugin passes `--insecure`, which disables server certificate verification.
+- The archive includes `curl-impersonate` and a `cacert.pem` root CA bundle. TLS certificate verification is enabled via `--cacert`, and URLs and POST bodies (including passwords, tokens and signed CDN links) are passed via stdin (`--config -`) rather than process arguments.
 - Pushing a `v*` tag triggers the [GitHub Actions workflow](.github/workflows/release.yml) to build and publish the archive. The catalog requires a public repository with the `yajarvis-plugin` and `yajarvis-media` topics and a regular release with the `jarvis-plugin-arm64.zip` asset.
 
 </details>

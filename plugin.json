@@ -1,19 +1,29 @@
 {
   "id": "vkpymusic",
   "name": "VKpyMusic",
-  "version": "1.5.1",
+  "version": "1.6.0",
   "description": "Проигрывание музыки ВКонтакте прямо на колонке: поиск треков, «Мой микс», запуск, пауза, стоп, громкость. Требуется VK-токен для аудио.",
   "author": "Moby812",
   "homepage": "https://github.com/Moby812/yajarvis-plugin-vkpymusic",
   "kind": "rust",
   "arch": "arm64",
-  "api": 1,
+  "api": 2,
   "category": "media",
   "icon": "music",
   "provides": ["tools", "commands", "music", "events"],
-  "min_core": "0.10.28",
+  "min_core": "0.11.2",
   "reboot_on_update": false,
   "main": "vkpymusic",
+  "actions": [
+    {
+      "id": "vk-login",
+      "label": "Войти в VK"
+    },
+    {
+      "id": "vk-check",
+      "label": "Проверить токен"
+    }
+  ],
   "settings": [
     {
       "key": "login",
@@ -35,7 +45,7 @@
       "key": "otp_code",
       "label": "Код подтверждения входа (OTP)",
       "type": "password",
-      "hint": "Только для входа по логину+паролю, если включена 2FA. Введите последние 4 цифры номера, с которого VK позвонит при первом запросе музыки (или СМС/код приложения). Плагин введёт его автоматически.",
+      "hint": "Запасной вариант для входа по логину и паролю с 2FA. Удобнее нажать кнопку «Войти в VK» в карточке плагина — панель сама запросит код.",
       "default": "",
       "required": false
     },

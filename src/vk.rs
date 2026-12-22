@@ -148,15 +148,11 @@ fn search_with(
     Ok(items_from(&resp))
 }
 
-/// Сопоставить текстовый запрос жанра с `genre_id` VK.
+/// Сопоставить текстовый запрос жанра с официальным `genre_id` VK Audio API.
 ///
-/// ВАЖНО: у VK две разные схемы идентификаторов жанра.
-///  - В поле `genre_id` ОБЪЕКТА трека (в выдаче `audio.search`, `audio.get`)
-///    жанры пронумерованы 1..22 (джаз/блюз = 17, классика = 21 и т.д.).
-///  - В параметре `genre_id` метода `audio.getPopular` используется отдельный
-///    список 1000+ (джаз = 1001).
-/// Эта функция возвращает id из первой (объектной) схемы — именно по нему мы
-/// фильтруем результаты обычного поиска. Для `audio.getPopular` id не подходит.
+/// Используется как в `audio.getPopular(genre_id=...)`, так и в поле `genre_id`
+/// объектов треков (например: 1 — Rock, 10 — Drum & Bass, 16 — Classical,
+/// 21 — Alternative, 1001 — Jazz & Blues).
 pub fn genre_id(query: &str) -> Option<i64> {
     let q = query.trim().to_lowercase();
     let map: &[(&str, i64)] = &[
@@ -194,40 +190,45 @@ pub fn genre_id(query: &str) -> Option<i64> {
         ("metal", 7),
         ("дабстеп", 8),
         ("dubstep", 8),
-        ("драм-н-бейс", 9),
-        ("drum and bass", 9),
-        ("dnb", 9),
-        ("транс", 10),
-        ("trance", 10),
-        ("техно", 11),
-        ("techno", 11),
-        ("электро", 12),
-        ("electro", 12),
-        ("электронная", 12),
-        ("инди", 13),
-        ("indie", 13),
-        ("альтернатива", 14),
-        ("alternative", 14),
-        ("панк", 15),
-        ("punk", 15),
-        ("фолк", 16),
-        ("folk", 16),
-        ("джаз", 17),
-        ("jazz", 17),
-        ("блюз", 17),
-        ("blues", 17),
-        ("латина", 18),
-        ("latin", 18),
-        ("латино", 18),
-        ("регги", 19),
-        ("reggae", 19),
-        ("этно", 20),
-        ("world", 20),
-        ("классика", 21),
-        ("классическая", 21),
-        ("classical", 21),
-        ("саундтрек", 22),
-        ("soundtrack", 22),
+        ("драм-н-бейс", 10),
+        ("drum and bass", 10),
+        ("dnb", 10),
+        ("транс", 11),
+        ("trance", 11),
+        ("шансон", 12),
+        ("chanson", 12),
+        ("этно", 13),
+        ("фолк", 13),
+        ("folk", 13),
+        ("world", 13),
+        ("акустика", 14),
+        ("вокал", 14),
+        ("acoustic", 14),
+        ("регги", 15),
+        ("reggae", 15),
+        ("классика", 16),
+        ("классическая", 16),
+        ("classical", 16),
+        ("инди", 17),
+        ("indie", 17),
+        ("речь", 19),
+        ("разговорное", 19),
+        ("speech", 19),
+        ("альтернатива", 21),
+        ("alternative", 21),
+        ("панк", 21),
+        ("punk", 21),
+        ("электро", 22),
+        ("электронная", 22),
+        ("electro", 22),
+        ("диско", 22),
+        ("disco", 22),
+        ("техно", 22),
+        ("techno", 22),
+        ("джаз", 1001),
+        ("jazz", 1001),
+        ("блюз", 1001),
+        ("blues", 1001),
     ];
     map.iter().find(|(name, _)| *name == q).map(|(_, id)| *id)
 }
@@ -239,8 +240,6 @@ pub fn genre_id(query: &str) -> Option<i64> {
 /// `next_from` в конце. Распознаём оба варианта. Метод доступен не для всех
 /// токенов — может вернуть пусто, тогда вызывающий использует фолбэк-поиск.
 pub fn popular_by_genre(token: &str, genre: i64, count: u32) -> Result<Vec<Track>, VkError> {
-    // В `audio.getPopular` жанр передаётся по отдельной схеме 1000+.
-    // Пробуем параметр как есть; если не сработает — вернёмся к фолбэку.
     let resp = api_get(
         token,
         "audio.getPopular",
@@ -766,15 +765,14 @@ pub(crate) fn track_covers(v: &Value) -> (String, String) {
     let album = v.get("album").and_then(|a| a.get("thumb")).and_then(Value::as_object);
     let extra = v.get("track_covers").and_then(Value::as_array)
         .into_iter().flatten().filter_map(Value::as_object);
-    // Используем только URL, который увидит веб-плеер: даже соседние
-    // photo_* могут указывать на разные кадры/оформление. Если точный
-    // оригинал крупный, загрузчик уменьшит его в памяти.
+    // Ядро YaJarvis (music_art.rs) само скачивает и декодирует обложки до 2400×2400 px.
+    // Используем URL того же оригинала, который показывает веб-плеер.
     let Some((size, cover)) = album.into_iter().chain(extra)
         .find_map(|thumb| photos(thumb).max_by_key(|&(size, _)| size))
     else {
         return (String::new(), String::new());
     };
-    let ring = if photo_size(size, cover) <= 1024 {
+    let ring = if photo_size(size, cover) <= 2400 {
         cover.to_owned()
     } else {
         String::new()
@@ -1046,25 +1044,41 @@ mod library_tests {
     }
 
     #[test]
-    fn track_art_uses_the_same_original_even_if_a_smaller_url_exists() {
-        let original = "https://cdn.example/full.jpg?size=1184x1184&sign=full";
-        let small = "https://cdn.example/small.jpg?size=600x580&sign=small";
-        let track = json!({"album":{"thumb":{
-            "photo_1184":original,"photo_600":original,"photo_720":small,
-            "photo_1000":"https://cdn.example/almost.jpg?size=1000x1000",
-            "photo_800":""
-        }}});
-        assert_eq!(track_covers(&track), (original.into(), String::new()));
-        assert_eq!(track_covers(&json!({"album":{"thumb":{"photo_1200":original}}})),
-            (original.into(), String::new()));
+    fn genre_ids_match_vk_audio_popular_table() {
+        assert_eq!(genre_id("рок"), Some(1));
+        assert_eq!(genre_id("драм-н-бейс"), Some(10));
+        assert_eq!(genre_id("транс"), Some(11));
+        assert_eq!(genre_id("классика"), Some(16));
+        assert_eq!(genre_id("инди"), Some(17));
+        assert_eq!(genre_id("альтернатива"), Some(21));
+        assert_eq!(genre_id("электронная"), Some(22));
+        assert_eq!(genre_id("джаз"), Some(1001));
+        assert_eq!(genre_id("блюз"), Some(1001));
+        assert_eq!(genre_id("неизвестный"), None);
     }
 
     #[test]
-    fn ring_does_not_use_a_different_artwork_if_original_needs_resize() {
-        let album = "https://cdn.example/album.jpg?size=1200x1200";
+    fn track_art_uses_core_direct_url_up_to_2400px() {
+        let original = "https://cdn.example/full.jpg?size=1184x1184&sign=full";
+        let huge = "https://cdn.example/huge.jpg?size=3000x3000&sign=huge";
+        let small = "https://cdn.example/small.jpg?size=600x580&sign=small";
+        let track = json!({"album":{"thumb":{
+            "photo_1184":original,"photo_600":original,"photo_720":small,
+            "photo_800":""
+        }}});
+        assert_eq!(track_covers(&track), (original.into(), original.into()));
+        assert_eq!(
+            track_covers(&json!({"album":{"thumb":{"photo_3000":huge}}})),
+            (huge.into(), String::new())
+        );
+    }
+
+    #[test]
+    fn ring_does_not_use_a_different_artwork_if_original_exceeds_core_limit() {
+        let album = "https://cdn.example/album.jpg?size=3000x3000";
         let alternate = "https://cdn.example/different.jpg?size=600x600";
         let track = json!({
-            "album":{"thumb":{"photo_1200":album}},
+            "album":{"thumb":{"photo_3000":album}},
             "track_covers":[{"photo_600":alternate}]
         });
         assert_eq!(track_covers(&track), (album.into(), String::new()));
