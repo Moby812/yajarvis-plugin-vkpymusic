@@ -140,7 +140,7 @@ fn search_with(
             ("q", query.to_string()),
             ("count", count.to_string()),
             ("offset", "0".into()),
-            ("sort", "0".into()),
+            ("sort", "2".into()),
             ("autocomplete", "1".into()),
         ],
         fetch,
@@ -802,13 +802,175 @@ pub struct PlayResult {
     pub specific: bool,
 }
 
+/// Нормализовать строку для сопоставления поисковых запросов:
+/// нижний регистр, `ё` → `е`, разделители и пунктуация → одиночные пробелы.
+fn normalize_search(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut space = true;
+    for ch in s.chars().flat_map(char::to_lowercase) {
+        let ch = if ch == 'ё' { 'е' } else { ch };
+        if ch.is_alphanumeric() {
+            out.push(ch);
+            space = false;
+        } else if !space {
+            out.push(' ');
+            space = true;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+/// Признак битой кодировки / кракозябр в тегах трека (например, `?4??4?...`,
+/// `????????` или символы замены `\u{FFFD}`). Обычные названия с вопросами
+/// вроде «Что такое осень?» или «Что? Где? Когда?» не считаются битыми.
+fn is_garbled_text(s: &str) -> bool {
+    if s.contains('\u{FFFD}') {
+        return true;
+    }
+    let mut total = 0usize;
+    let mut qmarks = 0usize;
+    let mut letters = 0usize;
+    let mut interleaved_q = 0usize;
+    let chars: Vec<char> = s.chars().collect();
+    for (i, &ch) in chars.iter().enumerate() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        total += 1;
+        if ch == '?' {
+            qmarks += 1;
+            let prev_sep = i == 0 || chars[i - 1].is_whitespace();
+            let next_alnum = chars.get(i + 1).is_some_and(|c| c.is_alphanumeric());
+            if prev_sep || next_alnum {
+                interleaved_q += 1;
+            }
+        } else if ch.is_alphabetic() {
+            letters += 1;
+        }
+    }
+    qmarks >= 3 && qmarks * 3 >= total && (qmarks >= letters || interleaved_q >= 2)
+}
+
+fn is_garbled_track(track: &Track, query: &str) -> bool {
+    if query.contains('?') {
+        return track.title.contains('\u{FFFD}') || track.artist.contains('\u{FFFD}');
+    }
+    is_garbled_text(&track.title) || is_garbled_text(&track.artist)
+}
+
+fn matches_all_words(haystack_words: &[&str], query_words: &[&str]) -> bool {
+    if query_words.is_empty() {
+        return false;
+    }
+    query_words.iter().all(|qw| {
+        let long = qw.chars().count() >= 3;
+        haystack_words
+            .iter()
+            .any(|hw| hw == qw || (long && hw.contains(qw)))
+    })
+}
+
+fn select_play_result(query: &str, items: &[Value], limit: usize) -> PlayResult {
+    let q_raw = query.trim().to_lowercase();
+    let q_norm = normalize_search(query);
+    let q_words: Vec<&str> = q_norm.split_whitespace().collect();
+
+    let mut seen = HashSet::new();
+    let mut tracks: Vec<Track> = Vec::new();
+    for v in items.iter().filter_map(track_from) {
+        if seen.insert(v.id.clone()) {
+            tracks.push(v);
+        }
+    }
+
+    // Определяем, конкретная ли это песня. Запрос — конкретный трек, если
+    // название какой-то песни целиком содержится в запросе (например, запрос
+    // «Кино Кукушка», трек «Кукушка»), и при этом запрос НЕ совпадает с
+    // исполнителем. Иначе считаем запрос артистом/группой и собираем очередь.
+    let mut artist_is_query = false;
+    let mut has_song = false;
+    for v in &tracks {
+        if is_garbled_track(v, query) {
+            continue;
+        }
+        let artist_norm = normalize_search(&v.artist);
+        let title_norm = normalize_search(&v.title);
+        if !artist_norm.is_empty() && !q_norm.is_empty() && artist_norm == q_norm {
+            artist_is_query = true;
+        }
+        // Название трека целиком встречается в запросе; длина >= 3, чтобы не
+        // ловить ложные совпадения вроде односимвольного «кино».
+        if title_norm.chars().count() >= 3 && !q_norm.is_empty() && q_norm.contains(&title_norm) {
+            has_song = true;
+        }
+    }
+    // Конкретный трек: запрос содержит название песни и НЕ является просто
+    // именем артиста. Для «Кино Кукушка» → has_song=true (title «кукушка» в
+    // запросе), artist_is_query=false («кино» != «кино кукушка») → specific=true.
+    // Для «Кино» → artist_is_query=true → specific=false (собираем очередь).
+    let specific = has_song && !artist_is_query;
+
+    // Ранжируем выдачу:
+    // 1) чистые теги выше битой кодировки;
+    // 2) совпадение фразы (artist / title / artist+title) выше совпадения по
+    //    всем словам запроса, а оба выше fallback;
+    // 3) внутри каждой группы официальные треки с обложкой идут раньше
+    //    пользовательских заливок без обложки (с сохранением порядка VK).
+    // Битые записи, не совпавшие с запросом, в fallback не попадают.
+    let mut ranked: Vec<((bool, u8, bool), Track)> = Vec::with_capacity(tracks.len());
+    for v in tracks {
+        let garbled = is_garbled_track(&v, query);
+        let artist_norm = normalize_search(&v.artist);
+        let title_norm = normalize_search(&v.title);
+        let combined_norm = match (artist_norm.is_empty(), title_norm.is_empty()) {
+            (true, _) => title_norm.clone(),
+            (_, true) => artist_norm.clone(),
+            (false, false) => format!("{artist_norm} {title_norm}"),
+        };
+        let phrase_match = if !q_norm.is_empty() {
+            artist_norm.contains(&q_norm)
+                || title_norm.contains(&q_norm)
+                || combined_norm.contains(&q_norm)
+        } else if !q_raw.is_empty() {
+            v.artist.to_lowercase().contains(&q_raw) || v.title.to_lowercase().contains(&q_raw)
+        } else {
+            false
+        };
+        let combined_words: Vec<&str> = combined_norm.split_whitespace().collect();
+        let words_match = matches_all_words(&combined_words, &q_words);
+
+        if garbled && !phrase_match && !words_match {
+            continue;
+        }
+
+        let match_tier = if phrase_match {
+            0
+        } else if words_match {
+            1
+        } else {
+            2
+        };
+        let no_cover = v.cover.is_empty();
+        ranked.push(((garbled, match_tier, no_cover), v));
+    }
+
+    ranked.sort_by_key(|(key, _)| *key);
+    let matched = ranked.into_iter().take(limit).map(|(_, t)| t).collect();
+
+    PlayResult {
+        tracks: matched,
+        specific,
+    }
+}
+
 /// Собрать очередь треков по запросу (обычно — название артиста).
-/// Ищет `count` треков, убирает дубликаты по id и возвращает до `limit`
-/// уникальных треков. Треки, чей исполнитель или название содержит `query`
-/// (регистронезависимо), идут первыми (это и есть «популярное исполнителя»),
-/// остальные — добираем, чтобы очередь гарантированно не была пустой
-/// (у VK-групп поле `artist` в выдаче часто пустое, поэтому полагаться только
-/// на него нельзя).
+/// Ищет `count` треков с сортировкой по популярности (`sort=2`), убирает
+/// дубликаты по id и возвращает до `limit` уникальных треков: сначала точные
+/// совпадения фразы и совпадения по всем словам запроса (с приоритетом треков
+/// с обложкой официального каталога), затем чистый fallback без битых тегов.
 ///
 /// Если запрос совпал с названием трека (какой-то `title` содержит `query`),
 /// `specific` становится `true` — это значит, пользователь просил конкретную
@@ -819,88 +981,40 @@ pub fn play_result(
     count: u32,
     limit: usize,
 ) -> Result<PlayResult, VkError> {
+    play_result_with(token, query, count, limit, crate::curl::get_text)
+}
+
+fn play_result_with(
+    token: &str,
+    query: &str,
+    count: u32,
+    limit: usize,
+    fetch: impl FnOnce(&str) -> Result<String, String>,
+) -> Result<PlayResult, VkError> {
     if count == 0 {
         return Ok(PlayResult {
             tracks: Vec::new(),
             specific: false,
         });
     }
-    let resp = api_get(
+    let resp = api_get_with(
         token,
         "audio.search",
         &[
             ("q", query.to_string()),
             ("count", count.to_string()),
             ("offset", "0".into()),
-            ("sort", "0".into()),
+            ("sort", "2".into()),
             ("autocomplete", "1".into()),
         ],
+        fetch,
     )?;
     let items = resp
         .get("items")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let q = query.to_lowercase();
-
-    // Определяем, конкретная ли это песня. Запрос — конкретный трек, если
-    // название какой-то песни целиком содержится в запросе (например, запрос
-    // «Кино Кукушка», трек «Кукушка»), и при этом запрос НЕ совпадает с
-    // исполнителем. Иначе считаем запрос артистом/группой и собираем очередь.
-    let mut artist_is_query = false;
-    let mut has_song = false;
-    for v in items.iter().filter_map(track_from) {
-        let artist = v.artist.trim().to_lowercase();
-        let title = v.title.to_lowercase();
-        if !artist.is_empty() && artist == q {
-            artist_is_query = true;
-        }
-        // Название трека целиком встречается в запросе; длина >= 3, чтобы не
-        // ловить ложные совпадения вроде односимвольного «кино».
-        if title.len() >= 3 && q.contains(&title) {
-            has_song = true;
-        }
-    }
-    // Конкретный трек: запрос содержит название песни и НЕ является просто
-    // именем артиста. Для «Кино Кукушка» → has_song=true (title «кукушка» в
-    // запросе), artist_is_query=false («кино» != «кино кукушка») → specific=true.
-    // Для «Кино» → artist_is_query=true → specific=false (собираем очередь).
-    let specific = has_song && !artist_is_query;
-
-    // Первый проход — треки, чей исполнитель ИЛИ название содержит запрос.
-    // В `seen` записываем только совпавшие треки, чтобы fallback мог добавить
-    // остальные (иначе после первого прохода все id уже в `seen`, и fallback
-    // не сможет ничего дописать).
-    let mut matched: Vec<Track> = Vec::new();
-    let mut seen = HashSet::new();
-    for v in items.iter().filter_map(track_from) {
-        let artist = v.artist.to_lowercase();
-        let title = v.title.to_lowercase();
-        if (artist.contains(&q) || title.contains(&q)) && seen.insert(v.id.clone()) {
-            matched.push(v);
-            if matched.len() >= limit {
-                break;
-            }
-        }
-    }
-
-    // Fallback — если по запросу нашлось мало, добираем остальные уникальные,
-    // чтобы гарантированно было что играть (как раньше, без жёсткого фильтра).
-    if matched.len() < limit {
-        for v in items.iter().filter_map(track_from) {
-            if matched.len() >= limit {
-                break;
-            }
-            if seen.insert(v.id.clone()) {
-                matched.push(v);
-            }
-        }
-    }
-
-    Ok(PlayResult {
-        tracks: matched,
-        specific,
-    })
+    Ok(select_play_result(query, &items, limit))
 }
 
 /// Собрать настройки токена из мапы настроек.
@@ -1137,5 +1251,118 @@ mod library_tests {
             "owner_id":owner,"id":5,"title":"Title","url":"https://cdn.example.com/track.mp3"
         })).unwrap();
         assert_ne!(track(-1).id, track(1).id);
+    }
+
+    fn search_item(owner: i64, id: i64, artist: &str, title: &str, cover: bool) -> Value {
+        let mut v = json!({
+            "owner_id": owner,
+            "id": id,
+            "artist": artist,
+            "title": title,
+            "url": format!("https://cdn.example.com/{owner}_{id}.m3u8"),
+            "duration": 210
+        });
+        if cover {
+            v["album"] = json!({"thumb": {"photo_600": format!("https://cdn.example.com/{owner}_{id}.jpg")}});
+        }
+        v
+    }
+
+    #[test]
+    fn audio_search_requests_popularity_sort() {
+        let mut urls = Vec::new();
+        let _ = search_with("tok", "Король и Шут", 10, |url| {
+            urls.push(url.to_owned());
+            Ok(r#"{"response":{"items":[]}}"#.into())
+        }).unwrap();
+        let _ = play_result_with("tok", "Король и Шут", 50, 44, |url| {
+            urls.push(url.to_owned());
+            Ok(r#"{"response":{"items":[]}}"#.into())
+        }).unwrap();
+        assert_eq!(urls.len(), 2);
+        for url in urls {
+            assert!(url.contains("&sort=2&"), "ожидался sort=2 в URL: {url}");
+            assert!(!url.contains("&sort=0&"), "не должно быть sort=0 в URL: {url}");
+        }
+    }
+
+    #[test]
+    fn play_result_prioritizes_cover_and_drops_garbled_fallback() {
+        let items = vec![
+            search_item(
+                1109098968,
+                456239068,
+                "?4??4??1? ?4??4??4??4??5?",
+                "?4??4??4??4??4??4??5? ?4??4??1? ?4??1?. ?4??4??1?z?4??4??6?",
+                false,
+            ),
+            search_item(12345, 1, "Король и Шут", "Лесник", false),
+            search_item(474499145, 456854039, "Король и Шут", "Прыгну со скалы", true),
+            search_item(-2001001, 2, "КиШ", "Кукла колдуна", true),
+        ];
+        let res = select_play_result("Король и Шут", &items, 10);
+        assert!(!res.specific);
+        let titles: Vec<&str> = res.tracks.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(titles, ["Прыгну со скалы", "Лесник", "Кукла колдуна"]);
+    }
+
+    #[test]
+    fn play_result_drops_all_garbled_non_matching_fallback() {
+        let items = vec![
+            search_item(
+                1109098968,
+                456239068,
+                "?4??4??1? ?4??4??4??4??5?",
+                "?4??4??4??4??4??4??5? ?4??4??1? ?4??1?. ?4??4??1?z?4??4??6?",
+                false,
+            ),
+            search_item(999, 2, "?????", "????????", false),
+            search_item(999, 3, "Artist", "Broken \u{FFFD} Title", true),
+        ];
+        let res = select_play_result("Король и Шут", &items, 10);
+        assert!(res.tracks.is_empty());
+    }
+
+    #[test]
+    fn play_result_matches_all_words_yo_and_reversed_order_with_cover_priority() {
+        let items = vec![
+            search_item(-2001, 1, "Полина Гагарина", "Кукушка", true),
+            search_item(100, 2, "Кино", "Кукушка", false),
+            search_item(-2002, 3, "Кино", "Кукушка", true),
+        ];
+        let res = select_play_result("Кукушка Кино", &items, 10);
+        assert!(res.specific);
+        let keys: Vec<(&str, bool)> = res
+            .tracks
+            .iter()
+            .map(|t| (t.artist.as_str(), !t.cover.is_empty()))
+            .collect();
+        assert_eq!(keys, [("Кино", true), ("Кино", false), ("Полина Гагарина", true)]);
+
+        let yo_items = vec![
+            search_item(101, 1, "Король и Шут", "Лесник", true),
+            search_item(474499145, 2, "Король и Шут", "Мёртвый анархист", true),
+        ];
+        let yo = select_play_result("Король и Шут - Мертвый анархист", &yo_items, 10);
+        assert!(yo.specific);
+        assert_eq!(yo.tracks[0].title, "Мёртвый анархист");
+    }
+
+    #[test]
+    fn garbled_detector_preserves_normal_question_titles_and_explicit_question_queries() {
+        for clean in ["Что такое осень?", "Что? Где? Когда?", "Почему???", "Why?"] {
+            assert!(!is_garbled_text(clean), "ложное срабатывание на «{clean}»");
+        }
+        for bad in [
+            "?4??4??4??4??4??4??5? ?4??4??1? ?4??1?. ?4??4??1?z?4??4??6?",
+            "?4??4??1? ?4??4??4??4??5?",
+            "????????",
+            "Track \u{FFFD}",
+        ] {
+            assert!(is_garbled_text(bad), "должно определяться как битое: «{bad}»");
+        }
+        let items = vec![search_item(1, 1, "Band", "???", true)];
+        assert!(select_play_result("Король и Шут", &items, 5).tracks.is_empty());
+        assert_eq!(select_play_result("???", &items, 5).tracks.len(), 1);
     }
 }

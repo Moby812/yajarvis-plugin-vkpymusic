@@ -4,6 +4,7 @@
 
 ## Version 2.0.1
 
+- Switched VK `audio.search` from date-added sorting (`sort=0`) to popularity sorting (`sort=2`); `play_result` now prioritizes official catalog tracks with cover art, supports matching across all query words (normalizing `ё`/`е` and punctuation), and filters garbled mojibake entries (`?4?...`, `\u{FFFD}`) out of fallback results.
 - The currently playing track now starts immediately from its first segment (~5 s) and downloads the rest of the track completely in the background into the compressed cache (for both HLS and direct MP3, respecting the 20 MiB cache limit and free-RAM reserve).
 - Increased the HLS lookahead queue from 1 to 3 segments (~15 s ahead of playback) so transient network stalls and segment retries do not cause audio dropouts.
 - Increased the `aplay` pipe buffer in Duck mode from 8 KiB (~85 ms) to 32 KiB (~340 ms) and reduced PCM write chunks to 4 KiB (~43 ms) to keep the pipe steadily topped up.
