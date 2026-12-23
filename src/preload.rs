@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, BufRead, BufReader, Read};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::time::Duration;
 
@@ -56,6 +56,8 @@ struct State {
     ahead: Vec<(Key, bool)>,
     lru: VecDeque<(Key, Entry)>,
     generation: u32,
+    current_hls_start: usize,
+    current_hls_done: Option<u32>,
     epoch: u64,
     ready: bool,
     running: bool,
@@ -98,6 +100,20 @@ fn segment_count(list: &HlsPlaylist, full: bool) -> usize {
 }
 
 impl State {
+    fn current_hls_job(&self) -> Option<(Key, u32, usize)> {
+        if !self.ready || self.current_hls_done == Some(self.generation) {
+            return None;
+        }
+        let key = self.current.as_ref()?;
+        let (_, entry) = self.lru.iter().find(|(k, _)| k == key)?;
+        let list = entry.list.as_ref()?;
+        let total = list.segment_count();
+        let start = self.current_hls_start.min(total);
+        (start..total)
+            .any(|i| !entry.segments.contains_key(&i))
+            .then(|| (key.clone(), self.generation, start))
+    }
+
     fn retain_plan(&mut self) {
         self.lru.retain(|(k, _)| {
             Some(k) == self.current.as_ref()
@@ -181,8 +197,18 @@ impl Cache {
             s.previous = s.current.replace(key);
         }
         s.generation = generation;
+        s.current_hls_start = 0;
+        s.current_hls_done = None;
         s.ready = false;
         s.epoch += 1;
+    }
+
+    pub fn set_hls_start(&self, generation: u32, start_seg: usize) {
+        let mut s = self.state.lock().unwrap();
+        if s.generation == generation {
+            s.current_hls_start = start_seg;
+            s.current_hls_done = None;
+        }
     }
 
     pub fn discard_current(&self, generation: u32) {
@@ -198,6 +224,8 @@ impl Cache {
         let mut s = self.state.lock().unwrap();
         s.epoch += 1;
         s.ready = false;
+        s.current_hls_start = 0;
+        s.current_hls_done = None;
         s.generation = s.generation.wrapping_add(1);
         if clear {
             s.lru.clear();
@@ -231,7 +259,7 @@ impl Cache {
     }
 
     fn schedule(self: &Arc<Self>, s: &mut State) {
-        if s.running || !s.ready || s.ahead.is_empty() {
+        if s.running || !s.ready || (s.ahead.is_empty() && s.current_hls_job().is_none()) {
             return;
         }
         let cache = Arc::clone(self);
@@ -244,14 +272,21 @@ impl Cache {
 
     fn work(&self) {
         loop {
-            let (epoch, jobs) = {
+            let (epoch, current_job, jobs) = {
                 let mut s = self.state.lock().unwrap();
-                if !s.ready || s.ahead.is_empty() {
+                let current_job = s.current_hls_job();
+                if !s.ready || (current_job.is_none() && s.ahead.is_empty()) {
                     s.running = false;
                     return;
                 }
-                (s.epoch, s.ahead.clone())
+                (s.epoch, current_job, s.ahead.clone())
             };
+            // Сначала докачиваем хвост текущего HLS-трека в сжатый кеш, пока он играет,
+            // чтобы оставшаяся часть трека шла целиком из ОЗУ; затем переходим к очереди.
+            if let Some((key, generation, start_seg)) = current_job {
+                self.fill_current_hls(&key, generation, start_seg);
+                continue;
+            }
             let stale = || self.state.lock().unwrap().epoch != epoch;
             'jobs: for (key, full) in jobs {
                 loop {
@@ -263,26 +298,117 @@ impl Cache {
                     }
                     // Запоминаем уступку сети даже при отмене между сегментами.
                     // Повторяем только прерванную задачу, сохраняя готовые блоки.
-                    let interrupted = std::cell::Cell::new(false);
+                    let interrupted = AtomicBool::new(false);
                     let cancel = || {
                         if self.foreground.load(Ordering::SeqCst) != 0 {
-                            interrupted.set(true);
+                            interrupted.store(true, Ordering::Relaxed);
                         }
-                        interrupted.get() || stale()
+                        interrupted.load(Ordering::Relaxed) || stale()
                     };
                     // Ошибка фонового запроса не влияет на воспроизведение.
                     let _ = self.prepare(&key, full, epoch, &cancel);
-                    if !interrupted.get() {
+                    if !interrupted.load(Ordering::Relaxed) {
                         break;
                     }
                 }
             }
             let mut s = self.state.lock().unwrap();
-            if s.epoch == epoch {
+            if s.epoch == epoch && s.current_hls_job().is_none() {
                 s.running = false;
                 return;
             }
         }
+    }
+
+    fn current_gen_active(&self, generation: u32) -> bool {
+        let s = self.state.lock().unwrap();
+        s.ready && s.generation == generation
+    }
+
+    fn mark_current_hls_done(&self, generation: u32) {
+        let mut s = self.state.lock().unwrap();
+        if s.generation == generation {
+            s.current_hls_done = Some(generation);
+        }
+    }
+
+    fn fill_current_hls(&self, key: &Key, generation: u32, start_seg: usize) {
+        let Some(list) = self.list(key) else {
+            self.mark_current_hls_done(generation);
+            return;
+        };
+        let order = current_hls_order(
+            start_seg,
+            list.segment_count(),
+            crate::player::HLS_LOOKAHEAD_SEGMENTS,
+        );
+        self.fill_current_hls_with(key, generation, &order, |i, cancel| {
+            list.prepare_segment(i, cancel)
+        });
+    }
+
+    fn fill_current_hls_with(
+        &self,
+        key: &Key,
+        generation: u32,
+        order: &[usize],
+        mut fetch: impl FnMut(usize, &(dyn Fn() -> bool + Sync)) -> Result<(u8, Vec<u8>), String>,
+    ) {
+        let ticket = Ticket::Playing(generation);
+        let mut consecutive_errors = 0u32;
+        for &i in order {
+            loop {
+                while self.current_gen_active(generation)
+                    && self.foreground.load(Ordering::SeqCst) != 0
+                {
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+                if !self.current_gen_active(generation) {
+                    return;
+                }
+                if self.audio(key, i).is_some() {
+                    consecutive_errors = 0;
+                    break;
+                }
+                if available() < RESERVE + MIB {
+                    self.mark_current_hls_done(generation);
+                    return;
+                }
+                let interrupted = AtomicBool::new(false);
+                let cancel = || {
+                    if self.foreground.load(Ordering::SeqCst) != 0 {
+                        interrupted.store(true, Ordering::Relaxed);
+                    }
+                    interrupted.load(Ordering::Relaxed) || !self.current_gen_active(generation)
+                };
+                match fetch(i, &cancel) {
+                    Ok((kind, data)) => {
+                        consecutive_errors = 0;
+                        if !self.save_audio(key, ticket, i, kind, data) {
+                            if self.current_gen_active(generation) {
+                                // Упёрлись в лимит кеша (20 МиБ) или резерв ОЗУ.
+                                self.mark_current_hls_done(generation);
+                            }
+                            return;
+                        }
+                        break;
+                    }
+                    Err(_) if interrupted.load(Ordering::Relaxed) => continue,
+                    Err(_) => {
+                        if !self.current_gen_active(generation) {
+                            return;
+                        }
+                        consecutive_errors += 1;
+                        if consecutive_errors >= 3 {
+                            self.mark_current_hls_done(generation);
+                            return;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        self.mark_current_hls_done(generation);
     }
 
     fn prepare(
@@ -290,7 +416,7 @@ impl Cache {
         key: &Key,
         full: bool,
         epoch: u64,
-        cancel: &dyn Fn() -> bool,
+        cancel: &(dyn Fn() -> bool + Sync),
     ) -> Result<(), String> {
         if key.hls() || self.list(key).is_some() {
             return self.prepare_hls(key, full, epoch, cancel, None);
@@ -351,7 +477,7 @@ impl Cache {
         key: &Key,
         full: bool,
         epoch: u64,
-        cancel: &dyn Fn() -> bool,
+        cancel: &(dyn Fn() -> bool + Sync),
         manifest: Option<Vec<u8>>,
     ) -> Result<(), String> {
         let ticket = Ticket::Ahead(epoch);
@@ -454,7 +580,7 @@ impl Cache {
         &'a self,
         key: &'a Key,
         ticket: Ticket,
-        cancel: &'a dyn Fn() -> bool,
+        cancel: &'a (dyn Fn() -> bool + Sync),
     ) -> Mp3<'a> {
         Mp3 {
             cache: self,
@@ -492,7 +618,7 @@ pub(crate) struct Mp3<'a> {
     cache: &'a Cache,
     key: &'a Key,
     ticket: Ticket,
-    cancel: &'a dyn Fn() -> bool,
+    cancel: &'a (dyn Fn() -> bool + Sync),
     stream: Option<BufReader<curl::Media<'a>>>,
     index: usize,
     skip: usize,
@@ -502,6 +628,26 @@ pub(crate) struct Mp3<'a> {
 }
 
 impl<'a> Mp3<'a> {
+    /// Вернуть очередной блок сжатых данных MP3 без копирования (пустой срез — EOF).
+    pub(crate) fn next_chunk(&mut self) -> io::Result<Arc<[u8]>> {
+        if self.pos < self.block.len() {
+            let chunk = if self.pos == 0 {
+                Arc::clone(&self.block)
+            } else {
+                Arc::from(&self.block[self.pos..])
+            };
+            self.pos = self.block.len();
+            return Ok(chunk);
+        }
+        if self.eof {
+            return Ok(Arc::from([]));
+        }
+        self.next()?;
+        let chunk = Arc::clone(&self.block);
+        self.pos = self.block.len();
+        Ok(chunk)
+    }
+
     fn next(&mut self) -> io::Result<()> {
         if (self.cancel)() {
             return Err(io::Error::other("отменено"));
@@ -595,6 +741,15 @@ impl Read for Mp3<'_> {
         self.consume(n);
         Ok(n)
     }
+}
+
+/// Порядок фоновой докачки сегментов текущего HLS-трека: сначала сегменты после
+/// стартового окна `vk-hls` (чтобы не конкурировать с ним на старте), затем
+/// проверяем само стартовое окно на случай пропусков.
+fn current_hls_order(start: usize, total: usize, skip_ahead: usize) -> Vec<usize> {
+    let start = start.min(total);
+    let after = start.saturating_add(skip_ahead).min(total);
+    (after..total).chain(start..after).collect()
 }
 
 fn skip_prefix(input: &mut impl Read, offset: usize) -> io::Result<()> {
@@ -805,5 +960,101 @@ mod tests {
             .read_to_end(&mut out)
             .unwrap();
         assert_eq!(out, b"abcdef");
+    }
+
+    #[test]
+    fn current_hls_order_starts_after_lookahead_and_sweeps_start_window() {
+        assert_eq!(current_hls_order(0, 7, 4), vec![4, 5, 6, 0, 1, 2, 3]);
+        assert_eq!(current_hls_order(3, 8, 4), vec![7, 3, 4, 5, 6]);
+        assert_eq!(current_hls_order(0, 2, 4), vec![0, 1]);
+        assert_eq!(current_hls_order(5, 5, 4), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn current_hls_downloads_remaining_segments_in_background_even_with_empty_queue() {
+        let cache = Cache::new();
+        let t = Track {
+            url: "https://cdn.invalid/song.m3u8".into(),
+            ..track("song")
+        };
+        let key = Key::from(&t);
+        let pl = Arc::new(
+            crate::hls::parse_hls(
+                &t.url,
+                b"#EXTM3U\n#EXTINF:5,\ns0.ts\n#EXTINF:5,\ns1.ts\n#EXTINF:5,\ns2.ts\n#EXTINF:5,\ns3.ts\n#EXTINF:5,\ns4.ts\n#EXTINF:5,\ns5.ts\n",
+            )
+            .unwrap(),
+        );
+        cache.activate(&t, 7);
+        cache.set_count(0);
+        assert!(cache.save_list(&key, Ticket::Playing(7), pl));
+        cache.set_hls_start(7, 1);
+        // Сегмент 1 уже скачал vk-hls для старта.
+        assert!(cache.save_audio(&key, Ticket::Playing(7), 1, 3, vec![10]));
+        // До ready() фоновая работа не планируется.
+        assert!(cache.state.lock().unwrap().current_hls_job().is_none());
+        cache.state.lock().unwrap().ready = true;
+        assert_eq!(
+            cache.state.lock().unwrap().current_hls_job(),
+            Some((key.clone(), 7, 1))
+        );
+
+        let order = current_hls_order(1, 6, 4);
+        let mut fetched = Vec::new();
+        cache.fill_current_hls_with(&key, 7, &order, |seg, _| {
+            fetched.push(seg);
+            Ok((3, vec![seg as u8]))
+        });
+        // Сегмент 1 уже был в кеше, сегмент 0 до start_seg не трогали;
+        // сначала скачался сегмент 5 (после окна 1..5), затем 2, 3, 4.
+        assert_eq!(fetched, vec![5, 2, 3, 4]);
+        assert!(cache.audio(&key, 0).is_none());
+        for seg in 1..6 {
+            assert!(cache.audio(&key, seg).is_some());
+        }
+        assert!(cache.state.lock().unwrap().current_hls_job().is_none());
+    }
+
+    #[test]
+    fn current_hls_background_fill_stops_on_generation_change_and_cache_limit() {
+        let cache = Cache::new();
+        let t = Track {
+            url: "https://cdn.invalid/long.m3u8".into(),
+            ..track("long")
+        };
+        let key = Key::from(&t);
+        let pl = Arc::new(
+            crate::hls::parse_hls(
+                &t.url,
+                b"#EXTM3U\n#EXTINF:5,\ns0.ts\n#EXTINF:5,\ns1.ts\n#EXTINF:5,\ns2.ts\n",
+            )
+            .unwrap(),
+        );
+        cache.activate(&t, 1);
+        assert!(cache.save_list(&key, Ticket::Playing(1), pl));
+        cache.state.lock().unwrap().ready = true;
+
+        // Прерывание при смене поколения (пауза/стоп/переключение трека).
+        let mut fetched = Vec::new();
+        cache.fill_current_hls_with(&key, 1, &[0, 1, 2], |seg, _| {
+            fetched.push(seg);
+            if seg == 0 {
+                cache.cancel(false);
+            }
+            Ok((3, vec![seg as u8]))
+        });
+        assert_eq!(fetched, vec![0]);
+        assert!(cache.audio(&key, 1).is_none());
+
+        // Остановка без повторов, когда кеш упирается в лимит LIMIT.
+        let generation = cache.state.lock().unwrap().generation;
+        cache.state.lock().unwrap().ready = true;
+        let mut attempts = 0;
+        cache.fill_current_hls_with(&key, generation, &[0, 1, 2], |_, _| {
+            attempts += 1;
+            Ok((3, vec![0u8; LIMIT + 1]))
+        });
+        assert_eq!(attempts, 1);
+        assert!(cache.state.lock().unwrap().current_hls_job().is_none());
     }
 }

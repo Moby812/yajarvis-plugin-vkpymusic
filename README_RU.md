@@ -1,6 +1,6 @@
 # VKpyMusic для YaJarvis
 
-**Версия 2.0.0** · [Список изменений](CHANGELOG.md) · [English](README_EN.md)
+**Версия 2.0.1** · [Список изменений](CHANGELOG.md) · [English](README_EN.md)
 
 [![Скачиваний плагина](https://img.shields.io/github/downloads/Moby812/yajarvis-plugin-vkpymusic/total.svg)](https://github.com/Moby812/yajarvis-plugin-vkpymusic/releases)
 

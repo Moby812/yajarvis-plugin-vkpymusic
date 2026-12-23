@@ -382,12 +382,16 @@ fn run_curl_inner(
 /// дочерний процесс этого запроса, без ожидания сетевого таймаута.
 pub(crate) struct Media<'a> {
     child: std::process::Child,
-    cancelled: &'a dyn Fn() -> bool,
+    cancelled: &'a (dyn Fn() -> bool + Sync),
     done: bool,
 }
 
 impl<'a> Media<'a> {
-    pub(crate) fn open(url: &str, offset: usize, cancelled: &'a dyn Fn() -> bool) -> std::io::Result<Self> {
+    pub(crate) fn open(
+        url: &str,
+        offset: usize,
+        cancelled: &'a (dyn Fn() -> bool + Sync),
+    ) -> std::io::Result<Self> {
         use std::io::Error;
         if cancelled() { return Err(Error::other("загрузка отменена")); }
         let b = bundle().map_err(Error::other)?;
@@ -453,7 +457,11 @@ impl Drop for Media<'_> {
     }
 }
 
-pub(crate) fn media_bytes(url: &str, limit: usize, cancelled: &dyn Fn() -> bool) -> Result<Vec<u8>, String> {
+pub(crate) fn media_bytes(
+    url: &str,
+    limit: usize,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<Vec<u8>, String> {
     use std::io::Read;
     let mut bytes = Vec::new();
     Media::open(url, 0, cancelled).and_then(|stream| stream.take(limit as u64 + 1).read_to_end(&mut bytes))
