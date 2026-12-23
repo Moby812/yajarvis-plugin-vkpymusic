@@ -2,6 +2,13 @@
 
 [Back to the guide](README_EN.md) · [Русский](CHANGELOG.md)
 
+## Version 2.0.1
+
+- Increased the HLS lookahead queue from 1 to 3 segments (~15 s ahead of playback) so transient network stalls and segment retries do not cause audio dropouts.
+- Increased the `aplay` pipe buffer in Duck mode from 8 KiB (~85 ms) to 32 KiB (~340 ms) and reduced PCM write chunks to 4 KiB (~43 ms) to keep the pipe steadily topped up.
+- Removed `-q` from `aplay` so `vk-aplay-stderr` actually receives and logs ALSA `underrun!!!` events (while filtering the benign startup banner and expected `Aborted by signal` on stop).
+- Added a best-effort priority boost (`nice -5`) for the `aplay` child process to reduce resampling jitter under load.
+
 ## Version 2.0.0
 
 - Upgraded to `jarvis-plugin-sdk` 0.11.2 and **API 2** (`serve_rpc`, minimum YaJarvis version **0.11.2**). Network and blocking operations now run on `spawn_blocking`, keeping pause, stop, volume and dialog events responsive during playlist and library fetches.

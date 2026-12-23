@@ -19,6 +19,19 @@ use crate::preload::{Cache, Key, Ticket};
 
 /// Частота вывода (48 кГц, как у ядра OUT_RATE).
 pub(crate) const OUT_RATE: usize = 48000;
+/// Сколько готовых HLS-сегментов держать в очереди перед `vk-play` (плюс ещё один
+/// сегмент в процессе загрузки/отправки — суммарно ~15 секунд запаса впереди).
+const HLS_PREFETCH_QUEUE: usize = 2;
+/// Размер pipe к `aplay` в режиме `TalkMode::Duck` (32 КиБ ≈ 340 мс при 48 кГц моно):
+/// хватает для плавного приглушения и защищает от кратковременных заминок на границе сегментов.
+#[cfg(target_os = "linux")]
+const DUCK_PIPE_SZ: libc::c_int = 32 * 1024;
+/// Размер порции записи в `aplay` (~43 мс при 48 кГц моно): канал пополняется чаще
+/// и не успевает опустошиться перед следующей записью.
+const WRITE_CHUNK_BYTES: usize = 4096;
+/// Небольшое повышение приоритета `aplay` (best-effort) для снижения джиттера ресемплинга.
+#[cfg(unix)]
+const APLAY_NICE: libc::c_int = -5;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum TalkMode {
@@ -1027,8 +1040,9 @@ impl Player {
     }
 }
 
-/// Канал без очереди: загрузчик готовит ровно один сегмент, пока предыдущий
-/// передаётся в aplay. При выходе потребителя отменяем запрос и разблокируем send.
+/// Ограниченная очередь HLS-сегментов: загрузчик держит впереди до
+/// `HLS_PREFETCH_QUEUE + 1` сегментов (~15 с аудио), пока текущий передаётся
+/// в aplay. При выходе потребителя отменяем запрос и разблокируем send.
 fn pipe_segments<T: Send>(
     segments: std::ops::Range<usize>,
     load: impl Fn(usize, &AtomicBool) -> Result<Option<T>, String> + Send,
@@ -1036,7 +1050,7 @@ fn pipe_segments<T: Send>(
 ) -> Result<(), String> {
     let stopped = AtomicBool::new(false);
     std::thread::scope(|scope| {
-        let (tx, rx) = std::sync::mpsc::sync_channel(0);
+        let (tx, rx) = std::sync::mpsc::sync_channel(HLS_PREFETCH_QUEUE);
         let stop = &stopped;
         std::thread::Builder::new().name("vk-hls".into()).stack_size(512 * 1024)
             .spawn_scoped(scope, move || {
@@ -1093,13 +1107,14 @@ impl<'a> AplaySink<'a> {
         player: &Player, gate: &mut AplayControl, start: AplayStart,
     ) -> Result<(Child, ChildStdin), String> {
         let (mut child, stdin) = start()?;
-        // 64 КиБ уже записанного PCM задерживают приглушение почти на 0,7 с.
-        // Если ядро Linux не меняет размер канала, сохраняем штатный буфер.
+        // 64 КиБ уже записанного PCM задерживают приглушение почти на 0,7 с, а 8 КиБ (~85 мс)
+        // слишком малы при коротком аппаратном буфере dmix. 32 КиБ (~340 мс) сохраняют быстрый
+        // отклик приглушения и защищают от провалов. Если Linux не меняет размер, оставляем штатный.
         #[cfg(target_os = "linux")]
         if player.talk_mode() == TalkMode::Duck {
             use std::os::fd::AsRawFd;
             // SAFETY: stdin владеет дескриптором до завершения вызова.
-            unsafe { libc::fcntl(stdin.as_raw_fd(), libc::F_SETPIPE_SZ, 8192); }
+            unsafe { libc::fcntl(stdin.as_raw_fd(), libc::F_SETPIPE_SZ, DUCK_PIPE_SZ); }
         }
         let pid = child.id();
         let stopping = Arc::new(AtomicBool::new(false));
@@ -1290,7 +1305,7 @@ fn resample_linear(acc: &[i16], i: u64, sample_rate: usize) -> i16 {
 
 /// Ресемплировать моно PCM s16 до OUT_RATE (линейная интерполяция) и записать в aplay через `sink`.
 /// `start_secs` — с какой позиции начать (перемотка). `cancel` — проверка
-/// отмены (поколение), вызывается раз на буфер (~85 мс), а не на каждый сэмпл.
+/// отмены (поколение), вызывается раз на буфер (~43 мс), а не на каждый сэмпл.
 fn write_pcm(
     sink: &mut AplaySink,
     acc: &[i16],
@@ -1308,7 +1323,7 @@ fn write_pcm(
     let out_total = acc.len() as u64 * OUT_RATE as u64 / sample_rate as u64;
     let start_out = (start_secs.max(0.0) * OUT_RATE as f64) as u64;
     let mut i = start_out;
-    let mut out_buf = Vec::with_capacity(8192);
+    let mut out_buf = Vec::with_capacity(WRITE_CHUNK_BYTES);
     let mut target = sink.player.target_gain();
     while i < out_total {
         let s = resample_linear(acc, i, sample_rate);
@@ -1317,7 +1332,7 @@ fn write_pcm(
         };
         out_buf.extend_from_slice(&s.to_le_bytes());
         i += 1;
-        if out_buf.len() >= 8192 {
+        if out_buf.len() >= WRITE_CHUNK_BYTES {
             if cancel() {
                 return Ok(());
             }
@@ -1407,6 +1422,23 @@ fn aplay_path() -> &'static str {
     "aplay"
 }
 
+fn aplay_args() -> [String; 10] {
+    // Без `-q`: в alsa-utils `quiet_mode` подавляет `underrun!!!` в stderr,
+    // делая диагностику провалов слепой. Штатный баннер фильтруем в `log_aplay_stderr`.
+    [
+        "-D".into(),
+        "default".into(),
+        "-t".into(),
+        "raw".into(),
+        "-f".into(),
+        "S16_LE".into(),
+        "-r".into(),
+        OUT_RATE.to_string(),
+        "-c".into(),
+        "1".into(),
+    ]
+}
+
 fn spawn_aplay() -> Result<(Child, ChildStdin), String> {
     let exe = aplay_path();
     let mut cmd = Command::new(exe);
@@ -1414,19 +1446,7 @@ fn spawn_aplay() -> Result<(Child, ChildStdin), String> {
         // Ядро запускает Rust-плагин с env_clear(); без PATH поиск "aplay" всегда падает.
         cmd.env("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
     }
-    cmd.args([
-        "-q",
-        "-D",
-        "default",
-        "-t",
-        "raw",
-        "-f",
-        "S16_LE",
-        "-r",
-        &OUT_RATE.to_string(),
-        "-c",
-        "1",
-    ])
+    cmd.args(aplay_args())
     .stdin(Stdio::piped())
     .stdout(Stdio::null())
     .stderr(Stdio::piped());
@@ -1441,6 +1461,7 @@ fn spawn_aplay() -> Result<(Child, ChildStdin), String> {
             if libc::getppid() != parent_pid {
                 libc::_exit(1);
             }
+            let _ = libc::setpriority(libc::PRIO_PROCESS, 0, APLAY_NICE);
             Ok(())
         });
     }
@@ -1489,7 +1510,7 @@ fn log_aplay_stderr(pid: u32, mut stderr: ChildStderr, stopping: &AtomicBool) {
         let msg = msg.trim();
         if !underruns.report(msg, Instant::now()) { return; }
         if msg.starts_with("underrun!!!") { underruns.summary(pid); }
-        if !msg.is_empty() && (truncated || !expected_stop_eintr(msg, stopping)) {
+        if !msg.is_empty() && (truncated || !ignore_aplay_stderr(msg, stopping)) {
             let suffix = if truncated { "…" } else { "" };
             eprintln!("vkpymusic: aplay pid={pid} stderr: {msg}{suffix}");
         }
@@ -1519,6 +1540,16 @@ fn log_aplay_stderr(pid: u32, mut stderr: ChildStderr, stopping: &AtomicBool) {
     }
     emit(&line, truncated);
     underruns.summary(pid);
+}
+
+fn ignore_aplay_stderr(line: &str, stopping: &AtomicBool) -> bool {
+    if line.starts_with("Playing raw data 'stdin'") {
+        return true;
+    }
+    if stopping.load(Ordering::SeqCst) && line.starts_with("Aborted by signal ") {
+        return true;
+    }
+    expected_stop_eintr(line, stopping)
 }
 
 fn expected_stop_eintr(line: &str, stopping: &AtomicBool) -> bool {
@@ -1699,23 +1730,48 @@ mod tests {
     }
 
     #[test]
-    fn hls_prepares_one_segment_while_playing_and_preserves_order() {
+    fn hls_prefetches_bounded_queue_while_playing_and_preserves_order() {
         let (sent, prepared) = std::sync::mpsc::channel();
         let mut played = Vec::new();
-        pipe_segments(3..7, |seg, _| {
+        pipe_segments(3..9, |seg, _| {
             sent.send(seg).unwrap();
             Ok(Some(seg))
         }, |seg, pcm| {
             assert_eq!(seg, pcm?);
             played.push(seg);
             if seg == 3 {
-                assert_eq!(prepared.recv_timeout(Duration::from_secs(2)).unwrap(), 3);
-                assert_eq!(prepared.recv_timeout(Duration::from_secs(2)).unwrap(), 4);
+                // Текущий сегмент + HLS_PREFETCH_QUEUE в канале + 1 в процессе отправки.
+                for expected in 3..=(3 + HLS_PREFETCH_QUEUE + 1) {
+                    assert_eq!(prepared.recv_timeout(Duration::from_secs(2)).unwrap(), expected);
+                }
                 assert!(prepared.try_recv().is_err());
             }
             Ok(())
         }).unwrap();
-        assert_eq!(played, [3, 4, 5, 6]);
+        assert_eq!(played, [3, 4, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn aplay_starts_without_quiet_and_filters_only_benign_stderr() {
+        let args = aplay_args();
+        assert!(!args.iter().any(|a| a == "-q" || a == "--quiet"));
+
+        let stopping = AtomicBool::new(false);
+        assert!(ignore_aplay_stderr(
+            "Playing raw data 'stdin' : Signed 16 bit Little Endian, Rate 48000 Hz, Mono",
+            &stopping
+        ));
+        assert!(!ignore_aplay_stderr("underrun!!! (at least 210.500 ms long)", &stopping));
+        assert!(!ignore_aplay_stderr("Aborted by signal Terminated...", &stopping));
+        assert!(!ignore_aplay_stderr("aplay: pcm_write:2065: write error: Input/output error", &stopping));
+
+        stopping.store(true, Ordering::SeqCst);
+        assert!(ignore_aplay_stderr("Aborted by signal Terminated...", &stopping));
+        assert!(ignore_aplay_stderr(
+            "aplay: pcm_write:2065: write error: Interrupted system call",
+            &stopping
+        ));
+        assert!(!ignore_aplay_stderr("underrun!!! (at least 210.500 ms long)", &stopping));
     }
 
     #[test]

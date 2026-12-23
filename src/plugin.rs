@@ -2111,7 +2111,7 @@ mod tests {
     #[test]
     fn manifest_declares_api_2_min_core_and_panel_actions() {
         let manifest: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
-        assert_eq!(manifest["version"], "2.0.0");
+        assert_eq!(manifest["version"], "2.0.1");
         assert_eq!(manifest["api"], 2);
         assert_eq!(manifest["min_core"], "0.11.2");
         let actions = manifest["actions"].as_array().unwrap();
