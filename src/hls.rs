@@ -61,7 +61,11 @@ pub fn parse_hls(playlist_url: &str, playlist: &[u8]) -> Result<HlsPlaylist, Str
 }
 
 impl HlsPlaylist {
-    pub(crate) fn prepare(url: &str, data: &[u8], cancel: &dyn Fn() -> bool) -> Result<Self, String> {
+    pub(crate) fn prepare(
+        url: &str,
+        data: &[u8],
+        cancel: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Self, String> {
         let fetch = |url: &str| crate::curl::media_bytes(url, 512 * 1024, cancel);
         Ok(Self { inner: parse_playlist(url, data, 0, &fetch)? })
     }
@@ -72,7 +76,11 @@ impl HlsPlaylist {
             + self.inner.starts.capacity() * std::mem::size_of::<f64>()
     }
 
-    pub(crate) fn prepare_segment(&self, i: usize, cancel: &dyn Fn() -> bool) -> Result<(u8, Vec<u8>), String> {
+    pub(crate) fn prepare_segment(
+        &self,
+        i: usize,
+        cancel: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(u8, Vec<u8>), String> {
         let seg = &self.inner.segments[i];
         let raw = crate::curl::media_bytes(&seg.url, 2 * 1024 * 1024, cancel)?;
         demux_ts(&seg.unpack(raw)?)
@@ -94,7 +102,7 @@ impl HlsPlaylist {
     // Успешный HTTP-ответ может содержать обрезанный TS или страницу ошибки.
     // Повторяем весь шаг до появления декодированного аудио.
     pub(crate) fn load_audio<T>(
-        &self, i: usize, cancelled: &impl Fn() -> bool,
+        &self, i: usize, cancelled: &(impl Fn() -> bool + Sync),
         decode: impl Fn(u8, Vec<u8>) -> Result<T, String>,
     ) -> Result<Option<T>, String> {
         if i >= self.segment_count() { return Err("HLS: сегмент вне плейлиста".into()); }
