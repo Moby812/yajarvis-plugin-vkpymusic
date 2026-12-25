@@ -1,6 +1,6 @@
 # VKpyMusic for YaJarvis
 
-**Version 2.1.0** · [Changelog](CHANGELOG_EN.md) · [Русский](README_RU.md)
+**Version 2.2.0** · [Changelog](CHANGELOG_EN.md) · [Русский](README_RU.md)
 
 [![Downloads across all releases](https://img.shields.io/github/downloads/Moby812/yajarvis-plugin-vkpymusic/total.svg)](https://github.com/Moby812/yajarvis-plugin-vkpymusic/releases)
 
@@ -16,10 +16,13 @@ You need an **ARM64** speaker with YaJarvis **0.11.2 or newer** (**0.11.3+** for
 
 ## VK sign-in
 
-- **Login and password.** Fill in `login` and `password`, save settings, and click **«Войти в VK»** on the plugin card. If VK requires a 2FA code (call, SMS, or authenticator app), the panel prompts for the code interactively. As a fallback, you can fill `otp_code` or submit the code by voice.
-- **Existing token.** Leave login and password blank and paste a token with access to `audio.*` into `token`. Use this option if VK requires a captcha on a computer.
+Sign-in is handled interactively through the plugin card action buttons (passwords are never stored on disk; only the token is saved in `data/vk_token.txt` with `0600` permissions):
 
-Click **«Проверить токен»** on the plugin card or say “Проверь ВК токен” to check the token. Switching accounts stops playback and clears the queue, history and cache. If you are upgrading from a version before 1.4.3 and plan to switch accounts, first start the updated plugin with your previous login.
+- **«Войти в VK»** — prompts step-by-step for your login and password, and asks for a 2FA code (call, SMS, or authenticator app) only if VK requests it. If you are already signed in, it verifies and displays your profile name.
+- **«Токен VK»** — when no token is saved (or the current one has expired), prompts to paste a ready token with `audio.*` access, verifies it, and saves it (useful if VK requires solving a captcha on a computer). When a token is already saved, it checks and displays the profile.
+- **«Выйти из VK»** — asks for confirmation, then deletes the saved token, stops playback, and clears the queue, history, and cache.
+
+Upgrading from `<= 2.1.0` migrates your existing token automatically without forcing re-login. You can also say “Проверь ВК токен” to verify the token by voice.
 
 <details>
 <summary>How to obtain a token on a computer</summary>
@@ -43,7 +46,7 @@ if receiver.auth():
 | --- | --- |
 | “Включи Кино Кукушка” | Play a specific song and replace the queue |
 | “Включи группу Кино” or “Включи джаз” | Queue up to 44 tracks by artist or genre |
-| “Включи мой микс” or “Микс” | Start personalized VK recommendations |
+| “Включи мой микс”, “Микс” or “Мою волну” | Start personalized VK recommendations |
 | “Включи понравившиеся” | Play My Music in order. Add “вперемешку” to shuffle |
 | “Включи повтор”, “Выключи повтор” | Repeat the current song or turn repeat off |
 | “Назад” or “Дальше” | Go to the previous or next track |
@@ -69,6 +72,7 @@ Choose repeat one or repeat all in the panel. Repeat all loops the current song 
 | `preload_tracks` | 1 | Number of upcoming tracks to preload, from 0 to 20 |
 | `mix_queue` | 20 | My Mix selection and queue size, from 1 to 50 |
 | `autoplay` | Мой микс | What to play without a query. Choose My Mix, liked tracks or resume queue. An empty queue falls back to My Mix |
+| `normalize` | Выкл | Inter-track EBU R128 loudness normalization: Off («Выкл»), Standard («Стандарт (−14 LUFS)»), or Louder («Погромче (−11 LUFS)») |
 | `talk_mode` | Пауза | Choose «Пауза» to pause, «Приглушение» to lower the volume gradually or «Без изменений» to leave playback unchanged |
 
 **When you wake YaJarvis 0.11.2+**, the core sends VK the same pause command as the player button before the conversation starts. The plugin honors that command in every mode. Ducking works while the core allows playback to continue.
@@ -104,8 +108,8 @@ The script fetches the `curl-impersonate` bundle through `scripts/fetch_curl.sh`
 <details>
 <summary>Plugin internals and catalog publishing</summary>
 
-- The plugin runs as a standalone Rust process using API 2 (concurrent RPC with non-blocking request handling). YaJarvis routes `play_music` to the VK source via the `music` RPC. Card actions `vk-login` and `vk-check` use `panel.action`, while `vk_search`, `vk_login`, `vk_submit_code` and `vk_check_token` tools serve the voice assistant.
-- The player supports direct MP3 and HLS. For HLS, it parses M3U8 playlists, decrypts AES-128-CBC segments when needed and extracts MP3 or AAC from MPEG-TS. The plugin uses `minimp3` and `symphonia` with linear-interpolation resampling to output 48 kHz mono audio via `aplay`.
+- The plugin runs as a standalone Rust process using API 2 (concurrent RPC with non-blocking request handling). YaJarvis routes `play_music` to the VK source via the `music` RPC. Card actions `vk-login`, `vk-token` and `vk-logout` use `panel.action`, while `vk_search`, `vk_login`, `vk_submit_code` and `vk_check_token` tools serve the voice assistant.
+- The player supports direct MP3 and HLS. For HLS, it parses M3U8 playlists, decrypts AES-128-CBC segments when needed and extracts MP3 or AAC from MPEG-TS. The plugin uses `minimp3` and `symphonia` with linear-interpolation resampling (plus optional EBU R128 loudness normalization with a 5 ms lookahead peak limiter and `data/vk_loudness.json` cache) to output 48 kHz stereo audio via `music.pcm` / `aplay`.
 - Preloading uses whole HLS segments or 64 KiB MP3 blocks, so a preview can slightly exceed 30 seconds. Downloads resume at the next segment or byte. If the server ignores HTTP Range, the player skips the cached prefix in the full response.
 - The archive includes `curl-impersonate` and a `cacert.pem` root CA bundle. TLS certificate verification is enabled via `--cacert`, and URLs and POST bodies (including passwords, tokens and signed CDN links) are passed via stdin (`--config -`) rather than process arguments.
 - Pushing a `v*` tag triggers the [GitHub Actions workflow](.github/workflows/release.yml) to build and publish the archive. The catalog requires a public repository with the `yajarvis-plugin` and `yajarvis-media` topics and a regular release with the `jarvis-plugin-arm64.zip` asset.

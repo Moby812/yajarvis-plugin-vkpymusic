@@ -2,6 +2,7 @@ pub mod auth;
 pub mod bridge;
 pub mod curl;
 pub mod hls;
+pub mod loudness;
 pub mod mix;
 mod pcm_diag;
 mod preload;

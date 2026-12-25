@@ -15,6 +15,8 @@ const V: &str = "5.131";
 
 /// Имя файла, куда сохраняется полученный токен (в рабочей папке плагина).
 const TOKEN_FILE: &str = "vk_token.txt";
+/// Маркер явного выхода: запрещает повторно подхватывать старые поля из `settings`.
+const LOGGED_OUT_FILE: &str = "vk_logged_out";
 
 fn query(params: &[(&str, String)]) -> String {
     params
@@ -127,7 +129,7 @@ fn finish_auth(params: &[(&str, String)]) -> Result<String, AuthErr> {
 
     if error == "invalid_client" {
         return Err(AuthErr::Message(
-            "Неверный логин или пароль VK. Проверьте настройки авторизации.".into(),
+            "Неверный логин или пароль VK. Попробуйте войти заново.".into(),
         ));
     }
 
@@ -216,7 +218,7 @@ fn finish_auth(params: &[(&str, String)]) -> Result<String, AuthErr> {
 
     if error == "need_captcha" {
         return Err(AuthErr::Message(
-            "VK запросил captcha, которую на колонке решить нельзя. Вставьте готовый токен из vkpymusic (TokenReceiver).".into()
+            "VK запросил captcha, которую на колонке решить нельзя. Нажмите «Токен VK» и вставьте готовый токен из vkpymusic (TokenReceiver).".into()
         ));
     }
 
@@ -276,7 +278,11 @@ pub(crate) fn save_token(dir: &Path, login: &str, token: &str) {
         drop(file);
         std::fs::rename(tmp, dir.join(TOKEN_FILE))
     };
-    if save().is_err() { eprintln!("vkpymusic: не удалось сохранить авторизацию VK"); }
+    if save().is_err() {
+        eprintln!("vkpymusic: не удалось сохранить авторизацию VK");
+    } else {
+        clear_logged_out(dir);
+    }
 }
 
 pub(crate) fn forget_token(dir: &Path) {
@@ -287,20 +293,55 @@ pub(crate) fn forget_token(dir: &Path) {
     }
 }
 
-pub(crate) fn load_token(dir: &Path, login: &str) -> Option<String> {
+pub(crate) fn mark_logged_out(dir: &Path) {
+    if dir.as_os_str().is_empty() {
+        return;
+    }
+    let write = || -> std::io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).truncate(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let _ = options.open(dir.join(LOGGED_OUT_FILE))?;
+        Ok(())
+    };
+    if write().is_err() {
+        eprintln!("vkpymusic: не удалось сохранить отметку выхода VK");
+    }
+}
+
+pub(crate) fn clear_logged_out(dir: &Path) {
+    if dir.as_os_str().is_empty() {
+        return;
+    }
+    if let Err(e) = std::fs::remove_file(dir.join(LOGGED_OUT_FILE))
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!("vkpymusic: не удалось удалить отметку выхода VK");
+    }
+}
+
+pub(crate) fn is_logged_out(dir: &Path) -> bool {
+    !dir.as_os_str().is_empty() && dir.join(LOGGED_OUT_FILE).exists()
+}
+
+/// Прочитать сохранённый токен из `vk_token.txt` (поддерживает и формат JSON, и старый текстовый).
+pub(crate) fn load_any_token(dir: &Path) -> Option<String> {
     let raw = std::fs::read_to_string(dir.join(TOKEN_FILE)).ok()?;
     let raw = raw.trim();
-    if raw.is_empty() { return None; }
+    if raw.is_empty() {
+        return None;
+    }
     if raw.starts_with('{') {
         let saved: Value = serde_json::from_str(raw).ok()?;
-        if saved["login"].as_str()? != login {
-            forget_token(dir);
-            return None;
-        }
-        return Some(saved["token"].as_str()?.to_owned());
+        let tok = saved["token"].as_str()?.trim();
+        return (!tok.is_empty()).then(|| tok.to_owned());
     }
-    // До 1.4.3 файл содержал только токен. Привязываем его при первом запуске.
-    save_token(dir, login, raw);
+    save_token(dir, "", raw);
     Some(raw.to_owned())
 }
 

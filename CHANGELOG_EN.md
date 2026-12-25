@@ -2,6 +2,17 @@
 
 [Back to the guide](README_EN.md) · [Русский](CHANGELOG.md)
 
+## Version 2.2.0
+
+- Added **inter-track loudness normalization (EBU R128 / ITU-R BS.1770-4)** in pure Rust with no extra dependencies — `normalize` setting under “Queue and playback” with three modes: **Off** (`Выкл`, default), **Standard (−14 LUFS)** (matching YouTube Music / Spotify), and **Louder (−11 LUFS)**.
+  - Uses a hybrid pipeline: persistent LRU cache in `data/vk_loudness.json` (up to 1,000 tracks), background pre-analysis of preloaded queue tracks (`preload_tracks`), zero-latency initial estimate from the first HLS segment / MP3 buffer, smooth cumulative gated LUFS refinement (no pumping), and a stereo-linked 5 ms lookahead peak limiter (C¹ S-curve attack, zero overshoot, minimal harmonic distortion).
+  - Runs before `music.pcm`, so it works for local `aplay`, multiroom, stereo pair, Room EQ, and Bluetooth A2DP alike. Completely bypassed with zero CPU overhead when set to Off.
+- Added interception of **“Моя волна” / “Мою волну”** (“My Wave”) voice requests into **My Mix** (useful on YaJarvis 0.11.5+ when Yandex Music is not installed or VK is explicitly selected). Plain “волна”, “новая волна”, and “моя волна кино” continue to use regular search.
+- Streamlined the plugin card: removed `login`, `password`, `token`, and `otp_code` from the settings form and moved sign-in into three interactive card actions:
+  - **«Войти в VK»** — step-by-step login and password prompt (2FA/OTP is only requested if VK asks for it); when already signed in, immediately checks and shows the profile status. Passwords are no longer stored on disk.
+  - **«Токен VK»** — prompts to paste and verify a ready token when missing or expired; verifies and shows the profile when already saved.
+  - **«Выйти из VK»** — asks for confirmation, then deletes the saved token, stops playback, clears the queue/cache, and prevents legacy settings from resurrecting the session after reboot. Upgrading from `<= 2.1.0` seamlessly migrates the existing token without forcing re-login.
+
 ## Version 2.1.0
 
 - Switched output to **48 kHz stereo S16_LE** (`aplay -c 2`) and added reverse-RPC audio routing via **`music.pcm`** (`permissions: ["music.pcm"]`, YaJarvis **0.11.3+**): VK music now supports **multiroom, stereo pair, Room EQ / custom equalizer, and Bluetooth A2DP** output. On YaJarvis 0.11.2, the plugin gracefully falls back to direct local `aplay` playback.

@@ -7,6 +7,7 @@
 
 use crate::auth::{self, AuthErr, Creds};
 use crate::bridge::HostBridge;
+use crate::loudness::NormMode;
 use crate::mix;
 use crate::player::{Now, Player, RECENT_MAX, Repeat, TalkMode};
 use crate::talk::DialogPause;
@@ -18,7 +19,9 @@ use std::time::{Duration, Instant};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-const NO_TOKEN: &str = "Не получен VK токен для аудио. Укажите логин и пароль в настройках и нажмите «Войти в VK» (или вставьте готовый токен).";
+const NO_TOKEN: &str = "Вход в VK не выполнен. Откройте карточку плагина в веб-панели и нажмите «Войти в VK» или «Токен VK».";
+
+const LOGIN_DRAFT_TTL: Duration = Duration::from_secs(300);
 
 const LIKED_SECTION: &str = "liked";
 const MIX_SECTION: &str = "vk-mix";
@@ -189,6 +192,10 @@ fn talk_mode_from(settings: &Map<String, Value>) -> TalkMode {
     }
 }
 
+fn norm_mode_from(settings: &Map<String, Value>) -> NormMode {
+    NormMode::from_setting(settings.get("normalize").and_then(Value::as_str))
+}
+
 fn autoplay_from(settings: &Map<String, Value>) -> String {
     settings.get("autoplay").and_then(Value::as_str).unwrap_or("Мой микс").to_owned()
 }
@@ -203,12 +210,66 @@ fn autoplay_request(mode: &str, player: &Player) -> (&'static str, Value) {
     }
 }
 
+/// Временный черновик логина/пароля в ОЗУ во время пошагового входа в карточке.
+/// На диск не сохраняется, сбрасывается сразу после входа, ошибки, выхода или по таймауту.
+#[derive(Default)]
+struct PendingLogin {
+    login: String,
+    password: String,
+    updated_at: Option<Instant>,
+}
+
+impl PendingLogin {
+    fn expired(&self) -> bool {
+        self.updated_at.is_some_and(|at| at.elapsed() > LOGIN_DRAFT_TTL)
+    }
+
+    fn set_login(&mut self, login: String) {
+        self.login = login;
+        self.password.clear();
+        self.updated_at = Some(Instant::now());
+    }
+
+    fn take_for_password(&mut self, password: String) -> Option<Creds> {
+        if self.expired() || self.login.is_empty() {
+            self.clear();
+            return None;
+        }
+        self.password = password;
+        self.updated_at = Some(Instant::now());
+        Some(Creds {
+            login: self.login.clone(),
+            password: self.password.clone(),
+            otp_code: String::new(),
+        })
+    }
+
+    fn creds(&mut self) -> Option<Creds> {
+        if self.expired() || self.login.is_empty() || self.password.is_empty() {
+            self.clear();
+            return None;
+        }
+        self.updated_at = Some(Instant::now());
+        Some(Creds {
+            login: self.login.clone(),
+            password: self.password.clone(),
+            otp_code: String::new(),
+        })
+    }
+
+    fn clear(&mut self) {
+        self.login.clear();
+        self.password.clear();
+        self.updated_at = None;
+    }
+}
+
 pub struct VkPlugin {
     player: Arc<Player>,
     data_dir: PathBuf,
     token: Arc<Mutex<String>>,
     creds: Arc<Mutex<Creds>>,
-    configured_token: Mutex<Option<String>>,
+    pending_login: Arc<Mutex<PendingLogin>>,
     autoplay: Mutex<String>,
     dialog_pause: Arc<Mutex<DialogPause>>,
     library: Arc<Mutex<LibraryCache>>,
@@ -236,23 +297,31 @@ impl VkPlugin {
         data_dir: PathBuf,
         bridge: Option<HostBridge>,
     ) -> VkPlugin {
-        let configured_token = vk::token_from(settings);
-        let creds = Creds::from_settings(settings);
-        let token = if let Some(t) = &configured_token {
-            auth::forget_token(&data_dir);
-            t.clone()
+        let logged_out = auth::is_logged_out(&data_dir);
+        let (token, creds) = if let Some(saved) = auth::load_any_token(&data_dir) {
+            (saved, Creds::default())
+        } else if !logged_out {
+            if let Some(legacy_tok) = vk::token_from(settings) {
+                // Бесшовная миграция готового токена из настроек прошлых версий (<= 2.1.0).
+                auth::save_token(&data_dir, "", &legacy_tok);
+                (legacy_tok, Creds::default())
+            } else {
+                (String::new(), Creds::from_settings(settings))
+            }
         } else {
-            auth::load_token(&data_dir, &creds.login).unwrap_or_default()
+            (String::new(), Creds::default())
         };
         let player = Player::with_bridge(bridge);
+        player.set_loudness_dir(&data_dir);
         player.set_preload(preload_from(settings));
         player.set_talk_mode(talk_mode_from(settings));
+        player.set_norm_mode(norm_mode_from(settings));
         VkPlugin {
             player,
             data_dir,
             token: Arc::new(Mutex::new(token)),
-            configured_token: Mutex::new(configured_token),
             creds: Arc::new(Mutex::new(creds)),
+            pending_login: Arc::new(Mutex::new(PendingLogin::default())),
             library: Arc::new(Mutex::new(LibraryCache::default())),
             dialog_pause: Arc::new(Mutex::new(DialogPause::default())),
             autoplay: Mutex::new(autoplay_from(settings)),
@@ -261,21 +330,10 @@ impl VkPlugin {
     }
 
     fn settings_changed(&self, settings: &Map<String, Value>) {
-        let next = Creds::from_settings(settings);
-        let explicit = vk::token_from(settings);
-        let mut creds = self.creds.lock().unwrap();
-        let mut configured = self.configured_token.lock().unwrap();
-        if *configured != explicit || creds.login != next.login || creds.password != next.password {
-            self.player.reset_account();
-            *self.library.lock().unwrap() = LibraryCache::default();
-            *self.dialog_pause.lock().unwrap() = DialogPause::default();
-            self.player.set_dialog_active(false);
-            auth::forget_token(&self.data_dir);
-            *self.token.lock().unwrap() = explicit.clone().unwrap_or_default();
-            *configured = explicit;
-        }
-        *creds = next;
+        // Авторизация управляется кнопками карточки (vk-login / vk-token / vk-logout),
+        // поэтому сохранение настроек плеера не сбрасывает вход и не трогает сеанс.
         self.player.set_talk_mode(talk_mode_from(settings));
+        self.player.set_norm_mode(norm_mode_from(settings));
         *self.autoplay.lock().unwrap() = autoplay_from(settings);
         self.player.set_preload(preload_from(settings));
         self.mix_queue.store(mix_queue_from(settings), Ordering::SeqCst);
@@ -305,11 +363,11 @@ fn tools() -> Vec<Value> {
         json!({
             "type": "function",
             "name": "vk_search",
-            "description": "Ищет музыку в ВКонтакте по названию песни или исполнителю и возвращает короткий список найденных треков (без воспроизведения). Не используй для «моего микса»: «микс» без названия жанра или исполнителя — это персональная подборка, её включает play_music с запросом «мой микс».",
+            "description": "Ищет музыку в ВКонтакте по названию песни или исполнителю и возвращает короткий список найденных треков (без воспроизведения). Не используй для «моего микса» или «моей волны»: это персональная подборка, её включает play_music с запросом «мой микс».",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "Название песни или исполнитель. Не передавай сюда «микс»/«мой микс»."}
+                    "query": {"type": "string", "description": "Название песни или исполнитель. Не передавай сюда «микс»/«мой микс»/«мою волну»."}
                 },
                 "required": ["query"]
             }
@@ -317,7 +375,7 @@ fn tools() -> Vec<Value> {
         json!({
             "type": "function",
             "name": "vk_login",
-            "description": "Входит во ВКонтакте по логину и паролю из настроек, получает токен и сохраняет его. Вызывай, если токен ещё не получен.",
+            "description": "Проверяет наличие входа ВКонтакте или подсказывает, как войти через карточку плагина в веб-панели.",
             "parameters": {
                 "type": "object",
                 "properties": {}
@@ -393,6 +451,22 @@ fn panel_reply(message: &str, prompt: Option<Value>) -> Value {
     out
 }
 
+fn login_prompt() -> Value {
+    json!({
+        "step": "login",
+        "label": "Логин VK (телефон или email)",
+        "type": "text",
+    })
+}
+
+fn password_prompt() -> Value {
+    json!({
+        "step": "password",
+        "label": "Пароль VK",
+        "type": "password",
+    })
+}
+
 fn code_prompt() -> Value {
     json!({
         "step": "code",
@@ -401,17 +475,69 @@ fn code_prompt() -> Value {
     })
 }
 
-fn handle_panel_action(
-    params: &Value,
-    token: &Arc<Mutex<String>>,
-    creds: &Arc<Mutex<Creds>>,
-    data_dir: &Path,
-) -> Value {
+fn token_prompt() -> Value {
+    json!({
+        "step": "token",
+        "label": "Готовый VK токен для аудио",
+        "type": "password",
+    })
+}
+
+fn logout_confirm_prompt() -> Value {
+    json!({
+        "step": "confirm",
+        "label": "Подтвердите выход из VK",
+        "type": "select",
+        "options": [
+            {"value": "confirm", "label": "Выйти из VK"},
+            {"value": "cancel", "label": "Отмена"},
+        ],
+    })
+}
+
+struct PanelCtx<'a> {
+    player: &'a Arc<Player>,
+    token: &'a Arc<Mutex<String>>,
+    creds: &'a Arc<Mutex<Creds>>,
+    pending: &'a Arc<Mutex<PendingLogin>>,
+    library: &'a Arc<Mutex<LibraryCache>>,
+    dialog_pause: &'a Arc<Mutex<DialogPause>>,
+    data_dir: &'a Path,
+}
+
+impl PanelCtx<'_> {
+    fn reset_session(&self) {
+        self.player.reset_account();
+        *self.library.lock().unwrap() = LibraryCache::default();
+        *self.dialog_pause.lock().unwrap() = DialogPause::default();
+        self.player.set_dialog_active(false);
+    }
+
+    fn apply_token(&self, login: &str, new_token: String) {
+        let prev = current_token(self.token);
+        if !prev.is_empty() && prev != new_token {
+            self.reset_session();
+        }
+        *self.token.lock().unwrap() = new_token.clone();
+        *self.creds.lock().unwrap() = Creds::default();
+        self.pending.lock().unwrap().clear();
+        auth::save_token(self.data_dir, login, &new_token);
+    }
+
+    fn logout(&self) {
+        self.reset_session();
+        self.token.lock().unwrap().clear();
+        *self.creds.lock().unwrap() = Creds::default();
+        self.pending.lock().unwrap().clear();
+        auth::forget_token(self.data_dir);
+        auth::mark_logged_out(self.data_dir);
+    }
+}
+
+fn handle_panel_action(params: &Value, ctx: &PanelCtx<'_>) -> Value {
     handle_panel_action_with(
         params,
-        token,
-        creds,
-        data_dir,
+        ctx,
         auth::request_token,
         auth::submit_code,
         vk::check_token,
@@ -420,83 +546,173 @@ fn handle_panel_action(
 
 fn handle_panel_action_with(
     params: &Value,
-    token: &Arc<Mutex<String>>,
-    creds: &Arc<Mutex<Creds>>,
-    data_dir: &Path,
+    ctx: &PanelCtx<'_>,
     req_token: impl Fn(&Creds) -> Result<String, AuthErr>,
     send_code: impl Fn(&Creds, &str) -> Result<String, AuthErr>,
     verify_token: impl Fn(&str) -> Result<String, vk::VkError>,
 ) -> Value {
     let action = params["action"].as_str().unwrap_or("");
     let step = params["step"].as_str().unwrap_or("");
-    let value = params["value"].as_str().unwrap_or("").trim();
+    let raw_value = params["value"].as_str().unwrap_or("");
+    let value = raw_value.trim();
 
     match action {
-        "vk-login" => {
-            if step == "code" {
+        "vk-login" => match step {
+            "" => {
+                ctx.pending.lock().unwrap().clear();
+                let existing = current_token(ctx.token);
+                if !existing.is_empty() {
+                    return match verify_token(&existing) {
+                        Ok(name) => {
+                            panel_reply(&format!("Вход выполнен. Профиль: {name}."), None)
+                        }
+                        Err(e) => panel_reply(
+                            &format!(
+                                "Текущий токен недействителен ({e}). Введите логин VK для повторного входа."
+                            ),
+                            Some(login_prompt()),
+                        ),
+                    };
+                }
+                panel_reply("Введите логин VK (телефон или email).", Some(login_prompt()))
+            }
+            "login" => {
+                if value.is_empty() {
+                    return panel_reply(
+                        "Укажите логин VK (телефон или email).",
+                        Some(login_prompt()),
+                    );
+                }
+                ctx.pending.lock().unwrap().set_login(value.to_owned());
+                panel_reply("Теперь введите пароль VK.", Some(password_prompt()))
+            }
+            "password" => {
+                if raw_value.is_empty() {
+                    return panel_reply("Введите пароль VK.", Some(password_prompt()));
+                }
+                let Some(c) = ctx
+                    .pending
+                    .lock()
+                    .unwrap()
+                    .take_for_password(raw_value.to_owned())
+                else {
+                    return panel_reply(
+                        "Сеанс ввода истёк. Введите логин VK заново.",
+                        Some(login_prompt()),
+                    );
+                };
+                match req_token(&c) {
+                    Ok(tok) => {
+                        ctx.apply_token(&c.login, tok);
+                        panel_reply("Вход выполнен, токен VK сохранён.", None)
+                    }
+                    Err(AuthErr::CodeRequested(m)) => panel_reply(&m, Some(code_prompt())),
+                    Err(AuthErr::Message(m)) => {
+                        ctx.pending.lock().unwrap().clear();
+                        panel_reply(&m, None)
+                    }
+                }
+            }
+            "code" => {
                 if value.is_empty() || !value.chars().all(|c| c.is_ascii_digit()) {
                     return panel_reply(
                         "Укажите цифровой код подтверждения VK.",
                         Some(code_prompt()),
                     );
                 }
-                let c = creds.lock().unwrap().clone();
-                if !c.valid() {
+                let c = ctx
+                    .pending
+                    .lock()
+                    .unwrap()
+                    .creds()
+                    .or_else(|| {
+                        let legacy = ctx.creds.lock().unwrap().clone();
+                        legacy.valid().then_some(legacy)
+                    });
+                let Some(c) = c else {
                     return panel_reply(
-                        "Заполните логин и пароль VK в настройках и сохраните.",
+                        "Сеанс входа истёк. Нажмите «Войти в VK» и введите логин с паролем заново.",
                         None,
                     );
-                }
-                return match send_code(&c, value) {
+                };
+                match send_code(&c, value) {
                     Ok(tok) => {
-                        *token.lock().unwrap() = tok.clone();
-                        auth::save_token(data_dir, &c.login, &tok);
+                        ctx.apply_token(&c.login, tok);
                         panel_reply("Вход выполнен, токен VK сохранён.", None)
                     }
                     Err(AuthErr::CodeRequested(m)) => panel_reply(&m, Some(code_prompt())),
-                    Err(AuthErr::Message(m)) => panel_reply(&m, None),
-                };
-            }
-
-            let existing = current_token(token);
-            if !existing.is_empty() {
-                if let Ok(name) = verify_token(&existing) {
-                    return panel_reply(&format!("Вход уже выполнен. Профиль: {name}."), None);
+                    Err(AuthErr::Message(m)) => {
+                        ctx.pending.lock().unwrap().clear();
+                        panel_reply(&m, None)
+                    }
                 }
             }
-            let c = creds.lock().unwrap().clone();
-            if !c.valid() {
-                return panel_reply(
-                    "Заполните логин и пароль VK в настройках (или вставьте готовый токен) и сохраните.",
-                    None,
-                );
-            }
-            match req_token(&c) {
-                Ok(tok) => {
-                    *token.lock().unwrap() = tok.clone();
-                    auth::save_token(data_dir, &c.login, &tok);
-                    panel_reply("Вход выполнен, токен VK сохранён.", None)
+            _ => panel_reply("Неизвестный шаг входа.", None),
+        },
+        "vk-token" => match step {
+            "" => {
+                ctx.pending.lock().unwrap().clear();
+                let existing = current_token(ctx.token);
+                if existing.is_empty() {
+                    return panel_reply(
+                        "Токен не задан. Вставьте готовый VK токен для аудио (например, из vkpymusic TokenReceiver).",
+                        Some(token_prompt()),
+                    );
                 }
-                Err(AuthErr::CodeRequested(m)) => panel_reply(&m, Some(code_prompt())),
-                Err(AuthErr::Message(m)) => panel_reply(&m, None),
+                match verify_token(&existing) {
+                    Ok(name) => {
+                        panel_reply(&format!("Токен действителен. Профиль: {name}."), None)
+                    }
+                    Err(e) => panel_reply(
+                        &format!("{e} Вставьте новый токен VK."),
+                        Some(token_prompt()),
+                    ),
+                }
             }
-        }
-        "vk-check" => {
-            let existing = current_token(token);
-            if existing.is_empty() {
-                let c = creds.lock().unwrap().clone();
-                let msg = if c.valid() {
-                    "Токен ещё не получен. Нажмите «Войти в VK», чтобы войти по логину и паролю."
+            "token" => {
+                if value.is_empty() {
+                    return panel_reply("Вставьте готовый токен VK.", Some(token_prompt()));
+                }
+                match verify_token(value) {
+                    Ok(name) => {
+                        ctx.apply_token("", value.to_owned());
+                        panel_reply(
+                            &format!("Токен проверен и сохранён. Профиль: {name}."),
+                            None,
+                        )
+                    }
+                    Err(e) => panel_reply(
+                        &format!("Токен не подошёл: {e}"),
+                        Some(token_prompt()),
+                    ),
+                }
+            }
+            _ => panel_reply("Неизвестный шаг проверки токена.", None),
+        },
+        "vk-logout" => match step {
+            "" => {
+                let signed_in = !current_token(ctx.token).is_empty()
+                    || ctx.creds.lock().unwrap().valid()
+                    || auth::load_any_token(ctx.data_dir).is_some();
+                if !signed_in {
+                    ctx.pending.lock().unwrap().clear();
+                    return panel_reply("Вход в VK не выполнен — выходить не из чего.", None);
+                }
+                panel_reply(
+                    "Выйти из аккаунта VK? Сохранённый токен, текущая очередь и кеш медиатеки будут очищены.",
+                    Some(logout_confirm_prompt()),
+                )
+            }
+            "confirm" => {
+                if value == "confirm" {
+                    ctx.logout();
+                    panel_reply("Выход из VK выполнен. Сохранённый токен удалён.", None)
                 } else {
-                    "Токен не задан. Заполните логин и пароль и нажмите «Войти в VK», либо вставьте готовый токен."
-                };
-                return panel_reply(msg, None);
+                    panel_reply("Выход отменён.", None)
+                }
             }
-            match verify_token(&existing) {
-                Ok(name) => panel_reply(&format!("Токен действителен. Профиль: {name}."), None),
-                Err(e) => panel_reply(&e.to_string(), None),
-            }
-        }
+            _ => panel_reply("Неизвестный шаг выхода.", None),
+        },
         _ => panel_reply("Неизвестное действие плагина.", None),
     }
 }
@@ -540,6 +756,8 @@ impl Plugin for VkPlugin {
         let player = Arc::clone(&self.player);
         let token = Arc::clone(&self.token);
         let creds = Arc::clone(&self.creds);
+        let pending_login = Arc::clone(&self.pending_login);
+        let dialog_pause = Arc::clone(&self.dialog_pause);
         let data_dir = self.data_dir.clone();
         let library = Arc::clone(&self.library);
         // Размер очереди микса читаем на каждый запрос: настройку можно
@@ -553,7 +771,18 @@ impl Plugin for VkPlugin {
                     eprintln!("vkpymusic: command <<< {:?}", text);
                     Ok(handle_command(text, &player))
                 }
-                "panel.action" => Ok(handle_panel_action(&params, &token, &creds, &data_dir)),
+                "panel.action" => {
+                    let ctx = PanelCtx {
+                        player: &player,
+                        token: &token,
+                        creds: &creds,
+                        pending: &pending_login,
+                        library: &library,
+                        dialog_pause: &dialog_pause,
+                        data_dir: &data_dir,
+                    };
+                    Ok(handle_panel_action(&params, &ctx))
+                }
                 "tool" => {
                     let name = params["name"].as_str().unwrap_or("");
                     let args = &params["arguments"];
@@ -565,7 +794,7 @@ impl Plugin for VkPlugin {
                             // случайные треки со словом «микс» в названии,
                             // поэтому направляем модель в play_music.
                             if mix::mix_hint(q).is_some() {
-                                "«Микс» — это не название трека, а персональная подборка ВКонтакте. \
+                                "«Мой микс» / «Моя волна» — это не название трека, а персональная подборка ВКонтакте. \
                                  Чтобы её включить, вызови play_music с query «мой микс»."
                                     .to_string()
                             } else {
@@ -594,7 +823,7 @@ impl Plugin for VkPlugin {
                             if code.is_empty() || !code.chars().all(|c| c.is_ascii_digit()) {
                                 "Укажите цифровой код из СМС.".to_string()
                             } else {
-                                match submit_code(&creds, &token, &data_dir, code) {
+                                match submit_code(&creds, &pending_login, &token, &data_dir, code) {
                                     Ok(msg) => msg,
                                     Err(AuthErr::Message(m)) => m,
                                     Err(AuthErr::CodeRequested(m)) => m,
@@ -1394,8 +1623,20 @@ fn track_to_json(t: &Track) -> Value {
 }
 
 fn is_mix_playlist(name: &str) -> bool {
-    matches!(name.to_lowercase().replace('ё', "е").as_str(),
-        "мой микс" | "микс" | "включи мой микс" | "включи микс" | "мой микс vk" | "мой микс вк")
+    matches!(
+        name.trim().to_lowercase().replace('ё', "е").as_str(),
+        "мой микс"
+            | "микс"
+            | "включи мой микс"
+            | "включи микс"
+            | "мой микс vk"
+            | "мой микс вк"
+            | "моя волна"
+            | "мою волну"
+            | "включи мою волну"
+            | "моя волна vk"
+            | "моя волна вк"
+    )
 }
 
 /// Включить «Мой микс» VK — бесконечную персональную подборку.
@@ -1520,14 +1761,21 @@ fn ensure_token(
 /// Ввод СМС-кода и сохранение токена.
 fn submit_code(
     creds: &Arc<Mutex<Creds>>,
+    pending: &Arc<Mutex<PendingLogin>>,
     token: &Arc<Mutex<String>>,
     data_dir: &std::path::Path,
     code: &str,
 ) -> Result<String, AuthErr> {
-    let c = creds.lock().unwrap().clone();
+    let c = pending
+        .lock()
+        .unwrap()
+        .creds()
+        .unwrap_or_else(|| creds.lock().unwrap().clone());
     match auth::submit_code(&c, code) {
         Ok(tok) => {
             *token.lock().unwrap() = tok.clone();
+            pending.lock().unwrap().clear();
+            *creds.lock().unwrap() = Creds::default();
             auth::save_token(data_dir, &c.login, &tok);
             Ok("Токен получен и сохранён.".to_string())
         }
@@ -1588,36 +1836,80 @@ mod tests {
     }
 
     #[test]
-    fn legacy_token_migrates_and_settings_do_not_cross_accounts() {
-        let dir = std::env::temp_dir().join(format!("vk-test-{}-{}",
-            std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    fn legacy_token_migrates_and_logout_prevents_resurrection() {
+        let dir = std::env::temp_dir().join(format!(
+            "vk-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         std::fs::create_dir(&dir).unwrap();
+
+        // 1. Старый текстовый vk_token.txt (до 1.4.3) мигрирует автоматически.
         std::fs::write(dir.join("vk_token.txt"), "fake-A").unwrap();
-        let a = settings(json!({"login":"first","password":"demo"}));
-        let p = VkPlugin::with_data_dir(&a, dir.clone());
+        let legacy_settings = settings(json!({"login": "first", "password": "demo"}));
+        let p = VkPlugin::with_data_dir(&legacy_settings, dir.clone());
         assert_eq!(current_token(&p.token), "fake-A");
-        assert_eq!(auth::load_token(&dir, "first").as_deref(), Some("fake-A"));
+        assert_eq!(auth::load_any_token(&dir).as_deref(), Some("fake-A"));
+
+        // Сохранение настроек плеера не сбрасывает вход и очередь.
         p.player.play_stream(sample_track(1), vec![sample_track(2)], |_| Ok(vec![]));
         p.library.lock().unwrap().remember_like("test", true);
-        p.settings_changed(&settings(json!({"login":"first","password":"demo","otp_code":"1234","mix_queue":10})));
+        p.settings_changed(&settings(json!({"mix_queue": 10, "normalize": "Стандарт (−14 LUFS)"})));
         assert_eq!(current_token(&p.token), "fake-A");
         assert_eq!(p.player.queue_len(), 1);
-        p.settings_changed(&settings(json!({"login":"second","password":"demo"})));
+        assert_eq!(p.player.norm_mode(), NormMode::Standard);
+
+        // 2. Выход через карточку очищает сеанс, токен и ставит маркер выхода.
+        let ctx = PanelCtx {
+            player: &p.player,
+            token: &p.token,
+            creds: &p.creds,
+            pending: &p.pending_login,
+            library: &p.library,
+            dialog_pause: &p.dialog_pause,
+            data_dir: &p.data_dir,
+        };
+        let ask = handle_panel_action_with(
+            &json!({"action": "vk-logout", "step": "", "value": ""}),
+            &ctx,
+            |_| panic!(),
+            |_, _| panic!(),
+            |_| panic!(),
+        );
+        assert_eq!(ask["prompt"]["step"], "confirm");
+        assert_eq!(ask["prompt"]["type"], "select");
+        let done = handle_panel_action_with(
+            &json!({"action": "vk-logout", "step": "confirm", "value": "confirm"}),
+            &ctx,
+            |_| panic!(),
+            |_, _| panic!(),
+            |_| panic!(),
+        );
+        assert!(done["prompt"].is_null());
         assert!(current_token(&p.token).is_empty());
-        assert!(auth::load_token(&dir, "first").is_none());
+        assert!(auth::load_any_token(&dir).is_none());
+        assert!(auth::is_logged_out(&dir));
         assert!(p.player.recent_tracks(RECENT_MAX).is_empty());
         assert_eq!(p.player.queue_len(), 0);
         assert!(!p.player.has_refill());
         assert!(!p.player.can_previous());
         assert!(p.library.lock().unwrap().known_likes.is_empty());
-        auth::save_token(&dir, "second", "fake-B");
-        let restart = VkPlugin::with_data_dir(&a, dir.clone());
-        assert!(current_token(&restart.token).is_empty());
-        restart.settings_changed(&settings(json!({"token":"fake-C"})));
-        assert_eq!(current_token(&restart.token), "fake-C");
-        restart.settings_changed(&settings(json!({})));
-        assert!(current_token(&restart.token).is_empty());
-        std::fs::remove_dir(&dir).unwrap();
+
+        // 3. После перезапуска старый токен в plugins.json НЕ воскрешает сессию.
+        let legacy_tok_settings = settings(json!({"token": "legacy-C"}));
+        let after_logout = VkPlugin::with_data_dir(&legacy_tok_settings, dir.clone());
+        assert!(current_token(&after_logout.token).is_empty());
+
+        // 4. А на чистой папке (обновление с 2.1.0 без выхода) старый token из настроек мигрирует.
+        auth::clear_logged_out(&dir);
+        let migrated = VkPlugin::with_data_dir(&legacy_tok_settings, dir.clone());
+        assert_eq!(current_token(&migrated.token), "legacy-C");
+        assert_eq!(auth::load_any_token(&dir).as_deref(), Some("legacy-C"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1885,7 +2177,10 @@ mod tests {
     #[test]
     fn only_explicit_mix_aliases_route_to_mix() {
         assert!(is_mix_playlist("Мой микс"));
+        assert!(is_mix_playlist("Моя волна"));
+        assert!(is_mix_playlist("Мою волну"));
         assert!(!is_mix_playlist("Рок из моей медиатеки"));
+        assert!(!is_mix_playlist("Новая волна"));
         assert!(!is_mix_playlist("vkpl:-1:42"));
     }
 
@@ -2099,32 +2394,57 @@ mod tests {
     }
 
     #[test]
+    fn normalize_setting_defaults_to_off_and_maps_modes() {
+        assert_eq!(norm_mode_from(&settings(json!({}))), NormMode::Off);
+        assert_eq!(norm_mode_from(&settings(json!({"normalize": "Выкл"}))), NormMode::Off);
+        assert_eq!(
+            norm_mode_from(&settings(json!({"normalize": "Стандарт (−14 LUFS)"}))),
+            NormMode::Standard
+        );
+        assert_eq!(
+            norm_mode_from(&settings(json!({"normalize": "Погромче (−11 LUFS)"}))),
+            NormMode::Loud
+        );
+    }
+
+    #[test]
     fn manifest_declares_api_2_min_core_permissions_and_panel_actions() {
         let manifest: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
-        assert_eq!(manifest["version"], "2.1.0");
+        assert_eq!(manifest["version"], "2.2.0");
         assert_eq!(manifest["api"], 2);
         assert_eq!(manifest["min_core"], "0.11.2");
         assert_eq!(manifest["permissions"], json!(["music.pcm"]));
         let actions = manifest["actions"].as_array().unwrap();
-        assert_eq!(actions.len(), 2);
+        assert_eq!(actions.len(), 3);
         assert_eq!(actions[0]["id"], "vk-login");
-        assert_eq!(actions[1]["id"], "vk-check");
+        assert_eq!(actions[1]["id"], "vk-token");
+        assert_eq!(actions[2]["id"], "vk-logout");
         let settings = manifest["settings"].as_array().unwrap();
-        let by_key = |k: &str| settings.iter().find(|s| s["key"] == k).unwrap();
-        let preload = by_key("preload_tracks");
+        let find = |k: &str| settings.iter().find(|s| s["key"] == k);
+        // Поля авторизации вынесены в интерактивные действия карточки.
+        for hidden in ["login", "password", "token", "otp_code"] {
+            assert!(find(hidden).is_none(), "setting {hidden} should be hidden");
+        }
+        let preload = find("preload_tracks").unwrap();
         assert_eq!(preload["type"], "number");
         assert_eq!(preload["min"], 0);
         assert_eq!(preload["max"], 20);
         assert_eq!(preload["step"], 1);
         assert!(!preload["section"].as_str().unwrap_or("").is_empty());
-        let mix_q = by_key("mix_queue");
+        let mix_q = find("mix_queue").unwrap();
         assert_eq!(mix_q["type"], "number");
         assert_eq!(mix_q["min"], 1);
         assert_eq!(mix_q["max"], 50);
         assert_eq!(mix_q["step"], 1);
         assert!(!mix_q["section"].as_str().unwrap_or("").is_empty());
-        assert!(!by_key("token")["section"].as_str().unwrap_or("").is_empty());
-        assert!(!by_key("otp_code")["section"].as_str().unwrap_or("").is_empty());
+        let norm = find("normalize").unwrap();
+        assert_eq!(norm["type"], "select");
+        assert_eq!(norm["default"], "Выкл");
+        assert_eq!(
+            norm["options"],
+            json!(["Выкл", "Стандарт (−14 LUFS)", "Погромче (−11 LUFS)"])
+        );
+        assert!(!norm["section"].as_str().unwrap_or("").is_empty());
     }
 
     #[test]
@@ -2139,7 +2459,7 @@ mod tests {
     }
 
     #[test]
-    fn panel_action_handles_two_factor_login_and_token_check() {
+    fn panel_actions_handle_interactive_login_token_and_confirmed_logout() {
         let dir = std::env::temp_dir().join(format!(
             "vk-panel-action-{}-{}",
             std::process::id(),
@@ -2149,82 +2469,198 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir(&dir).unwrap();
+        let player = Player::new();
         let token = Arc::new(Mutex::new(String::new()));
-        let creds = Arc::new(Mutex::new(Creds {
-            login: "user@example.com".into(),
-            password: "secret".into(),
-            otp_code: String::new(),
-        }));
+        let creds = Arc::new(Mutex::new(Creds::default()));
+        let pending = Arc::new(Mutex::new(PendingLogin::default()));
+        let library = Arc::new(Mutex::new(LibraryCache::default()));
+        let dialog_pause = Arc::new(Mutex::new(DialogPause::default()));
+        let ctx = PanelCtx {
+            player: &player,
+            token: &token,
+            creds: &creds,
+            pending: &pending,
+            library: &library,
+            dialog_pause: &dialog_pause,
+            data_dir: &dir,
+        };
 
-        // Проверка без токена не запускает сетевую авторизацию.
-        let check_empty = handle_panel_action_with(
-            &json!({"action": "vk-check", "step": "", "value": ""}),
-            &token,
-            &creds,
-            &dir,
-            |_| panic!("vk-check must not log in"),
+        // 1. Выход до входа не спрашивает подтверждение.
+        let logout_empty = handle_panel_action_with(
+            &json!({"action": "vk-logout", "step": "", "value": ""}),
+            &ctx,
+            |_| panic!(),
             |_, _| panic!(),
             |_| panic!(),
         );
-        assert!(check_empty["prompt"].is_null());
-        assert!(check_empty["message"].as_str().unwrap().contains("Войти в VK"));
+        assert!(logout_empty["prompt"].is_null());
 
-        // Вход с 2FA возвращает prompt для ввода кода.
-        let step1 = handle_panel_action_with(
+        // 2. «Токен VK» без токена сразу предлагает вставить токен, валидирует и сохраняет.
+        let tok_ask = handle_panel_action_with(
+            &json!({"action": "vk-token", "step": "", "value": ""}),
+            &ctx,
+            |_| panic!(),
+            |_, _| panic!(),
+            |_| panic!(),
+        );
+        assert_eq!(tok_ask["prompt"]["step"], "token");
+        assert_eq!(tok_ask["prompt"]["type"], "password");
+
+        // Плохой токен не сохраняется и просит ввести снова.
+        let tok_bad = handle_panel_action_with(
+            &json!({"action": "vk-token", "step": "token", "value": "bad-tok"}),
+            &ctx,
+            |_| panic!(),
+            |_, _| panic!(),
+            |_| Err(vk::VkError("VK ошибка 5".into())),
+        );
+        assert_eq!(tok_bad["prompt"]["step"], "token");
+        assert!(current_token(&token).is_empty());
+
+        // Валидный токен сохраняется и показывает профиль.
+        let tok_ok = handle_panel_action_with(
+            &json!({"action": "vk-token", "step": "token", "value": "good-tok"}),
+            &ctx,
+            |_| panic!(),
+            |_, _| panic!(),
+            |t| {
+                assert_eq!(t, "good-tok");
+                Ok("Иван Иванов".into())
+            },
+        );
+        assert!(tok_ok["prompt"].is_null());
+        assert!(tok_ok["message"].as_str().unwrap().contains("Иван Иванов"));
+        assert_eq!(current_token(&token), "good-tok");
+
+        // Повторное нажатие «Токен VK» и «Войти в VK» показывает статус профиля без ввода.
+        for act in ["vk-token", "vk-login"] {
+            let status = handle_panel_action_with(
+                &json!({"action": act, "step": "", "value": ""}),
+                &ctx,
+                |_| panic!(),
+                |_, _| panic!(),
+                |t| {
+                    assert_eq!(t, "good-tok");
+                    Ok("Иван Иванов".into())
+                },
+            );
+            assert!(status["prompt"].is_null());
+            assert!(status["message"].as_str().unwrap().contains("Иван Иванов"));
+        }
+
+        // 3. «Выйти из VK» с отменой сохраняет вход, с подтверждением — стирает.
+        let ask_out = handle_panel_action_with(
+            &json!({"action": "vk-logout", "step": "", "value": ""}),
+            &ctx,
+            |_| panic!(),
+            |_, _| panic!(),
+            |_| panic!(),
+        );
+        assert_eq!(ask_out["prompt"]["step"], "confirm");
+        assert_eq!(ask_out["prompt"]["type"], "select");
+        let cancel_out = handle_panel_action_with(
+            &json!({"action": "vk-logout", "step": "confirm", "value": "cancel"}),
+            &ctx,
+            |_| panic!(),
+            |_, _| panic!(),
+            |_| panic!(),
+        );
+        assert!(cancel_out["prompt"].is_null());
+        assert_eq!(current_token(&token), "good-tok");
+        let confirm_out = handle_panel_action_with(
+            &json!({"action": "vk-logout", "step": "confirm", "value": "confirm"}),
+            &ctx,
+            |_| panic!(),
+            |_, _| panic!(),
+            |_| panic!(),
+        );
+        assert!(confirm_out["prompt"].is_null());
+        assert!(current_token(&token).is_empty());
+        assert!(auth::load_any_token(&dir).is_none());
+
+        // 4. «Войти в VK» пошагово: логин → пароль → 2FA код → вход, черновик очищается.
+        let s1 = handle_panel_action_with(
             &json!({"action": "vk-login", "step": "", "value": ""}),
-            &token,
-            &creds,
-            &dir,
-            |_| Err(AuthErr::CodeRequested("Введите код из СМС.".into())),
+            &ctx,
+            |_| panic!(),
             |_, _| panic!(),
             |_| panic!(),
         );
-        assert_eq!(step1["prompt"]["step"], "code");
-        assert_eq!(step1["prompt"]["type"], "password");
+        assert_eq!(s1["prompt"]["step"], "login");
+        assert_eq!(s1["prompt"]["type"], "text");
 
-        // Нецифровой код повторяет запрос кода без похода в VK.
+        let s2 = handle_panel_action_with(
+            &json!({"action": "vk-login", "step": "login", "value": "user@example.com"}),
+            &ctx,
+            |_| panic!(),
+            |_, _| panic!(),
+            |_| panic!(),
+        );
+        assert_eq!(s2["prompt"]["step"], "password");
+        assert_eq!(s2["prompt"]["type"], "password");
+
+        let s3 = handle_panel_action_with(
+            &json!({"action": "vk-login", "step": "password", "value": "secret"}),
+            &ctx,
+            |c| {
+                assert_eq!(c.login, "user@example.com");
+                assert_eq!(c.password, "secret");
+                Err(AuthErr::CodeRequested("Введите код из СМС.".into()))
+            },
+            |_, _| panic!(),
+            |_| panic!(),
+        );
+        assert_eq!(s3["prompt"]["step"], "code");
+
+        // Нецифровой код просит ввести снова без похода в VK.
         let bad_code = handle_panel_action_with(
             &json!({"action": "vk-login", "step": "code", "value": "abc"}),
-            &token,
-            &creds,
-            &dir,
+            &ctx,
             |_| panic!(),
             |_, _| panic!(),
             |_| panic!(),
         );
         assert_eq!(bad_code["prompt"]["step"], "code");
 
-        // Валидный код сохраняет токен и завершает диалог.
-        let step2 = handle_panel_action_with(
+        let s4 = handle_panel_action_with(
             &json!({"action": "vk-login", "step": "code", "value": "1234"}),
-            &token,
-            &creds,
-            &dir,
+            &ctx,
             |_| panic!(),
-            |_, code| {
+            |c, code| {
+                assert_eq!(c.login, "user@example.com");
+                assert_eq!(c.password, "secret");
                 assert_eq!(code, "1234");
                 Ok("fresh-tok".into())
             },
             |_| panic!(),
         );
-        assert!(step2["prompt"].is_null());
+        assert!(s4["prompt"].is_null());
         assert_eq!(current_token(&token), "fresh-tok");
-        assert_eq!(auth::load_token(&dir, "user@example.com").as_deref(), Some("fresh-tok"));
+        assert_eq!(auth::load_any_token(&dir).as_deref(), Some("fresh-tok"));
+        assert!(!auth::is_logged_out(&dir));
+        // Пароль и логин стёрты из оперативной памяти после успешного входа.
+        assert!(pending.lock().unwrap().password.is_empty());
+        assert!(pending.lock().unwrap().login.is_empty());
 
-        // Проверка после входа возвращает профиль.
-        let check_ok = handle_panel_action_with(
-            &json!({"action": "vk-check", "step": "", "value": ""}),
-            &token,
-            &creds,
-            &dir,
+        // 5. Вход без 2FA завершается сразу на шаге пароля (OTP не спрашивается).
+        ctx.logout();
+        let _ = handle_panel_action_with(
+            &json!({"action": "vk-login", "step": "login", "value": "no2fa@example.com"}),
+            &ctx,
             |_| panic!(),
             |_, _| panic!(),
-            |t| {
-                assert_eq!(t, "fresh-tok");
-                Ok("Иван Иванов".into())
-            },
+            |_| panic!(),
         );
-        assert!(check_ok["message"].as_str().unwrap().contains("Иван Иванов"));
+        let direct = handle_panel_action_with(
+            &json!({"action": "vk-login", "step": "password", "value": "pass"}),
+            &ctx,
+            |_| Ok("direct-tok".into()),
+            |_, _| panic!("OTP must not be called when VK grants token directly"),
+            |_| panic!(),
+        );
+        assert!(direct["prompt"].is_null());
+        assert_eq!(current_token(&token), "direct-tok");
+        assert!(pending.lock().unwrap().password.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
