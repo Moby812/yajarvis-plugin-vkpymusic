@@ -6,6 +6,7 @@
 //! обновлять токен после ввода СМС-кода.
 
 use crate::auth::{self, AuthErr, Creds};
+use crate::bridge::HostBridge;
 use crate::mix;
 use crate::player::{Now, Player, RECENT_MAX, Repeat, TalkMode};
 use crate::talk::DialogPause;
@@ -218,10 +219,23 @@ pub struct VkPlugin {
 
 impl VkPlugin {
     pub fn new(settings: &Map<String, Value>) -> VkPlugin {
-        Self::with_data_dir(settings, auth::data_dir())
+        Self::with_bridge(settings, None)
     }
 
+    pub fn with_bridge(settings: &Map<String, Value>, bridge: Option<HostBridge>) -> VkPlugin {
+        Self::with_data_dir_and_bridge(settings, auth::data_dir(), bridge)
+    }
+
+    #[cfg(test)]
     fn with_data_dir(settings: &Map<String, Value>, data_dir: PathBuf) -> VkPlugin {
+        Self::with_data_dir_and_bridge(settings, data_dir, None)
+    }
+
+    fn with_data_dir_and_bridge(
+        settings: &Map<String, Value>,
+        data_dir: PathBuf,
+        bridge: Option<HostBridge>,
+    ) -> VkPlugin {
         let configured_token = vk::token_from(settings);
         let creds = Creds::from_settings(settings);
         let token = if let Some(t) = &configured_token {
@@ -230,7 +244,7 @@ impl VkPlugin {
         } else {
             auth::load_token(&data_dir, &creds.login).unwrap_or_default()
         };
-        let player = Player::new();
+        let player = Player::with_bridge(bridge);
         player.set_preload(preload_from(settings));
         player.set_talk_mode(talk_mode_from(settings));
         VkPlugin {
@@ -630,33 +644,12 @@ impl Plugin for VkPlugin {
 
 /// Ответ музыкального провайдера: текущее состояние (Remote) по контракту ядра.
 fn remote(player: &Player) -> Value {
-    let mut state = remote_state(&player.status(), player.pos());
-    let repeat = player.repeat();
-    state["repeat"] = json!(repeat == Repeat::One);
-    state["repeat_mode"] = json!(repeat.mode());
-    state["pcm_released"] = json!(player.pcm_released());
-    state
+    player.remote_state()
 }
 
+#[cfg(test)]
 fn remote_state(n: &Now, pos: f64) -> Value {
-    let cover = if n.ring_cover.is_empty() { &n.cover } else { &n.ring_cover };
-    json!({
-        // Кнопка YaJarvis проверяет playing раньше paused.
-        "playing": n.playing && !n.paused,
-        "active": n.playing,
-        "paused": n.paused,
-        "cur": {
-            "art": (!cover.is_empty()).then_some(cover.as_str()),
-            "ID": n.id,
-            "Title": n.title,
-            "Author": n.artist,
-        },
-        "dur": n.duration as f64,
-        "pos": pos,
-        // Основной статус нужен YaJarvis для палитры; отдельный snapshot не обязателен.
-        "cover": (!cover.trim().is_empty()).then_some(cover.as_str()),
-        "status": format_status(n),
-    })
+    crate::player::remote_state_for(n, pos)
 }
 
 fn snapshot_track(n: &Now) -> Value {
@@ -1021,11 +1014,18 @@ fn handle_music(
             match queue.next() {
                 Some(track) => {
                     let rest: Vec<_> = queue.collect();
-                    if res.specific || rest.is_empty() {
+                    let queued = if res.specific || rest.is_empty() {
                         player.play(track.clone());
+                        0
                     } else {
+                        let count = rest.len();
                         player.play_queue(track.clone(), rest);
-                    }
+                        count
+                    };
+                    eprintln!(
+                        "vkpymusic: play query={:?} specific={} queue={} first={} - {}",
+                        query, res.specific, queued, track.artist, track.title
+                    );
                     sync_liked(player, &t, library);
                     Ok(json!({
                         "value": track_to_json(&track),
@@ -1471,17 +1471,7 @@ fn shuffle_tracks(tracks: &mut [Track]) {
 }
 
 fn status(player: &Player) -> String {
-    format_status(&player.status())
-}
-
-fn format_status(n: &Now) -> String {
-    if !n.playing {
-        "Сейчас ничего не играет.".to_string()
-    } else if n.paused {
-        format!("На паузе: {} - {}.", n.artist, n.title)
-    } else {
-        format!("Играет: {} - {}.", n.artist, n.title)
-    }
+    crate::player::format_status(&player.status())
 }
 
 /// Диск читаем только при старте с проверкой владельца.
@@ -2109,15 +2099,32 @@ mod tests {
     }
 
     #[test]
-    fn manifest_declares_api_2_min_core_and_panel_actions() {
+    fn manifest_declares_api_2_min_core_permissions_and_panel_actions() {
         let manifest: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
-        assert_eq!(manifest["version"], "2.0.1");
+        assert_eq!(manifest["version"], "2.1.0");
         assert_eq!(manifest["api"], 2);
         assert_eq!(manifest["min_core"], "0.11.2");
+        assert_eq!(manifest["permissions"], json!(["music.pcm"]));
         let actions = manifest["actions"].as_array().unwrap();
         assert_eq!(actions.len(), 2);
         assert_eq!(actions[0]["id"], "vk-login");
         assert_eq!(actions[1]["id"], "vk-check");
+        let settings = manifest["settings"].as_array().unwrap();
+        let by_key = |k: &str| settings.iter().find(|s| s["key"] == k).unwrap();
+        let preload = by_key("preload_tracks");
+        assert_eq!(preload["type"], "number");
+        assert_eq!(preload["min"], 0);
+        assert_eq!(preload["max"], 20);
+        assert_eq!(preload["step"], 1);
+        assert!(!preload["section"].as_str().unwrap_or("").is_empty());
+        let mix_q = by_key("mix_queue");
+        assert_eq!(mix_q["type"], "number");
+        assert_eq!(mix_q["min"], 1);
+        assert_eq!(mix_q["max"], 50);
+        assert_eq!(mix_q["step"], 1);
+        assert!(!mix_q["section"].as_str().unwrap_or("").is_empty());
+        assert!(!by_key("token")["section"].as_str().unwrap_or("").is_empty());
+        assert!(!by_key("otp_code")["section"].as_str().unwrap_or("").is_empty());
     }
 
     #[test]

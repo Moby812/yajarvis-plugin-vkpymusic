@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod bridge;
 pub mod curl;
 pub mod hls;
 pub mod mix;
