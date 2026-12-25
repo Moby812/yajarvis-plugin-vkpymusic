@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 const HISTORY: usize = 6;
 pub(crate) const INTERVAL: Duration = Duration::from_secs(1);
 const STALL_AGE: Duration = Duration::from_secs(3);
-const MAX_STARTUP_BYTES: u64 = 144_000; // 1.5 секунды 48 кГц, mono s16.
+const MAX_STARTUP_BYTES: u64 = (crate::player::OUT_BYTES_PER_SEC as u64 * 3) / 2; // 1.5 секунды 48 кГц, stereo s16.
 const MIDI_STATUS: &str = "/proc/asound/card0/pcm0p/sub0/status";
 
 /// Есть ли на этой колонке файл статуса PCM (Станция Миди).
@@ -152,7 +152,7 @@ impl Trace {
     }
 
     fn audio_time(bytes: u64) -> Duration {
-        Duration::from_secs_f64(bytes as f64 / (2 * crate::player::OUT_RATE) as f64)
+        Duration::from_secs_f64(bytes as f64 / crate::player::OUT_BYTES_PER_SEC as f64)
     }
 
     pub(crate) fn position(&self) -> (f64, bool) {
@@ -243,12 +243,12 @@ mod tests {
         trace.write_start();
         trace.write_end(None);
         assert_eq!(trace.position().0, 12.5);
-        trace.write_end(Some(crate::player::OUT_RATE * 2));
+        trace.write_end(Some(crate::player::OUT_BYTES_PER_SEC));
         assert!((12.5..=13.5).contains(&trace.position().0));
         trace.progress.lock().unwrap().buffered_until = Instant::now() - Duration::from_secs(4);
         trace.phase("hls-download", Some(2));
         assert_eq!(trace.position(), (13.5, true));
-        trace.write_end(Some(crate::player::OUT_RATE));
+        trace.write_end(Some(crate::player::OUT_BYTES_PER_SEC / 2));
         assert!((13.5..=14.0).contains(&trace.position().0));
         trace.progress.lock().unwrap().buffered_until = Instant::now();
         assert_eq!(trace.position().0, 14.0);

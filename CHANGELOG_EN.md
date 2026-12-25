@@ -2,6 +2,13 @@
 
 [Back to the guide](README_EN.md) · [Русский](CHANGELOG.md)
 
+## Version 2.1.0
+
+- Switched output to **48 kHz stereo S16_LE** (`aplay -c 2`) and added reverse-RPC audio routing via **`music.pcm`** (`permissions: ["music.pcm"]`, YaJarvis **0.11.3+**): VK music now supports **multiroom, stereo pair, Room EQ / custom equalizer, and Bluetooth A2DP** output. On YaJarvis 0.11.2, the plugin gracefully falls back to direct local `aplay` playback.
+- Added instant **`music.state`** and **`music.play`** push notifications to core on track change, pause, resume, seek, repeat, and stop, updating the web panel, history, LED ring, and Home Assistant immediately without waiting for the polling interval.
+- Updated `plugin.json` settings for YaJarvis 0.11.3+: added `min`/`max`/`step`/`unit` to `preload_tracks` (0–20) and `mix_queue` (1–50) so they render as sliders (while staying backwards-compatible with 0.11.2), and grouped secondary fields into collapsible sections (`section`).
+- Updated `jarvis-plugin-sdk` to tag `v0.11.3` and refreshed the `talk_mode` hint for `0.11.2+`. Minimum YaJarvis version remains **0.11.2**.
+
 ## Version 2.0.1
 
 - Switched VK `audio.search` from date-added sorting (`sort=0`) to popularity sorting (`sort=2`); `play_result` now prioritizes official catalog tracks with cover art, supports matching across all query words (normalizing `ё`/`е` and punctuation), and filters garbled mojibake entries (`?4?...`, `\u{FFFD}`) out of fallback results.

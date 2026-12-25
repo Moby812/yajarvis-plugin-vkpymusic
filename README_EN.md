@@ -1,6 +1,6 @@
 # VKpyMusic for YaJarvis
 
-**Version 2.0.1** · [Changelog](CHANGELOG_EN.md) · [Русский](README_RU.md)
+**Version 2.1.0** · [Changelog](CHANGELOG_EN.md) · [Русский](README_RU.md)
 
 [![Downloads across all releases](https://img.shields.io/github/downloads/Moby812/yajarvis-plugin-vkpymusic/total.svg)](https://github.com/Moby812/yajarvis-plugin-vkpymusic/releases)
 
@@ -8,7 +8,7 @@ VKpyMusic searches for and plays VK music on a speaker running [YaJarvis](https:
 
 ## Installation
 
-You need an **ARM64** speaker with YaJarvis **0.11.2 or newer**, `aplay` and a VK account with music access.
+You need an **ARM64** speaker with YaJarvis **0.11.2 or newer** (**0.11.3+** for multiroom, stereo pair, Room EQ, Bluetooth A2DP, and instant state push), `aplay` and a VK account with music access.
 
 1. In the web panel, open **Connections → Plugins → Unofficial (community)** and install `vkpymusic`. For manual installation, download `jarvis-plugin-arm64.zip` from [Releases](https://github.com/Moby812/yajarvis-plugin-vkpymusic/releases) and upload the ZIP intact.
 2. Choose one sign-in method below.
@@ -71,7 +71,7 @@ Choose repeat one or repeat all in the panel. Repeat all loops the current song 
 | `autoplay` | Мой микс | What to play without a query. Choose My Mix, liked tracks or resume queue. An empty queue falls back to My Mix |
 | `talk_mode` | Пауза | Choose «Пауза» to pause, «Приглушение» to lower the volume gradually or «Без изменений» to leave playback unchanged |
 
-**When you wake YaJarvis 0.11.2**, the core sends VK the same pause command as the player button before the conversation starts. The plugin honors that command in every mode. Ducking works while the core allows playback to continue.
+**When you wake YaJarvis 0.11.2+**, the core sends VK the same pause command as the player button before the conversation starts. The plugin honors that command in every mode. Ducking works while the core allows playback to continue.
 
 After upgrading, select your preferred mode and save the settings. Until the first save, the plugin honors your previous settings even though the panel initially displays «Пауза».
 

@@ -1,11 +1,13 @@
 use jarvis_plugin_sdk::process;
+use vkpymusic::bridge::HostBridge;
 use vkpymusic::plugin::VkPlugin;
 
 fn start(
     init: process::Init,
-    _host: process::HostLink,
+    host: process::HostLink,
 ) -> Result<Box<dyn jarvis_plugin_sdk::Plugin>, String> {
-    Ok(Box::new(VkPlugin::new(&init.settings)))
+    let bridge = HostBridge::from_sdk(host, tokio::runtime::Handle::current());
+    Ok(Box::new(VkPlugin::with_bridge(&init.settings, Some(bridge))))
 }
 
 #[tokio::main(flavor = "current_thread")]

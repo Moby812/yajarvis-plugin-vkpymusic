@@ -1,10 +1,12 @@
-//! Локальный плеер VK-треков: скачивание mp3, декодирование (minimp3),
-//! ресемплинг и вывод в ALSA через `aplay`, как это делает ядро (audio.rs).
+//! Локальный плеер VK-треков: скачивание mp3/HLS, декодирование (minimp3 / symphonia),
+//! ресемплинг в 48 кГц стерео, маршрутизация через `music.pcm` (мультирум, стереопара,
+//! Room EQ, Bluetooth A2DP) и вывод в ALSA через `aplay`.
 //!
 //! Трек играет в фоновом потоке, чтобы вызов инструмента вернулся быстро.
 //! Пауза закрывает aplay, возобновление запускает его с сохранённой позиции.
 
 use minimp3::{Decoder, Frame as Mp3Frame};
+use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
@@ -13,12 +15,17 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::bridge::{HostBridge, RoomOutput};
 use crate::pcm_diag::{self, Trace};
 use crate::vk::Track;
 use crate::preload::{Cache, Key, Ticket};
 
 /// Частота вывода (48 кГц, как у ядра OUT_RATE).
 pub(crate) const OUT_RATE: usize = 48000;
+/// Вывод в 2 канала (стерео S16_LE — контракт `music.pcm` YaJarvis 0.11.3+).
+pub(crate) const OUT_CHANNELS: usize = 2;
+/// Байт в секунду на выходе (48 кГц × 2 канала × 2 байта = 192 000 Б/с).
+pub(crate) const OUT_BYTES_PER_SEC: usize = OUT_RATE * OUT_CHANNELS * 2;
 /// Сколько готовых HLS-сегментов держать в очереди перед `vk-play` (плюс ещё один
 /// сегмент в процессе загрузки/отправки — суммарно ~15 секунд запаса впереди).
 const HLS_PREFETCH_QUEUE: usize = 2;
@@ -26,13 +33,13 @@ const HLS_PREFETCH_QUEUE: usize = 2;
 pub(crate) const HLS_LOOKAHEAD_SEGMENTS: usize = HLS_PREFETCH_QUEUE + 2;
 /// Сколько 64-КиБ блоков прямого MP3 буферизовать наперёд (~10 МиБ сжатого MP3 ≈ 4,5 мин).
 const MP3_PREFETCH_BLOCKS: usize = 160;
-/// Размер pipe к `aplay` в режиме `TalkMode::Duck` (32 КиБ ≈ 340 мс при 48 кГц моно):
+/// Размер pipe к `aplay` в режиме `TalkMode::Duck` (64 КиБ ≈ 341 мс при 48 кГц стерео):
 /// хватает для плавного приглушения и защищает от кратковременных заминок на границе сегментов.
 #[cfg(target_os = "linux")]
-const DUCK_PIPE_SZ: libc::c_int = 32 * 1024;
-/// Размер порции записи в `aplay` (~43 мс при 48 кГц моно): канал пополняется чаще
-/// и не успевает опустошиться перед следующей записью.
-const WRITE_CHUNK_BYTES: usize = 4096;
+const DUCK_PIPE_SZ: libc::c_int = 64 * 1024;
+/// Размер порции записи в `aplay` / `music.pcm` (8192 Б = 2048 стерео-кадров ≈ 42,7 мс):
+/// кратно 4 байтам, Base64 занимает 10 924 знака (при лимите ядра 30 720).
+const WRITE_CHUNK_BYTES: usize = 8192;
 /// Небольшое повышение приоритета `aplay` (best-effort) для снижения джиттера ресемплинга.
 #[cfg(unix)]
 const APLAY_NICE: libc::c_int = -5;
@@ -162,12 +169,49 @@ pub struct Player {
     removed: Mutex<Option<Track>>,
     /// Бесконечный источник треков (микс). `None` — обычная конечная очередь.
     refill: Mutex<Option<Arc<Mutex<Refill>>>>,
+    /// Мост обратных вызовов ядра (`music.pcm`, `music.state`, `music.play`).
+    bridge: Option<HostBridge>,
 }
 
 pub(crate) const RECENT_MAX: usize = 50;
 
+pub(crate) fn format_status(n: &Now) -> String {
+    if !n.playing {
+        "Сейчас ничего не играет.".to_string()
+    } else if n.paused {
+        format!("На паузе: {} - {}.", n.artist, n.title)
+    } else {
+        format!("Играет: {} - {}.", n.artist, n.title)
+    }
+}
+
+pub(crate) fn remote_state_for(n: &Now, pos: f64) -> Value {
+    let cover = if n.ring_cover.is_empty() { &n.cover } else { &n.ring_cover };
+    json!({
+        // Кнопка YaJarvis проверяет playing раньше paused.
+        "playing": n.playing && !n.paused,
+        "active": n.playing,
+        "paused": n.paused,
+        "cur": {
+            "art": (!cover.is_empty()).then_some(cover.as_str()),
+            "ID": n.id,
+            "Title": n.title,
+            "Author": n.artist,
+        },
+        "dur": n.duration as f64,
+        "pos": pos,
+        // Основной статус нужен YaJarvis для палитры; отдельный snapshot не обязателен.
+        "cover": (!cover.trim().is_empty()).then_some(cover.as_str()),
+        "status": format_status(n),
+    })
+}
+
 impl Player {
     pub fn new() -> Arc<Player> {
+        Self::with_bridge(None)
+    }
+
+    pub fn with_bridge(bridge: Option<HostBridge>) -> Arc<Player> {
         Arc::new(Player {
             now: Mutex::new(Now::default()),
             current: Mutex::new(None),
@@ -185,7 +229,30 @@ impl Player {
             recent: Mutex::new(VecDeque::new()),
             removed: Mutex::new(None),
             refill: Mutex::new(None),
+            bridge,
         })
+    }
+
+    pub(crate) fn remote_state(&self) -> Value {
+        let mut gate = self.aplay_gate.lock().unwrap();
+        self.remote_state_locked(&mut gate)
+    }
+
+    fn remote_state_locked(&self, gate: &mut AplayControl) -> Value {
+        let n = self.status();
+        let pos = self.pos();
+        let mut state = remote_state_for(&n, pos);
+        let repeat = gate.repeat;
+        state["repeat"] = json!(repeat == Repeat::One);
+        state["repeat_mode"] = json!(repeat.mode());
+        state["pcm_released"] = json!(self.pcm_released_locked(gate));
+        state
+    }
+
+    fn emit_state_locked(&self, gate: &mut AplayControl) {
+        if let Some(bridge) = &self.bridge {
+            bridge.emit_state(self.remote_state_locked(gate));
+        }
     }
 
     pub fn status(&self) -> Now {
@@ -258,6 +325,7 @@ impl Player {
             self.set_failed_locked(offset, false);
             eprintln!("vkpymusic: не удалось запустить воспроизведение: {e}");
         }
+        self.emit_state_locked(gate);
     }
 
     fn spawn_track(
@@ -274,11 +342,12 @@ impl Player {
             .spawn(move || {
                 let mut retry_at = None;
                 if let Err(e) = Arc::clone(&me).stream(track, generation, offset, &mut retry_at, &worker_trace) {
-                    let _gate = me.aplay_gate.lock().unwrap();
+                    let mut gate = me.aplay_gate.lock().unwrap();
                     if me.generation.load(Ordering::SeqCst) == generation {
                         eprintln!("{}", worker_trace.summary(generation, me.aplay_pid.load(Ordering::SeqCst)));
                         me.cache.discard_current(generation);
                         me.set_failed_locked(retry_at.unwrap_or(offset), resuming || retry_at.is_some());
+                        me.emit_state_locked(&mut gate);
                         eprintln!("vkpymusic: воспроизведение: {e}");
                     }
                 }
@@ -348,16 +417,23 @@ impl Player {
         let pos = trace.offset; // ALSA не приняла ни одного кадра.
         self.set_failed_locked(pos, true);
         if pid_alive(closed_pid) {
+            self.emit_state_locked(&mut gate);
             eprintln!("vkpymusic: pcm-recovery: прежний aplay pid={pid} не завершился; оставил паузу pos={pos:.2}");
             return;
         }
         if trace.retried {
+            self.emit_state_locked(&mut gate);
             eprintln!("vkpymusic: pcm-recovery: повторное зависание; оставил паузу pos={pos:.2}");
             return;
         }
         eprintln!("vkpymusic: pcm-recovery: aplay pid={pid} завис до старта PCM; одна попытка с pos={pos:.2}");
-        if let Err(e) = self.resume_locked(|track, g, pos| self.spawn_track(track, g, pos, true, true)) {
-            eprintln!("vkpymusic: pcm-recovery: не удалось продолжить: {e}");
+        match self.resume_locked(|track, g, pos| self.spawn_track(track, g, pos, true, true)) {
+            Ok(true) => self.emit_state_locked(&mut gate),
+            Ok(false) => self.emit_state_locked(&mut gate),
+            Err(e) => {
+                self.emit_state_locked(&mut gate);
+                eprintln!("vkpymusic: pcm-recovery: не удалось продолжить: {e}");
+            }
         }
     }
 
@@ -385,6 +461,7 @@ impl Player {
         let target = Self::clamp_position(secs, track.duration);
         if self.paused.load(Ordering::SeqCst) {
             *self.paused_pos.lock().unwrap() = target;
+            self.emit_state_locked(&mut gate);
         } else {
             // Перемотка не меняет время начала прослушивания.
             self.start_track_locked(track, target, &mut gate, false);
@@ -468,6 +545,7 @@ impl Player {
         let mut gate = self.aplay_gate.lock().unwrap();
         gate.repeat = repeat;
         if repeat != Repeat::All { gate.cycle.clear(); }
+        self.emit_state_locked(&mut gate);
     }
 
     fn next_locked(&self, gate: &mut AplayControl, at_end: bool) -> Option<Track> {
@@ -699,6 +777,10 @@ impl Player {
 
     pub fn pcm_released(&self) -> bool {
         let mut gate = self.aplay_gate.lock().unwrap();
+        self.pcm_released_locked(&mut gate)
+    }
+
+    fn pcm_released_locked(&self, gate: &mut AplayControl) -> bool {
         gate.pending_release.retain(|&pid| pid_alive(pid));
         gate.pending_release.is_empty() && self.aplay_pid.load(Ordering::SeqCst) == 0
     }
@@ -736,6 +818,7 @@ impl Player {
     pub fn stop(&self) {
         let mut gate = self.aplay_gate.lock().unwrap();
         self.stop_locked(&mut gate);
+        self.emit_state_locked(&mut gate);
     }
 
     fn stop_locked(&self, gate: &mut AplayControl) {
@@ -773,6 +856,7 @@ impl Player {
         self.cache.cancel(true);
         *self.current.lock().unwrap() = None;
         *self.now.lock().unwrap() = Now::default();
+        self.emit_state_locked(&mut gate);
     }
 
     pub(crate) fn reset_account(&self) {
@@ -786,7 +870,10 @@ impl Player {
         gate.talk_pause = None;
         let now = self.status();
         if !now.playing { return false; }
-        if !now.paused { self.pause_locked(now.duration, &mut gate); }
+        if !now.paused {
+            self.pause_locked(now.duration, &mut gate);
+            self.emit_state_locked(&mut gate);
+        }
         true
     }
 
@@ -812,7 +899,10 @@ impl Player {
         let mut gate = self.aplay_gate.lock().unwrap();
         gate.talk_pause = None;
         match self.resume_locked(|track, generation, pos| self.spawn_track(track, generation, pos, true, false)) {
-            Ok(resumed) => resumed,
+            Ok(resumed) => {
+                if resumed { self.emit_state_locked(&mut gate); }
+                resumed
+            }
             Err(e) => {
                 eprintln!("vkpymusic: не удалось продолжить: {e}");
                 false
@@ -849,6 +939,7 @@ impl Player {
         gate.serial = gate.serial.wrapping_add(1);
         let ticket = TalkPause { generation, pid, serial: gate.serial };
         gate.talk_pause = Some(ticket);
+        self.emit_state_locked(&mut gate);
         Some(ticket)
     }
 
@@ -860,7 +951,9 @@ impl Player {
         if self.generation.load(Ordering::SeqCst) != ticket.generation {
             return Ok(false);
         }
-        self.resume_locked(|track, generation, pos| self.spawn_track(track, generation, pos, true, false))
+        let resumed = self.resume_locked(|track, generation, pos| self.spawn_track(track, generation, pos, true, false))?;
+        if resumed { self.emit_state_locked(&mut gate); }
+        Ok(resumed)
     }
 
     /// Скачать, декодировать и вывести mp3 в aplay (фоновый поток).
@@ -902,7 +995,7 @@ impl Player {
                 let end = match decoder.next_frame() {
                     Ok(frame) => {
                         rate = frame.sample_rate as usize;
-                        mix_into(&frame, &mut pcm);
+                        append_stereo(&frame, &mut pcm);
                         false
                     }
                     Err(minimp3::Error::Eof) => true,
@@ -911,12 +1004,13 @@ impl Player {
                         return Err(format!("декодирование MP3: {e}"));
                     }
                 };
-                if !end && pcm.len() < rate / 2 { continue; }
-                let duration = pcm.len() as f64 / rate as f64;
+                let frames = pcm.len() / OUT_CHANNELS;
+                if !end && frames < rate / 2 { continue; }
+                let duration = frames as f64 / rate as f64;
                 if skip < duration {
                     if output.is_none() {
                         trace.phase("aplay-open", None);
-                        output = AplaySink::spawn(&self, gen_id, spawn_aplay)?;
+                        output = AplaySink::open(&self, gen_id, spawn_aplay);
                     }
                     let Some(sink) = output.as_mut() else { return Ok(false) };
                     write_pcm(sink, &pcm, rate, skip, &current, trace)
@@ -928,6 +1022,10 @@ impl Player {
                 if end { break; }
             }
             if output.is_none() { return Err("нет данных MP3 для воспроизведения".into()); }
+            if let Some(sink) = output.as_mut() {
+                sink.finish(trace, &current)
+                    .map_err(|e| format!("запись в aplay: {e}"))?;
+            }
             trace.phase("eof", None);
             drop(output);
             Ok(true)
@@ -1010,7 +1108,7 @@ impl Player {
             })?;
             if output.is_none() {
                 trace.phase("aplay-open", None);
-                output = AplaySink::spawn(&self, gen_id, spawn_aplay)?;
+                output = AplaySink::open(&self, gen_id, spawn_aplay);
             }
             let Some(sink) = output.as_mut() else { return Ok(()) };
             let start_secs = if seg == start_seg { skip_in_first } else { 0.0 };
@@ -1023,6 +1121,10 @@ impl Player {
             Ok(())
         })?;
         if current() { return Ok(()); }
+        if let Some(sink) = output.as_mut() {
+            sink.finish(trace, &current)
+                .map_err(|e| format!("запись в aplay: {e}"))?;
+        }
         trace.phase("eof", None);
         drop(output);
 
@@ -1048,6 +1150,7 @@ impl Player {
                 self.refill_for(Some(gen_id));
             } else if at_end {
                 self.set_failed_locked(0.0, false);
+                self.emit_state_locked(&mut gate);
             }
         }
         false
@@ -1175,13 +1278,15 @@ fn pipe_segments<T: Send>(
     })
 }
 
-/// Потоковый вывод в aplay. Право запустить дочерний процесс принадлежит
-/// только текущему поколению; отмена и публикация PID идут под одним замком.
-type AplayStart = fn() -> Result<(Child, ChildStdin), String>;
+/// Потоковый вывод в aplay (с маршрутизацией `music.pcm` для мультирума,
+/// стереопары, Room EQ и Bluetooth A2DP). Право запустить дочерний процесс
+/// принадлежит только текущему поколению; отмена и публикация PID идут под одним замком.
+type AplayStart = fn(Option<&str>) -> Result<(Child, ChildStdin), String>;
 
 struct AplaySink<'a> {
-    child: Child,
-    w: ChildStdin,
+    child: Option<(Child, ChildStdin)>,
+    device: Option<String>,
+    room: RoomOutput<'a>,
     player: &'a Player,
     generation: u32,
     start: AplayStart,
@@ -1190,15 +1295,34 @@ struct AplaySink<'a> {
 }
 
 impl<'a> AplaySink<'a> {
+    fn open(player: &'a Player, generation: u32, start: AplayStart) -> Option<Self> {
+        let _gate = player.aplay_gate.lock().unwrap();
+        if player.generation.load(Ordering::SeqCst) != generation {
+            return None;
+        }
+        Some(Self {
+            child: None,
+            device: None,
+            room: RoomOutput::new(player.bridge.as_ref()),
+            player,
+            generation,
+            start,
+            ready: false,
+            gain: player.target_gain(),
+        })
+    }
+
+    #[cfg(test)]
     fn spawn(player: &'a Player, generation: u32, start: AplayStart) -> Result<Option<Self>, String> {
         let mut gate = player.aplay_gate.lock().unwrap();
         if player.generation.load(Ordering::SeqCst) != generation {
             return Ok(None);
         }
-        let (child, stdin) = Self::start_child(player, &mut gate, start)?;
+        let (child, stdin) = Self::start_child(player, &mut gate, start, None)?;
         Ok(Some(Self {
-            child,
-            w: stdin,
+            child: Some((child, stdin)),
+            device: None,
+            room: RoomOutput::new(player.bridge.as_ref()),
             player,
             generation,
             start,
@@ -1208,12 +1332,11 @@ impl<'a> AplaySink<'a> {
     }
 
     fn start_child(
-        player: &Player, gate: &mut AplayControl, start: AplayStart,
+        player: &Player, gate: &mut AplayControl, start: AplayStart, device: Option<&str>,
     ) -> Result<(Child, ChildStdin), String> {
-        let (mut child, stdin) = start()?;
-        // 64 КиБ уже записанного PCM задерживают приглушение почти на 0,7 с, а 8 КиБ (~85 мс)
-        // слишком малы при коротком аппаратном буфере dmix. 32 КиБ (~340 мс) сохраняют быстрый
-        // отклик приглушения и защищают от провалов. Если Linux не меняет размер, оставляем штатный.
+        let (mut child, stdin) = start(device)?;
+        // 64 КиБ (~341 мс при 48 кГц стерео) сохраняют быстрый отклик приглушения
+        // и защищают от провалов при коротком аппаратном буфере dmix.
         #[cfg(target_os = "linux")]
         if player.talk_mode() == TalkMode::Duck {
             use std::os::fd::AsRawFd;
@@ -1238,26 +1361,119 @@ impl<'a> AplaySink<'a> {
         Ok((child, stdin))
     }
 
+    fn ensure_child(&mut self, device: Option<&str>) -> io::Result<bool> {
+        if self.is_cancelled() {
+            return Ok(false);
+        }
+        if self.child.is_some() && self.device.as_deref() == device {
+            return Ok(true);
+        }
+        let mut gate = self.player.aplay_gate.lock().unwrap();
+        if self.is_cancelled() {
+            return Ok(false);
+        }
+        if let Some((mut old_child, old_stdin)) = self.child.take() {
+            drop(old_stdin);
+            let pid = old_child.id();
+            gate.mark_expected_stop(pid);
+            self.clear_owned_pid_for(pid, &mut gate);
+            kill_child(&mut old_child);
+        }
+        let (child, stdin) = Self::start_child(self.player, &mut gate, self.start, device)
+            .map_err(io::Error::other)?;
+        self.child = Some((child, stdin));
+        self.device = device.map(str::to_owned);
+        Ok(true)
+    }
+
+    fn write_pcm_chunk(
+        &mut self,
+        stereo_pcm: &[u8],
+        trace: &Trace,
+        cancel: &dyn Fn() -> bool,
+    ) -> io::Result<()> {
+        if stereo_pcm.is_empty() || cancel() {
+            return Ok(());
+        }
+        let routed = self.room.route(stereo_pcm);
+        if cancel() {
+            return Ok(());
+        }
+        let bytes = routed.as_deref().unwrap_or(stereo_pcm);
+        if bytes.is_empty() {
+            if !self.room.paced() {
+                // Защита от холостого прокручивания трека, если ядро приняло
+                // поток без локального вывода и без собственного темпирования.
+                let total = Duration::from_secs_f64(stereo_pcm.len() as f64 / OUT_BYTES_PER_SEC as f64);
+                let deadline = Instant::now() + total;
+                while !cancel() {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    std::thread::sleep(rem.min(Duration::from_millis(20)));
+                }
+            }
+            return Ok(());
+        }
+        let device = self.room.device().map(str::to_owned);
+        if !self.ensure_child(device.as_deref())? {
+            return Ok(());
+        }
+        trace.write_start();
+        let result = self.write_all(bytes);
+        trace.write_end((result.is_ok() && !cancel()).then_some(bytes.len()));
+        result
+    }
+
+    fn finish(&mut self, trace: &Trace, cancel: &dyn Fn() -> bool) -> io::Result<()> {
+        while self.room.active() && !cancel() {
+            let Some(tail) = self.room.route(&[]) else {
+                break;
+            };
+            if cancel() {
+                break;
+            }
+            if !tail.is_empty() {
+                let device = self.room.device().map(str::to_owned);
+                if !self.ensure_child(device.as_deref())? {
+                    break;
+                }
+                trace.write_start();
+                let result = self.write_all(&tail);
+                trace.write_end((result.is_ok() && !cancel()).then_some(tail.len()));
+                result?;
+            }
+        }
+        Ok(())
+    }
+
     /// Повторить один раз только для активного потока.
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
         if self.is_cancelled() {
             return Ok(());
         }
-        let result = match self.w.write_all(bytes) {
+        let Some((_, w)) = self.child.as_mut() else {
+            return Ok(());
+        };
+        let result = match w.write_all(bytes) {
             Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {
                 if !self.restart()? || self.is_cancelled() {
                     return Ok(());
                 }
-                let result = self.w.write_all(bytes);
+                let Some((_, w)) = self.child.as_mut() else {
+                    return Ok(());
+                };
+                let result = w.write_all(bytes);
                 if result.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::BrokenPipe) {
                     let player = self.player;
                     let mut gate = player.aplay_gate.lock().unwrap();
                     if self.is_cancelled() {
                         return Ok(());
                     }
-                    if self.log_closed("повторная запись не удалась") {
+                    if let Some(pid) = self.log_closed("повторная запись не удалась") {
                         // try_wait уже забрал ребёнка: больше не посылаем сигналы по его PID.
-                        self.clear_owned_pid(&mut gate);
+                        self.clear_owned_pid_for(pid, &mut gate);
                     }
                 }
                 result
@@ -1275,29 +1491,29 @@ impl<'a> AplaySink<'a> {
         self.player.generation.load(Ordering::SeqCst) != self.generation
     }
 
-    fn log_closed(&mut self, action: &str) -> bool {
-        let pid = self.child.id();
-        match self.child.try_wait() {
+    fn log_closed(&mut self, action: &str) -> Option<u32> {
+        let (child, _) = self.child.as_mut()?;
+        let pid = child.id();
+        match child.try_wait() {
             Ok(Some(status)) => {
                 eprintln!("vkpymusic: aplay pid={pid} закрыл stdin: {status}; {action}");
-                true
+                Some(pid)
             }
             Ok(None) => {
                 eprintln!("vkpymusic: aplay pid={pid} закрыл stdin до выхода; {action}");
-                false
+                None
             }
             Err(e) => {
                 eprintln!("vkpymusic: aplay pid={pid} закрыл stdin; статус недоступен: {e}; {action}");
-                false
+                None
             }
         }
     }
 
-    fn clear_owned_pid(&self, gate: &mut AplayControl) {
+    fn clear_owned_pid_for(&self, pid: u32, gate: &mut AplayControl) {
         if self.is_cancelled() {
             return;
         }
-        let pid = self.child.id();
         if self.player.aplay_pid.compare_exchange(pid, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok()
             && gate.stderr_stop.as_ref().is_some_and(|(owner, _)| *owner == pid)
         {
@@ -1312,37 +1528,44 @@ impl<'a> AplaySink<'a> {
             return Ok(false);
         }
         self.log_closed("перезапускаю после broken pipe");
-        self.clear_owned_pid(&mut gate);
-        kill_child(&mut self.child);
-        let (child, stdin) = Self::start_child(player, &mut gate, self.start).map_err(|e| {
-            io::Error::new(io::ErrorKind::BrokenPipe, format!("не удалось перезапустить aplay: {e}"))
-        })?;
-        self.child = child;
-        self.w = stdin;
+        if let Some((mut old_child, old_stdin)) = self.child.take() {
+            drop(old_stdin);
+            self.clear_owned_pid_for(old_child.id(), &mut gate);
+            kill_child(&mut old_child);
+        }
+        let (child, stdin) =
+            Self::start_child(player, &mut gate, self.start, self.device.as_deref()).map_err(|e| {
+                io::Error::new(io::ErrorKind::BrokenPipe, format!("не удалось перезапустить aplay: {e}"))
+            })?;
+        self.child = Some((child, stdin));
         Ok(true)
     }
 }
 
 impl AplaySink<'_> {
     fn mark_expected_stop(&self) {
+        let Some((child, _)) = &self.child else { return };
         let mut gate = self.player.aplay_gate.lock().unwrap();
         if !self.is_cancelled() {
-            gate.mark_expected_stop(self.child.id());
+            gate.mark_expected_stop(child.id());
         }
     }
 }
 
 impl Drop for AplaySink<'_> {
     fn drop(&mut self) {
+        let Some((mut child, stdin)) = self.child.take() else { return };
+        drop(stdin);
+        let pid = child.id();
         let mut gate = self.player.aplay_gate.lock().unwrap();
-        gate.mark_expected_stop(self.child.id());
-        self.clear_owned_pid(&mut gate);
+        gate.mark_expected_stop(pid);
+        self.clear_owned_pid_for(pid, &mut gate);
         if self.is_cancelled() {
             // Отменённый поток уже не владелец, его очистка не нужна новой сессии.
             drop(gate);
-            kill_child(&mut self.child);
+            kill_child(&mut child);
         } else {
-            kill_child(&mut self.child);
+            kill_child(&mut child);
         }
     }
 }
@@ -1375,41 +1598,68 @@ fn kill_child(child: &mut Child) {
 }
 
 // Ограничиваем скорость изменения усиления, включая границы сегментов HLS.
-fn scale_sample(sample: i16, gain: &mut f32, target: f32) -> i16 {
+#[inline]
+fn step_gain(gain: &mut f32, target: f32) -> f32 {
     const STEP: f32 = 1.0 / (OUT_RATE / 5) as f32;
     *gain += (target - *gain).clamp(-STEP, STEP);
-    (sample as f32 * *gain).round() as i16
+    *gain
 }
 
-/// Линейная интерполяция одного выходного сэмпла для `sample_rate` → `OUT_RATE`.
+#[cfg(test)]
+fn scale_sample(sample: i16, gain: &mut f32, target: f32) -> i16 {
+    let g = step_gain(gain, target);
+    (sample as f32 * g).round() as i16
+}
+
 #[inline]
-fn resample_linear(acc: &[i16], i: u64, sample_rate: usize) -> i16 {
-    let last = acc.len() - 1;
+fn scale_stereo_frame(l: i16, r: i16, gain: &mut f32, target: f32) -> (i16, i16) {
+    let g = step_gain(gain, target);
+    ((l as f32 * g).round() as i16, (r as f32 * g).round() as i16)
+}
+
+#[inline]
+fn lerp_i16(s0: i16, s1: i16, rem: i64, out_rate: i64) -> i16 {
+    let s0 = s0 as i64;
+    let diff = (s1 as i64 - s0) * rem;
+    let half = out_rate / 2;
+    let rounded = if diff >= 0 {
+        (diff + half) / out_rate
+    } else {
+        (diff - half) / out_rate
+    };
+    (s0 + rounded).clamp(i16::MIN as i64, i16::MAX as i64) as i16
+}
+
+/// Линейная интерполяция одного выходного стерео-кадра для `sample_rate` → `OUT_RATE`.
+/// `acc` хранит чередующиеся сэмплы `[L0, R0, L1, R1, ...]`.
+#[inline]
+fn resample_stereo_linear(acc: &[i16], i: u64, sample_rate: usize) -> (i16, i16) {
+    let last = (acc.len() / OUT_CHANNELS) - 1;
     if sample_rate == OUT_RATE {
-        return acc[(i as usize).min(last)];
+        let base = (i as usize).min(last) * OUT_CHANNELS;
+        return (acc[base], acc[base + 1]);
     }
     let out_rate = OUT_RATE as u64;
     let num = i * sample_rate as u64;
     let idx = (num / out_rate) as usize;
     let rem = (num % out_rate) as i64;
-    let s0 = acc[idx.min(last)] as i64;
+    let base = idx.min(last) * OUT_CHANNELS;
+    let l0 = acc[base];
+    let r0 = acc[base + 1];
     if rem == 0 || idx >= last {
-        return s0 as i16;
+        return (l0, r0);
     }
-    let s1 = acc[idx + 1] as i64;
-    let diff = (s1 - s0) * rem;
-    let half = (out_rate / 2) as i64;
-    let rounded = if diff >= 0 {
-        (diff + half) / out_rate as i64
-    } else {
-        (diff - half) / out_rate as i64
-    };
-    (s0 + rounded).clamp(i16::MIN as i64, i16::MAX as i64) as i16
+    let next = (idx + 1) * OUT_CHANNELS;
+    (
+        lerp_i16(l0, acc[next], rem, out_rate as i64),
+        lerp_i16(r0, acc[next + 1], rem, out_rate as i64),
+    )
 }
 
-/// Ресемплировать моно PCM s16 до OUT_RATE (линейная интерполяция) и записать в aplay через `sink`.
+/// Ресемплировать стерео PCM s16 до OUT_RATE (линейная интерполяция) и записать
+/// в `sink` (с маршрутизацией через `music.pcm` и выводом в `aplay`).
 /// `start_secs` — с какой позиции начать (перемотка). `cancel` — проверка
-/// отмены (поколение), вызывается раз на буфер (~43 мс), а не на каждый сэмпл.
+/// отмены (поколение), вызывается раз на буфер (~43 мс), а не на каждый кадр.
 fn write_pcm(
     sink: &mut AplaySink,
     acc: &[i16],
@@ -1418,41 +1668,39 @@ fn write_pcm(
     cancel: &dyn Fn() -> bool,
     trace: &Trace,
 ) -> std::io::Result<()> {
-    if acc.is_empty() || sample_rate == 0 || cancel() {
+    let in_frames = acc.len() / OUT_CHANNELS;
+    if in_frames == 0 || sample_rate == 0 || cancel() {
         return Ok(());
     }
-    // Число выходных сэмплов зависит от соотношения частот: при апсемплинге
+    // Число выходных кадров зависит от соотношения частот: при апсемплинге
     // (44.1 кГц → 48 кГц) их больше, чем входных. Считаем по формуле, иначе
     // хвост трека обрезался.
-    let out_total = acc.len() as u64 * OUT_RATE as u64 / sample_rate as u64;
+    let out_total = in_frames as u64 * OUT_RATE as u64 / sample_rate as u64;
     let start_out = (start_secs.max(0.0) * OUT_RATE as f64) as u64;
     let mut i = start_out;
     let mut out_buf = Vec::with_capacity(WRITE_CHUNK_BYTES);
     let mut target = sink.player.target_gain();
     while i < out_total {
-        let s = resample_linear(acc, i, sample_rate);
-        let s = if target == 1.0 && sink.gain == 1.0 { s } else {
-            scale_sample(s, &mut sink.gain, target)
+        let (l, r) = resample_stereo_linear(acc, i, sample_rate);
+        let (l, r) = if target == 1.0 && sink.gain == 1.0 {
+            (l, r)
+        } else {
+            scale_stereo_frame(l, r, &mut sink.gain, target)
         };
-        out_buf.extend_from_slice(&s.to_le_bytes());
+        out_buf.extend_from_slice(&l.to_le_bytes());
+        out_buf.extend_from_slice(&r.to_le_bytes());
         i += 1;
         if out_buf.len() >= WRITE_CHUNK_BYTES {
             if cancel() {
                 return Ok(());
             }
-            trace.write_start();
-            let result = sink.write_all(&out_buf);
-            trace.write_end((result.is_ok() && !cancel()).then_some(out_buf.len()));
-            result?;
+            sink.write_pcm_chunk(&out_buf, trace, cancel)?;
             out_buf.clear();
             target = sink.player.target_gain();
         }
     }
     if !out_buf.is_empty() && !cancel() {
-        trace.write_start();
-        let result = sink.write_all(&out_buf);
-        trace.write_end((result.is_ok() && !cancel()).then_some(out_buf.len()));
-        result?;
+        sink.write_pcm_chunk(&out_buf, trace, cancel)?;
     }
     Ok(())
 }
@@ -1526,12 +1774,13 @@ fn aplay_path() -> &'static str {
     "aplay"
 }
 
-fn aplay_args() -> [String; 10] {
+fn aplay_args(device: Option<&str>) -> [String; 10] {
+    let dev = device.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("default");
     // Без `-q`: в alsa-utils `quiet_mode` подавляет `underrun!!!` в stderr,
     // делая диагностику провалов слепой. Штатный баннер фильтруем в `log_aplay_stderr`.
     [
         "-D".into(),
-        "default".into(),
+        dev.into(),
         "-t".into(),
         "raw".into(),
         "-f".into(),
@@ -1539,18 +1788,18 @@ fn aplay_args() -> [String; 10] {
         "-r".into(),
         OUT_RATE.to_string(),
         "-c".into(),
-        "1".into(),
+        OUT_CHANNELS.to_string(),
     ]
 }
 
-fn spawn_aplay() -> Result<(Child, ChildStdin), String> {
+fn spawn_aplay(device: Option<&str>) -> Result<(Child, ChildStdin), String> {
     let exe = aplay_path();
     let mut cmd = Command::new(exe);
     if exe == "aplay" && std::env::var_os("PATH").is_none() {
         // Ядро запускает Rust-плагин с env_clear(); без PATH поиск "aplay" всегда падает.
         cmd.env("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
     }
-    cmd.args(aplay_args())
+    cmd.args(aplay_args(device))
     .stdin(Stdio::piped())
     .stdout(Stdio::null())
     .stderr(Stdio::piped());
@@ -1665,21 +1914,28 @@ fn expected_stop_eintr(line: &str, stopping: &AtomicBool) -> bool {
         && detail == "write error: Interrupted system call"
 }
 
-fn mix_into(frame: &Mp3Frame, acc: &mut Vec<i16>) {
+fn append_stereo(frame: &Mp3Frame, acc: &mut Vec<i16>) {
     match frame.channels {
-        1 => acc.extend_from_slice(&frame.data),
-        2 => {
-            for ch in frame.data.chunks_exact(2) {
-                let l = ch[0] as i32;
-                let r = ch[1] as i32;
-                acc.push(((l + r) / 2) as i16);
+        1 => {
+            acc.reserve(frame.data.len() * 2);
+            for &s in &frame.data {
+                acc.push(s);
+                acc.push(s);
             }
         }
-        _ => acc.extend_from_slice(&frame.data),
+        2 => acc.extend_from_slice(&frame.data),
+        n if n > 2 => {
+            acc.reserve((frame.data.len() / n) * 2);
+            for ch in frame.data.chunks_exact(n) {
+                acc.push(ch[0]);
+                acc.push(ch[1]);
+            }
+        }
+        _ => {}
     }
 }
 
-/// Декодировать прямой mp3 в моно PCM s16. Возвращает (pcm, sample_rate).
+/// Декодировать прямой mp3 в чередующийся стерео PCM s16. Возвращает (pcm, sample_rate).
 fn decode_mp3(body: &[u8]) -> Result<(Vec<i16>, usize), String> {
     let mut dec = Decoder::new(body);
     let mut acc: Vec<i16> = Vec::new();
@@ -1690,7 +1946,7 @@ fn decode_mp3(body: &[u8]) -> Result<(Vec<i16>, usize), String> {
             Ok(f) => {
                 saw = true;
                 sample_rate = f.sample_rate as usize;
-                mix_into(&f, &mut acc);
+                append_stereo(&f, &mut acc);
             }
             Err(minimp3::Error::Eof) => break,
             Err(e) => return Err(format!("декодирование mp3: {e}")),
@@ -1702,7 +1958,7 @@ fn decode_mp3(body: &[u8]) -> Result<(Vec<i16>, usize), String> {
     Ok((acc, sample_rate))
 }
 
-/// Декодировать ADTS-AAC в моно PCM s16 через symphonia.
+/// Декодировать ADTS-AAC в чередующийся стерео PCM s16 через symphonia.
 fn decode_aac(audio: &[u8]) -> Result<(Vec<i16>, usize), String> {
     let hint = symphonia::core::probe::Hint::new();
     let mss = symphonia::default::get_probe()
@@ -1745,7 +2001,7 @@ fn decode_aac(audio: &[u8]) -> Result<(Vec<i16>, usize), String> {
         let decoded = decoder
             .decode(&packet)
             .map_err(|e| format!("AAC: декодирование: {e}"))?;
-        pcm.extend(decoded_to_mono(&decoded));
+        decoded_to_stereo(&decoded, &mut pcm);
     }
 
     if pcm.is_empty() {
@@ -1754,44 +2010,51 @@ fn decode_aac(audio: &[u8]) -> Result<(Vec<i16>, usize), String> {
     Ok((pcm, sample_rate))
 }
 
-/// Свести декодированный кадр AAC в моно PCM s16.
-fn decoded_to_mono(buf: &symphonia::core::audio::AudioBufferRef) -> Vec<i16> {
+/// Извлечь нормализованный сэмпл `[-1.0, 1.0]` из канала `ch` кадра `f`.
+fn sample_at(buf: &symphonia::core::audio::AudioBufferRef, ch: usize, f: usize) -> f64 {
     use symphonia::core::audio::{AudioBufferRef as R, Signal};
-
-    let frames = buf.frames();
-    let n_ch = buf.spec().channels.count() as usize;
-    let mut out = Vec::with_capacity(frames);
-    for f in 0..frames {
-        let mut sum = 0.0f64;
-        for ch in 0..n_ch {
-            let s = match buf {
-                R::F32(b) => b.chan(ch).get(f).copied().unwrap_or(0.0) as f64,
-                R::F64(b) => b.chan(ch).get(f).copied().unwrap_or(0.0) as f64,
-                R::S16(b) => i16_to_f64(b.chan(ch).get(f).copied().unwrap_or(0)),
-                R::S32(b) => i32_to_f64(b.chan(ch).get(f).copied().unwrap_or(0)),
-                R::S24(b) => {
-                    let v = b.chan(ch).get(f).copied().unwrap_or_else(|| {
-                        symphonia::core::sample::i24(0)
-                    });
-                    (v.0 as f64) / 8388608.0
-                }
-                R::S8(b) => i8_to_f64(b.chan(ch).get(f).copied().unwrap_or(0)),
-                R::U8(b) => u8_to_f64(b.chan(ch).get(f).copied().unwrap_or(0)),
-                R::U16(b) => u16_to_f64(b.chan(ch).get(f).copied().unwrap_or(0)),
-                R::U24(b) => {
-                    let v = b.chan(ch).get(f).copied().unwrap_or_else(|| {
-                        symphonia::core::sample::u24(0)
-                    });
-                    ((v.0 as f64) - 8388608.0) / 8388608.0
-                }
-                R::U32(b) => u32_to_f64(b.chan(ch).get(f).copied().unwrap_or(0)),
-            };
-            sum += s;
+    match buf {
+        R::F32(b) => b.chan(ch).get(f).copied().unwrap_or(0.0) as f64,
+        R::F64(b) => b.chan(ch).get(f).copied().unwrap_or(0.0) as f64,
+        R::S16(b) => i16_to_f64(b.chan(ch).get(f).copied().unwrap_or(0)),
+        R::S32(b) => i32_to_f64(b.chan(ch).get(f).copied().unwrap_or(0)),
+        R::S24(b) => {
+            let v = b.chan(ch).get(f).copied().unwrap_or_else(|| {
+                symphonia::core::sample::i24(0)
+            });
+            (v.0 as f64) / 8388608.0
         }
-        let avg = if n_ch > 0 { sum / n_ch as f64 } else { 0.0 };
-        out.push((avg.clamp(-1.0, 1.0) * 32767.0) as i16);
+        R::S8(b) => i8_to_f64(b.chan(ch).get(f).copied().unwrap_or(0)),
+        R::U8(b) => u8_to_f64(b.chan(ch).get(f).copied().unwrap_or(0)),
+        R::U16(b) => u16_to_f64(b.chan(ch).get(f).copied().unwrap_or(0)),
+        R::U24(b) => {
+            let v = b.chan(ch).get(f).copied().unwrap_or_else(|| {
+                symphonia::core::sample::u24(0)
+            });
+            ((v.0 as f64) - 8388608.0) / 8388608.0
+        }
+        R::U32(b) => u32_to_f64(b.chan(ch).get(f).copied().unwrap_or(0)),
     }
-    out
+}
+
+/// Записать декодированный кадр AAC как чередующийся стерео PCM s16 (`[L, R, ...]`).
+fn decoded_to_stereo(buf: &symphonia::core::audio::AudioBufferRef, out: &mut Vec<i16>) {
+    let frames = buf.frames();
+    let n_ch = buf.spec().channels.count();
+    if n_ch == 0 || frames == 0 {
+        return;
+    }
+    out.reserve(frames * OUT_CHANNELS);
+    for f in 0..frames {
+        let l = (sample_at(buf, 0, f).clamp(-1.0, 1.0) * 32767.0) as i16;
+        let r = if n_ch >= 2 {
+            (sample_at(buf, 1, f).clamp(-1.0, 1.0) * 32767.0) as i16
+        } else {
+            l
+        };
+        out.push(l);
+        out.push(r);
+    }
 }
 
 fn i16_to_f64(v: i16) -> f64 {
@@ -1911,12 +2174,20 @@ mod tests {
 
     #[test]
     fn aplay_starts_without_quiet_and_filters_only_benign_stderr() {
-        let args = aplay_args();
+        let args = aplay_args(None);
         assert!(!args.iter().any(|a| a == "-q" || a == "--quiet"));
+        assert_eq!(args[0], "-D");
+        assert_eq!(args[1], "default");
+        assert_eq!(args[8], "-c");
+        assert_eq!(args[9], "2");
+        let bt_args = aplay_args(Some("bluealsa:DEV=11:22"));
+        assert_eq!(bt_args[1], "bluealsa:DEV=11:22");
+        let blank_args = aplay_args(Some("   "));
+        assert_eq!(blank_args[1], "default");
 
         let stopping = AtomicBool::new(false);
         assert!(ignore_aplay_stderr(
-            "Playing raw data 'stdin' : Signed 16 bit Little Endian, Rate 48000 Hz, Mono",
+            "Playing raw data 'stdin' : Signed 16 bit Little Endian, Rate 48000 Hz, Stereo",
             &stopping
         ));
         assert!(!ignore_aplay_stderr("underrun!!! (at least 210.500 ms long)", &stopping));
@@ -1967,19 +2238,72 @@ mod tests {
     }
 
     #[test]
-    fn linear_resampler_passes_48k_and_interpolates_upsampling() {
-        let ramp = [0i16, 1000, 2000, -1000];
-        assert_eq!(resample_linear(&ramp, 0, OUT_RATE), 0);
-        assert_eq!(resample_linear(&ramp, 1, OUT_RATE), 1000);
-        assert_eq!(resample_linear(&ramp, 3, OUT_RATE), -1000);
-        assert_eq!(resample_linear(&ramp, 99, OUT_RATE), -1000);
+    fn linear_resampler_passes_48k_and_interpolates_stereo_upsampling() {
+        // Левый канал: 0, 1000, 2000, -1000; правый канал: 100, -100, 300, 500.
+        let stereo = [0i16, 100, 1000, -100, 2000, 300, -1000, 500];
+        assert_eq!(resample_stereo_linear(&stereo, 0, OUT_RATE), (0, 100));
+        assert_eq!(resample_stereo_linear(&stereo, 1, OUT_RATE), (1000, -100));
+        assert_eq!(resample_stereo_linear(&stereo, 3, OUT_RATE), (-1000, 500));
+        assert_eq!(resample_stereo_linear(&stereo, 99, OUT_RATE), (-1000, 500));
 
-        // 24 кГц → 48 кГц: нечётные индексы ровно посередине между соседними сэмплами.
-        assert_eq!(resample_linear(&ramp, 0, 24_000), 0);
-        assert_eq!(resample_linear(&ramp, 1, 24_000), 500);
-        assert_eq!(resample_linear(&ramp, 2, 24_000), 1000);
-        assert_eq!(resample_linear(&ramp, 3, 24_000), 1500);
-        assert_eq!(resample_linear(&ramp, 5, 24_000), 500);
+        // 24 кГц → 48 кГц: нечётные кадры ровно посередине для каждого канала отдельно.
+        assert_eq!(resample_stereo_linear(&stereo, 0, 24_000), (0, 100));
+        assert_eq!(resample_stereo_linear(&stereo, 1, 24_000), (500, 0));
+        assert_eq!(resample_stereo_linear(&stereo, 2, 24_000), (1000, -100));
+        assert_eq!(resample_stereo_linear(&stereo, 3, 24_000), (1500, 100));
+        assert_eq!(resample_stereo_linear(&stereo, 5, 24_000), (500, 400));
+    }
+
+    #[test]
+    fn append_stereo_duplicates_mono_and_preserves_stereo() {
+        let mut pcm = Vec::new();
+        let mono = Mp3Frame {
+            data: vec![10, -20],
+            sample_rate: 44100,
+            channels: 1,
+            layer: 3,
+            bitrate: 128,
+        };
+        append_stereo(&mono, &mut pcm);
+        assert_eq!(pcm, vec![10, 10, -20, -20]);
+
+        pcm.clear();
+        let stereo = Mp3Frame {
+            data: vec![10, 20, -30, 40],
+            sample_rate: 44100,
+            channels: 2,
+            layer: 3,
+            bitrate: 320,
+        };
+        append_stereo(&stereo, &mut pcm);
+        assert_eq!(pcm, vec![10, 20, -30, 40]);
+    }
+
+    #[test]
+    fn player_pushes_music_state_on_lifecycle_transitions() {
+        let events = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let seen = Arc::clone(&events);
+        let bridge = HostBridge::from_handlers(
+            |_, _| Ok(Value::Null),
+            move |method, payload| {
+                seen.lock().unwrap().push((method.to_owned(), payload));
+            },
+        );
+        let player = Player::with_bridge(Some(bridge));
+        set_test_track(&player);
+        assert!(player.pause());
+        assert!(player.seek(6.0));
+        player.set_repeat(Repeat::One);
+        player.stop_and_clear();
+
+        let recorded = events.lock().unwrap();
+        assert_eq!(recorded.len(), 4);
+        assert!(recorded.iter().all(|(m, _)| m == "music.state"));
+        assert_eq!(recorded[0].1["paused"], true);
+        assert_eq!(recorded[0].1["playing"], false);
+        assert_eq!(recorded[1].1["pos"], 6.0);
+        assert_eq!(recorded[2].1["repeat_mode"], "one");
+        assert_eq!(recorded[3].1["active"], false);
     }
 
     #[test]
@@ -2321,13 +2645,13 @@ mod tests {
         let player = Player::new();
         let stale = player.generation.load(Ordering::SeqCst);
         player.stop();
-        let outcome = AplaySink::spawn(&player, stale, || panic!("stale player spawned aplay"));
+        let outcome = AplaySink::spawn(&player, stale, |_| panic!("stale player spawned aplay"));
         assert!(outcome.unwrap().is_none());
         assert_eq!(player.aplay_pid.load(Ordering::SeqCst), 0);
     }
 
     #[cfg(unix)]
-    fn spawn_exiting_aplay() -> Result<(Child, ChildStdin), String> {
+    fn spawn_exiting_aplay(_device: Option<&str>) -> Result<(Child, ChildStdin), String> {
         let mut child = Command::new("sh")
             .args(["-c", "exit 7"])
             .stdin(Stdio::piped())
@@ -2345,16 +2669,19 @@ mod tests {
         let mut sink = AplaySink::spawn(&player, stale, spawn_exiting_aplay)
             .unwrap()
             .unwrap();
-        sink.start = || panic!("cancelled player restarted aplay");
+        sink.start = |_| panic!("cancelled player restarted aplay");
         player.stop();
-        sink.child.wait().unwrap();
+        sink.child.as_mut().unwrap().0.wait().unwrap();
         let active = player.generation.load(Ordering::SeqCst);
         let fresh = AplaySink::spawn(&player, active, spawn_exiting_aplay)
             .unwrap()
             .unwrap();
         assert!(!sink.restart().unwrap());
         drop(sink);
-        assert_eq!(player.aplay_pid.load(Ordering::SeqCst), fresh.child.id());
+        assert_eq!(
+            player.aplay_pid.load(Ordering::SeqCst),
+            fresh.child.as_ref().unwrap().0.id()
+        );
     }
 
     #[cfg(unix)]
@@ -2366,8 +2693,8 @@ mod tests {
             .unwrap()
             .unwrap();
         static RESTARTS: AtomicU32 = AtomicU32::new(0);
-        assert_eq!(sink.child.wait().unwrap().code(), Some(7));
-        sink.start = || {
+        assert_eq!(sink.child.as_mut().unwrap().0.wait().unwrap().code(), Some(7));
+        sink.start = |_| {
             RESTARTS.fetch_add(1, Ordering::SeqCst);
             let mut child = Command::new("sh")
                 .args(["-c", "exec cat >/dev/null"])
@@ -2377,9 +2704,12 @@ mod tests {
             let stdin = child.stdin.take().unwrap();
             Ok((child, stdin))
         };
-        sink.write_all(&[0, 0]).unwrap();
+        sink.write_all(&[0, 0, 0, 0]).unwrap();
         assert_eq!(RESTARTS.load(Ordering::SeqCst), 1);
-        assert_eq!(player.aplay_pid.load(Ordering::SeqCst), sink.child.id());
+        assert_eq!(
+            player.aplay_pid.load(Ordering::SeqCst),
+            sink.child.as_ref().unwrap().0.id()
+        );
     }
 
     fn set_test_track(player: &Player) {
@@ -2409,7 +2739,7 @@ mod tests {
         set_test_track(&player);
         player.queue.lock().unwrap().push_back(track("queued"));
         let generation = player.generation.load(Ordering::SeqCst);
-        let mut sink = AplaySink::spawn(&player, generation, || {
+        let mut sink = AplaySink::spawn(&player, generation, |_| {
             let mut child = Command::new("sh")
                 .args(["-c", "exec cat >/dev/null"])
                 .stdin(Stdio::piped())
@@ -2426,7 +2756,10 @@ mod tests {
         assert!(player.pcm_released());
         assert!(flag.load(Ordering::SeqCst));
         assert_eq!(player.aplay_pid.load(Ordering::SeqCst), 0);
-        assert!(sink.child.try_wait().unwrap().is_some(), "pause left the child running");
+        assert!(
+            sink.child.as_mut().unwrap().0.try_wait().unwrap().is_some(),
+            "pause left the child running"
+        );
         assert!(player.status().paused);
         assert!(player.pos() >= 4.0);
         let pos = player.pos();
@@ -2434,7 +2767,7 @@ mod tests {
         assert_eq!(player.pos(), pos);
         assert_eq!(player.queue_len(), 1);
         assert_eq!(player.current_track().unwrap().id, "current");
-        assert!(AplaySink::spawn(&player, generation, || panic!("stale spawn")).unwrap().is_none());
+        assert!(AplaySink::spawn(&player, generation, |_| panic!("stale spawn")).unwrap().is_none());
 
         assert!(player.seek(8.0));
         assert!(player.status().paused);
