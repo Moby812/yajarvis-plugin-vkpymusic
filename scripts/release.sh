@@ -84,6 +84,13 @@ pack() {
   else
     echo "WARN: нет curl-impersonate-$arch/ (нужны curl-impersonate и cacert.pem)" >&2
   fi
+  # Копируем собственную SVG-иконку, если она указана в plugin.json.
+  ICON="$(jq -r '.icon // ""' plugin.json)"
+  case "$ICON" in
+    *.svg)
+      cp "$ICON" "$out/$ICON"
+      ;;
+  esac
   # Подставляем правильный arch именно для этого архива!
   jq --arg a "$arch" '.arch = $a' plugin.json > "$out/plugin.json"
   jq -e --arg a "$arch" '.kind == "rust" and .api == 2 and .arch == $a' "$out/plugin.json" >/dev/null
@@ -91,10 +98,4 @@ pack() {
   echo "built $zipname"
 }
 
-# Сборка arm64: не прерываем скрипт при сбое, но сообщаем о нём.
-if pack "aarch64-unknown-linux-musl" "arm64"; then
-  :
-else
-  echo "WARN: сборка arm64 не удалась" >&2
-  exit 1
-fi
+pack "aarch64-unknown-linux-musl" "arm64"

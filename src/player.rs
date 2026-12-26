@@ -1463,6 +1463,11 @@ impl<'a> AplaySink<'a> {
                     }
                     std::thread::sleep(rem.min(Duration::from_millis(20)));
                 }
+                if !cancel() {
+                    trace.write_start();
+                    trace.write_end(Some(stereo_pcm.len()));
+                    self.mark_ready();
+                }
             }
             return Ok(());
         }
@@ -1508,7 +1513,15 @@ impl<'a> AplaySink<'a> {
         Ok(())
     }
 
-    /// Повторить один раз только для активного потока.
+    fn mark_ready(&mut self) {
+        if !self.ready && !self.is_cancelled() {
+            self.ready = true;
+            self.player.cache.ready(self.generation);
+        }
+    }
+
+    /// Повторить запись для активного потока; при отказе внешнего устройства
+    /// (например, Bluetooth A2DP) вернуться к выводу по умолчанию.
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
         if self.is_cancelled() {
             return Ok(());
@@ -1516,33 +1529,47 @@ impl<'a> AplaySink<'a> {
         let Some((_, w)) = self.child.as_mut() else {
             return Ok(());
         };
-        let result = match w.write_all(bytes) {
-            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {
+        let mut result = w.write_all(bytes);
+        if result.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::BrokenPipe) {
+            match self.restart() {
+                Ok(false) => return Ok(()),
+                Ok(true) if self.is_cancelled() => return Ok(()),
+                Ok(true) => {
+                    if let Some((_, w)) = self.child.as_mut() {
+                        result = w.write_all(bytes);
+                    }
+                }
+                Err(err) if self.device.is_some() => {
+                    result = Err(err);
+                }
+                Err(err) => return Err(err),
+            }
+            if result.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::BrokenPipe)
+                && let Some(prev_device) = self.device.take()
+            {
+                eprintln!("vkpymusic: устройство «{prev_device}» недоступно, возвращаюсь к default");
+                self.room.clear_device();
                 if !self.restart()? || self.is_cancelled() {
                     return Ok(());
                 }
-                let Some((_, w)) = self.child.as_mut() else {
-                    return Ok(());
-                };
-                let result = w.write_all(bytes);
-                if result.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::BrokenPipe) {
-                    let player = self.player;
-                    let mut gate = player.aplay_gate.lock().unwrap();
-                    if self.is_cancelled() {
-                        return Ok(());
-                    }
-                    if let Some(pid) = self.log_closed("повторная запись не удалась") {
-                        // try_wait уже забрал ребёнка: больше не посылаем сигналы по его PID.
-                        self.clear_owned_pid_for(pid, &mut gate);
-                    }
+                if let Some((_, w)) = self.child.as_mut() {
+                    result = w.write_all(bytes);
                 }
-                result
             }
-            result => result,
-        };
-        if !self.ready && result.is_ok() && !self.is_cancelled() {
-            self.ready = true;
-            self.player.cache.ready(self.generation);
+            if result.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::BrokenPipe) {
+                let player = self.player;
+                let mut gate = player.aplay_gate.lock().unwrap();
+                if self.is_cancelled() {
+                    return Ok(());
+                }
+                if let Some(pid) = self.log_closed("повторная запись не удалась") {
+                    // try_wait уже забрал ребёнка: больше не посылаем сигналы по его PID.
+                    self.clear_owned_pid_for(pid, &mut gate);
+                }
+            }
+        }
+        if result.is_ok() {
+            self.mark_ready();
         }
         result
     }
@@ -3096,5 +3123,84 @@ mod tests {
             "loud mode should be ~-11 LUFS, got {}",
             rec_loud_mode.lufs
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn broken_pipe_on_bluetooth_device_falls_back_to_default_and_clears_cached_device() {
+        let bridge = HostBridge::from_handlers(
+            |_, _| Ok(json!({"active": false, "device": "bluealsa:DEV=AA:BB"})),
+            |_, _| {},
+        );
+        let player = Player::with_bridge(Some(bridge));
+        let generation = player.generation.load(Ordering::SeqCst);
+        static BT_ATTEMPTS: AtomicU32 = AtomicU32::new(0);
+        BT_ATTEMPTS.store(0, Ordering::SeqCst);
+        let mut sink = AplaySink::open(&player, generation, "bt", 0.0, |dev| {
+            if dev.is_some() {
+                if BT_ATTEMPTS.fetch_add(1, Ordering::SeqCst) == 0 {
+                    spawn_exiting_aplay(dev)
+                } else {
+                    Err("bluealsa device disconnected".into())
+                }
+            } else {
+                let mut child = Command::new("sh")
+                    .args(["-c", "exec cat >/dev/null"])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .map_err(|e| e.to_string())?;
+                let stdin = child.stdin.take().unwrap();
+                Ok((child, stdin))
+            }
+        })
+        .unwrap();
+        let trace = Trace::new(0.0, false);
+        // Первый зонд получает bluealsa; открываем дочерний процесс и дожидаемся его выхода.
+        assert!(sink.room.route(&[1, 2, 3, 4]).is_none());
+        assert_eq!(sink.room.device(), Some("bluealsa:DEV=AA:BB"));
+        assert!(sink.ensure_child(Some("bluealsa:DEV=AA:BB")).unwrap());
+        assert_eq!(sink.child.as_mut().unwrap().0.wait().unwrap().code(), Some(7));
+
+        // На BrokenPipe внешний bluealsa не поднимается -> плавный откат на default (None).
+        sink.write_pcm_chunk(&[5, 6, 7, 8], &trace, &|| false).unwrap();
+        assert_eq!(sink.device, None);
+        assert_eq!(sink.room.device(), None);
+        assert!(sink.ready);
+
+        // Следующий чанк остаётся на default и не дёргает отвалившееся устройство.
+        sink.write_pcm_chunk(&[9, 10, 11, 12], &trace, &|| false).unwrap();
+        assert_eq!(sink.device, None);
+        assert_eq!(BT_ATTEMPTS.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn unpaced_empty_pcm_advances_trace_while_paced_buffering_does_not_double_count() {
+        // 1. paced: true + пустой pcm (начальная буферизация мультирума) не дублирует trace.
+        let paced_bridge = HostBridge::from_handlers(
+            |_, _| Ok(json!({"active": true, "paced": true, "pcm": ""})),
+            |_, _| {},
+        );
+        let p1 = Player::with_bridge(Some(paced_bridge));
+        let g1 = p1.generation.load(Ordering::SeqCst);
+        let mut s1 = AplaySink::open(&p1, g1, "p1", 10.0, |_| panic!("should not spawn aplay")).unwrap();
+        let t1 = Trace::new(10.0, false);
+        s1.write_pcm_chunk(&vec![0u8; 1920], &t1, &|| false).unwrap();
+        assert_eq!(t1.position().0, 10.0);
+        assert!(!s1.ready);
+
+        // 2. paced: false + пустой pcm сам темпирует и продвигает trace/ready.
+        let unpaced_bridge = HostBridge::from_handlers(
+            |_, _| Ok(json!({"active": true, "paced": false, "pcm": ""})),
+            |_, _| {},
+        );
+        let p2 = Player::with_bridge(Some(unpaced_bridge));
+        let g2 = p2.generation.load(Ordering::SeqCst);
+        let mut s2 = AplaySink::open(&p2, g2, "p2", 10.0, |_| panic!("should not spawn aplay")).unwrap();
+        let t2 = Trace::new(10.0, false);
+        s2.write_pcm_chunk(&vec![0u8; 1920], &t2, &|| false).unwrap(); // 10 мс стерео PCM
+        assert!(t2.position().0 > 10.0);
+        assert!(s2.ready);
     }
 }

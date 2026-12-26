@@ -101,7 +101,10 @@ impl HostBridge {
 
 fn is_unavailable(err: &str) -> bool {
     let low = err.to_lowercase();
-    low.contains("недоступен") || low.contains("unsupported") || low.contains("завершился")
+    low.contains("недоступен")
+        || low.contains("не инициализирован")
+        || low.contains("unsupported")
+        || low.contains("завершился")
 }
 
 /// Маршрутизатор PCM 48 кГц стерео через `music.pcm` ядра YaJarvis.
@@ -109,7 +112,9 @@ fn is_unavailable(err: &str) -> bool {
 /// В одиночном режиме без Room EQ и мультирума опрашивает ядро раз в 350 мс,
 /// чтобы подхватить включение эквалайзера, стереопары или Bluetooth на лету.
 /// Если ядро старое (< 0.11.3) и отклоняет `music.pcm`, отключает зондирование
-/// на время текущего трека и продолжает локальный вывод.
+/// на время текущего трека и продолжает локальный вывод. При временном сбое
+/// вывода (пересборка группы, сетевой обрыв, таймаут RPC) переключается на
+/// локальный вывод и пробует вернуться в `music.pcm` через 350 мс со свежим `first: true`.
 pub(crate) struct RoomOutput<'a> {
     bridge: Option<&'a HostBridge>,
     active: bool,
@@ -117,6 +122,7 @@ pub(crate) struct RoomOutput<'a> {
     probe: Option<Instant>,
     first: bool,
     device: Option<String>,
+    transient_logged: bool,
 }
 
 impl<'a> RoomOutput<'a> {
@@ -128,6 +134,7 @@ impl<'a> RoomOutput<'a> {
             paced: true,
             first: true,
             device: None,
+            transient_logged: false,
         }
     }
 
@@ -141,6 +148,15 @@ impl<'a> RoomOutput<'a> {
 
     pub(crate) fn device(&self) -> Option<&str> {
         self.device.as_deref()
+    }
+
+    /// Сбросить кешированное устройство после ошибки вывода (например, обрыва
+    /// Bluetooth A2DP), чтобы не переоткрывать недоступное устройство до следующего зонда.
+    pub(crate) fn clear_device(&mut self) {
+        self.device = None;
+        if self.probe.is_some() {
+            self.probe = Some(Instant::now() + PROBE_INTERVAL);
+        }
     }
 
     /// Пропустить блок 48 кГц stereo S16_LE через ядро.
@@ -161,12 +177,32 @@ impl<'a> RoomOutput<'a> {
             "pcm": b64_encode(pcm),
         });
         self.first = false;
-        let Ok(reply) = bridge.call_rpc("music.pcm", params) else {
-            self.active = false;
-            self.paced = true;
-            self.probe = None;
-            self.device = None;
-            return None;
+        let reply = match bridge.call_rpc("music.pcm", params) {
+            Ok(reply) => {
+                self.transient_logged = false;
+                reply
+            }
+            Err(err) => {
+                self.active = false;
+                self.paced = true;
+                self.device = None;
+                if is_unavailable(&err) {
+                    self.probe = None;
+                } else {
+                    if !self.transient_logged {
+                        eprintln!(
+                            "vkpymusic: music.pcm временно недоступен ({err}), повторю через {} мс",
+                            PROBE_INTERVAL.as_millis()
+                        );
+                        self.transient_logged = true;
+                    }
+                    // Сбрасываем first=true, чтобы при восстановлении ядро пересоздало
+                    // PluginOutput вместо сломанного канала мультирума/EQ.
+                    self.first = true;
+                    self.probe = Some(now + PROBE_INTERVAL);
+                }
+                return None;
+            }
         };
         self.device = reply["device"]
             .as_str()
@@ -357,5 +393,52 @@ mod tests {
         // После отказа старого ядра больше не зондируем на этом треке.
         assert_eq!(out.route_at(&[1, 2, 3, 4], t0 + Duration::from_secs(5)), None);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn room_output_recovers_after_transient_music_pcm_error_with_fresh_first_flag() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        let bridge = HostBridge::from_handlers(
+            move |method, req| {
+                assert_eq!(method, "music.pcm");
+                let idx = seen.fetch_add(1, Ordering::SeqCst);
+                match idx {
+                    0 => {
+                        assert_eq!(req["first"], true);
+                        Ok(json!({"active": true, "paced": true, "pcm": b64_encode(&[1, 2, 3, 4])}))
+                    }
+                    1 => {
+                        assert_eq!(req["first"], false);
+                        Err("broken pipe".into())
+                    }
+                    2 => {
+                        assert_eq!(req["first"], true);
+                        Ok(json!({"active": true, "paced": true, "pcm": b64_encode(&[5, 6, 7, 8])}))
+                    }
+                    _ => panic!("unexpected call {idx}"),
+                }
+            },
+            |_, _| {},
+        );
+        let mut out = RoomOutput::new(Some(&bridge));
+        let t0 = Instant::now();
+        let frame = [1u8, 2, 3, 4];
+
+        assert_eq!(out.route_at(&frame, t0), Some(vec![1, 2, 3, 4]));
+        assert!(out.active());
+
+        // Временный сбой мультирума возвращает локальный fallback, не отключая повторную попытку.
+        assert_eq!(out.route_at(&frame, t0 + Duration::from_millis(40)), None);
+        assert!(!out.active());
+
+        // До истечения PROBE_INTERVAL не перегружаем ядро.
+        assert_eq!(out.route_at(&frame, t0 + Duration::from_millis(200)), None);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // Через PROBE_INTERVAL пробуем снова с first=true и возвращаемся в активный режим.
+        assert_eq!(out.route_at(&frame, t0 + Duration::from_millis(40) + PROBE_INTERVAL), Some(vec![5, 6, 7, 8]));
+        assert!(out.active());
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 }

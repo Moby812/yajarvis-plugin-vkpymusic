@@ -48,6 +48,13 @@ jobs:
           cp "curl-impersonate-$arch/curl-impersonate" "$out/curl-impersonate"
           cp "curl-impersonate-$arch/cacert.pem" "$out/cacert.pem"
           chmod +x "$out/curl-impersonate"
+          # Копируем собственную SVG-иконку, если она указана в plugin.json.
+          ICON="$(jq -r '.icon // ""' plugin.json)"
+          case "$ICON" in
+            *.svg)
+              cp "$ICON" "$out/$ICON"
+              ;;
+          esac
           jq --arg a "$arch" '.arch = $a' plugin.json > "$out/plugin.json"
           jq -e --arg a "$arch" '.kind == "rust" and .api == 2 and .arch == $a' "$out/plugin.json" >/dev/null
           (cd "$out" && zip -r "../../$zipname" .)
@@ -56,5 +63,29 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" jarvis-plugin-arm64.zip \
-            --title "${GITHUB_REF_NAME}" --generate-notes
+          VERSION="${GITHUB_REF_NAME#v}"
+          awk -v ver="$VERSION" '
+            { sub(/\r$/, "") }
+            /^##[[:space:]]+Версия[[:space:]]+/ {
+              if (found) exit
+              hdr = $0
+              sub(/^##[[:space:]]+Версия[[:space:]]+/, "", hdr)
+              sub(/[[:space:]]*$/, "", hdr)
+              if (hdr == ver) { found = 1; next }
+            }
+            found { lines[++n] = $0 }
+            END {
+              start = 1
+              while (start <= n && lines[start] ~ /^[[:space:]]*$/) start++
+              end = n
+              while (end >= start && lines[end] ~ /^[[:space:]]*$/) end--
+              for (i = start; i <= end; i++) print lines[i]
+            }
+          ' CHANGELOG.md > /tmp/release-notes.md
+          if [ -s /tmp/release-notes.md ]; then
+            gh release create "${GITHUB_REF_NAME}" jarvis-plugin-arm64.zip \
+              --title "${GITHUB_REF_NAME}" --notes-file /tmp/release-notes.md
+          else
+            gh release create "${GITHUB_REF_NAME}" jarvis-plugin-arm64.zip \
+              --title "${GITHUB_REF_NAME}" --generate-notes
+          fi
