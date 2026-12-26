@@ -1,7 +1,7 @@
 {
   "id": "vkpymusic",
   "name": "VKpyMusic",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "description": "Проигрывание музыки ВКонтакте прямо на колонке: поиск треков, «Мой микс», стерео, выравнивание громкости, мультирум/EQ/Bluetooth, запуск, пауза, стоп, громкость. Требуется VK-токен для аудио.",
   "author": "Moby812",
   "homepage": "https://github.com/Moby812/yajarvis-plugin-vkpymusic",
@@ -9,7 +9,7 @@
   "arch": "arm64",
   "api": 2,
   "category": "media",
-  "icon": "music",
+  "icon": "icon.svg",
   "provides": ["tools", "commands", "music", "events"],
   "permissions": ["music.pcm"],
   "min_core": "0.11.2",

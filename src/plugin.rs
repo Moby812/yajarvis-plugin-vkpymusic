@@ -532,6 +532,17 @@ impl PanelCtx<'_> {
         auth::forget_token(self.data_dir);
         auth::mark_logged_out(self.data_dir);
     }
+
+    /// Уборка при удалении плагина (`uninstall` RPC в YaJarvis 0.11.6+):
+    /// мягко гасим плеер и аудиовыход, очищаем секреты из памяти и удаляем файл токена
+    /// до того, как ядро остановит процесс и сотрёт папку плагина.
+    fn uninstall(&self) {
+        self.reset_session();
+        self.token.lock().unwrap().clear();
+        *self.creds.lock().unwrap() = Creds::default();
+        self.pending.lock().unwrap().clear();
+        auth::forget_token(self.data_dir);
+    }
 }
 
 fn handle_panel_action(params: &Value, ctx: &PanelCtx<'_>) -> Value {
@@ -858,6 +869,20 @@ impl Plugin for VkPlugin {
                         (op, args)
                     };
                     handle_music(op, &args, &player, &token, &creds, &data_dir, mix_queue, &library)
+                }
+                "uninstall" => {
+                    eprintln!("vkpymusic: получено уведомление uninstall, останавливаю плеер и очищаю сеанс");
+                    let ctx = PanelCtx {
+                        player: &player,
+                        token: &token,
+                        creds: &creds,
+                        pending: &pending_login,
+                        library: &library,
+                        dialog_pause: &dialog_pause,
+                        data_dir: &data_dir,
+                    };
+                    ctx.uninstall();
+                    Ok(Value::Null)
                 }
                 _ => Ok(Value::Null),
             })
@@ -2410,7 +2435,7 @@ mod tests {
     #[test]
     fn manifest_declares_api_2_min_core_permissions_and_panel_actions() {
         let manifest: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
-        assert_eq!(manifest["version"], "2.2.0");
+        assert_eq!(manifest["version"], "2.3.0");
         assert_eq!(manifest["api"], 2);
         assert_eq!(manifest["min_core"], "0.11.2");
         assert_eq!(manifest["permissions"], json!(["music.pcm"]));
@@ -2663,5 +2688,66 @@ mod tests {
         assert!(pending.lock().unwrap().password.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn uninstall_rpc_stops_player_and_scrubs_token_without_logout_marker() {
+        let dir = std::env::temp_dir().join(format!(
+            "vk-uninstall-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        auth::save_token(&dir, "user@example.com", "secret-tok");
+
+        let plugin = VkPlugin::with_data_dir(&Map::new(), dir.clone());
+        assert_eq!(current_token(&plugin.token), "secret-tok");
+        plugin.player.play_queue(sample_track(1), vec![sample_track(2)]);
+        plugin.library.lock().unwrap().remember_like("vktrack:1:42", true);
+        assert_eq!(plugin.player.queue_len(), 1);
+
+        let reply = plugin.request("uninstall", Value::Null).await.unwrap();
+        assert_eq!(reply, Value::Null);
+        assert!(current_token(&plugin.token).is_empty());
+        assert!(auth::load_any_token(&dir).is_none());
+        assert!(!auth::is_logged_out(&dir));
+        assert_eq!(plugin.player.queue_len(), 0);
+        assert!(!plugin.player.status().playing);
+        assert!(plugin.library.lock().unwrap().known_likes.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manifest_version_and_custom_svg_icon_pass_yajarvis_rules() {
+        let manifest: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
+        assert_eq!(manifest["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(manifest["icon"], "icon.svg");
+
+        let svg = include_str!("../icon.svg");
+        assert!(svg.len() <= 16 * 1024);
+        let low = svg.to_ascii_lowercase();
+        let head = low.trim_start();
+        assert!(head.starts_with("<svg") && low.contains("viewbox=\"0 0 24 24\""));
+        for banned in [
+            "<script", "javascript:", "<foreignobject", "<iframe", "<object", "<embed",
+            "<!entity", "<!doctype", "href=\"http", "href='http", "href=\"//", "href='//",
+            "url(http", "url(//", "url(\"http", "url('http", "@import",
+        ] {
+            assert!(!low.contains(banned), "banned SVG token: {banned}");
+        }
+        // Повторяем проверку ядра YaJarvis на обработчики событий on<letters>=.
+        let bytes = low.as_bytes();
+        for i in 1..bytes.len().saturating_sub(2) {
+            if bytes[i - 1].is_ascii_whitespace() && bytes[i] == b'o' && bytes[i + 1] == b'n' {
+                let rest = &bytes[i + 2..];
+                let letters = rest.iter().take_while(|c| c.is_ascii_lowercase()).count();
+                let after = rest[letters..].iter().find(|c| !c.is_ascii_whitespace());
+                assert!(!(letters > 0 && after == Some(&b'=')), "event handler attribute in SVG");
+            }
+        }
     }
 }

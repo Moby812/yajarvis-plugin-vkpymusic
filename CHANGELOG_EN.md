@@ -2,6 +2,16 @@
 
 [Back to the guide](README_EN.md) · [Русский](CHANGELOG.md)
 
+## Version 2.3.0
+
+- Improved `music.pcm` output resilience (YaJarvis 0.11.3+ / 3+ speaker multiroom in 0.11.7+):
+  - On transient multiroom / stereo pair errors or timeouts, the plugin no longer disables `music.pcm` for the remainder of the track; it temporarily plays locally and automatically reconnects to the group/EQ after 350 ms with a fresh `first: true`.
+  - When an external output device (such as Bluetooth A2DP) drops mid-track, playback seamlessly falls back to the local `default` output without aborting the song.
+  - Fixed playback position tracking and preload readiness when core returns empty local PCM with `paced: false`, while avoiding double-counting during `paced: true` multiroom startup buffering.
+- Added a custom monochrome outline VK SVG icon (`icon.svg`) displayed on the plugin card, sidebar menu, and search in YaJarvis 0.11.6+.
+- Added explicit handling for the `uninstall` RPC (YaJarvis 0.11.6+): cleanly stops playback, releases the audio output, and scrubs the saved token from memory and `data/vk_token.txt` before process termination.
+- Updated the GitHub Actions release workflow to extract version notes from `CHANGELOG.md` so YaJarvis 0.11.7+'s “What’s changed” panel displays readable release notes before updating.
+
 ## Version 2.2.0
 
 - Added **inter-track loudness normalization (EBU R128 / ITU-R BS.1770-4)** in pure Rust with no extra dependencies — `normalize` setting under “Queue and playback” with three modes: **Off** (`Выкл`, default), **Standard (−14 LUFS)** (matching YouTube Music / Spotify), and **Louder (−11 LUFS)**.
