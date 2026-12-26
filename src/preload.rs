@@ -1,11 +1,16 @@
 //! Кеш сжатого аудио. В одном рабочем потоке последовательно готовим очередь.
 //! Никаких запросов к CDN под блокировкой состояния плеера или кеша.
-use crate::{curl, hls::HlsPlaylist, vk::Track};
+use crate::{
+    curl,
+    hls::HlsPlaylist,
+    loudness::{LoudnessMeter, LoudnessStore, NormMode},
+    vk::Track,
+};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, BufRead, BufReader, Read};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
 };
 use std::time::Duration;
 
@@ -47,6 +52,8 @@ struct Entry {
     blocks: Vec<Arc<[u8]>>,
     complete: bool,
     preview: bool,
+    analyzed: bool,
+    analyzed_full: bool,
 }
 
 #[derive(Default)]
@@ -163,6 +170,8 @@ pub(crate) struct Cache {
     state: Mutex<State>,
     foreground: AtomicUsize,
     count: AtomicUsize,
+    loudness: Arc<LoudnessStore>,
+    norm_mode: Arc<AtomicU8>,
 }
 
 pub(crate) struct Demand<'a>(&'a Cache);
@@ -173,12 +182,26 @@ impl Drop for Demand<'_> {
 }
 
 impl Cache {
+    #[cfg(test)]
     pub fn new() -> Arc<Self> {
+        Self::with_loudness(
+            Arc::new(LoudnessStore::new()),
+            Arc::new(AtomicU8::new(NormMode::Off as u8)),
+        )
+    }
+
+    pub fn with_loudness(loudness: Arc<LoudnessStore>, norm_mode: Arc<AtomicU8>) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::default(),
             foreground: AtomicUsize::new(0),
             count: AtomicUsize::new(1),
+            loudness,
+            norm_mode,
         })
+    }
+
+    fn norm_enabled(&self) -> bool {
+        NormMode::from_u8(self.norm_mode.load(Ordering::Relaxed)) != NormMode::Off
     }
 
     pub fn demand(&self) -> Demand<'_> {
@@ -421,13 +444,16 @@ impl Cache {
         if key.hls() || self.list(key).is_some() {
             return self.prepare_hls(key, full, epoch, cancel, None);
         }
-        if self
+        let already_downloaded = self
             .state
             .lock()
             .unwrap()
             .touch(key)
-            .is_some_and(|e| e.complete || (!full && e.preview))
-        {
+            .is_some_and(|e| e.complete || (!full && e.preview));
+        if already_downloaded {
+            if self.norm_enabled() {
+                self.analyze_mp3_cached(key, full, epoch, cancel);
+            }
             return Ok(());
         }
         let mut reader = self.reader(key, Ticket::Ahead(epoch), cancel);
@@ -445,31 +471,121 @@ impl Cache {
         }
         if full {
             io::copy(&mut reader, &mut io::sink()).map_err(|e| e.to_string())?;
+            if !cancel() && self.norm_enabled() {
+                self.analyze_mp3_cached(key, true, epoch, cancel);
+            }
         } else {
             // Считаем декодированные кадры, чтобы не угадывать битрейт VBR.
+            // Заодно при включённой нормализации замеряем громкость превью без повторного декода.
+            let measure = self.norm_enabled() && !self.loudness.has_any(&key.id);
+            let mut meter: Option<LoudnessMeter> = None;
             let mut decoder = minimp3::Decoder::new(reader);
             let mut seconds = 0.0;
+            let mut reached_eof = false;
             while seconds < PREVIEW && !cancel() {
                 match decoder.next_frame() {
                     Ok(frame) => {
+                        let rate = frame.sample_rate as usize;
                         seconds += frame.data.len() as f64
                             / frame.channels as f64
-                            / frame.sample_rate as f64
+                            / rate as f64;
+                        if measure && rate > 0 {
+                            let m = meter.get_or_insert_with(|| LoudnessMeter::new(rate));
+                            m.push_mp3_samples(&frame.data, frame.channels);
+                        }
                     }
-                    Err(minimp3::Error::Eof) => break,
+                    Err(minimp3::Error::Eof) => {
+                        reached_eof = true;
+                        break;
+                    }
                     Err(e) => return Err(e.to_string()),
                 }
             }
-            if seconds >= PREVIEW {
+            if !cancel() {
+                if let Some(m) = meter {
+                    if let Some(rec) = m.measure(reached_eof) {
+                        self.loudness.put(&key.id, rec, reached_eof);
+                    }
+                }
                 let mut s = self.state.lock().unwrap();
                 if s.epoch == epoch
                     && let Some(e) = s.touch(key)
                 {
-                    e.preview = true;
+                    if seconds >= PREVIEW {
+                        e.preview = true;
+                    }
+                    if measure {
+                        e.analyzed = true;
+                        if reached_eof {
+                            e.analyzed_full = true;
+                        }
+                    }
                 }
             }
         }
         Ok(())
+    }
+
+    fn analyze_mp3_cached(
+        &self,
+        key: &Key,
+        full: bool,
+        epoch: u64,
+        cancel: &(dyn Fn() -> bool + Sync),
+    ) {
+        if cancel() {
+            return;
+        }
+        let (blocks, is_complete) = {
+            let mut s = self.state.lock().unwrap();
+            let Some(e) = s.touch(key) else { return };
+            let want_full = full && e.complete;
+            if (want_full && (e.analyzed_full || self.loudness.has_complete(&key.id)))
+                || (!want_full && (e.analyzed || self.loudness.has_any(&key.id)))
+            {
+                return;
+            }
+            (e.blocks.clone(), want_full)
+        };
+        if blocks.is_empty() {
+            return;
+        }
+        let mut decoder = minimp3::Decoder::new(BlocksReader { blocks, idx: 0, pos: 0 });
+        let mut meter: Option<LoudnessMeter> = None;
+        let mut finished = false;
+        while !cancel() {
+            match decoder.next_frame() {
+                Ok(frame) => {
+                    let rate = frame.sample_rate as usize;
+                    if rate > 0 {
+                        let m = meter.get_or_insert_with(|| LoudnessMeter::new(rate));
+                        m.push_mp3_samples(&frame.data, frame.channels);
+                    }
+                }
+                Err(minimp3::Error::Eof) => {
+                    finished = true;
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        if !finished || cancel() {
+            return;
+        }
+        if let Some(m) = meter
+            && let Some(rec) = m.measure(is_complete)
+        {
+            self.loudness.put(&key.id, rec, is_complete);
+        }
+        let mut s = self.state.lock().unwrap();
+        if s.epoch == epoch
+            && let Some(e) = s.touch(key)
+        {
+            e.analyzed = true;
+            if is_complete {
+                e.analyzed_full = true;
+            }
+        }
     }
 
     fn prepare_hls(
@@ -494,7 +610,8 @@ impl Cache {
             }
             list
         };
-        for i in 0..segment_count(&list, full) {
+        let count = segment_count(&list, full);
+        for i in 0..count {
             if cancel() {
                 break;
             }
@@ -509,7 +626,78 @@ impl Cache {
                 break;
             }
         }
+        if !cancel() && self.norm_enabled() {
+            let want_full = full && count == list.segment_count() && count > 0;
+            self.analyze_hls_cached(key, count, want_full, epoch, cancel);
+        }
         Ok(())
+    }
+
+    fn analyze_hls_cached(
+        &self,
+        key: &Key,
+        count: usize,
+        want_full: bool,
+        epoch: u64,
+        cancel: &(dyn Fn() -> bool + Sync),
+    ) {
+        if count == 0 || cancel() {
+            return;
+        }
+        let skip = {
+            let mut s = self.state.lock().unwrap();
+            let Some(e) = s.touch(key) else { return };
+            (want_full && (e.analyzed_full || self.loudness.has_complete(&key.id)))
+                || (!want_full && (e.analyzed || self.loudness.has_any(&key.id)))
+        };
+        if skip {
+            return;
+        }
+        let mut meter: Option<(usize, LoudnessMeter)> = None;
+        let mut measured_all = true;
+        for i in 0..count {
+            if cancel() {
+                return;
+            }
+            let Some((kind, data)) = self.audio(key, i) else {
+                measured_all = false;
+                break;
+            };
+            let Ok((pcm, rate)) = crate::player::decode_audio(kind, &data) else {
+                measured_all = false;
+                continue;
+            };
+            if rate == 0 || pcm.is_empty() {
+                continue;
+            }
+            match &mut meter {
+                Some((r, m)) if *r == rate => m.push_interleaved(&pcm),
+                None => {
+                    let mut m = LoudnessMeter::new(rate);
+                    m.push_interleaved(&pcm);
+                    meter = Some((rate, m));
+                }
+                _ => {}
+            }
+        }
+        if cancel() {
+            return;
+        }
+        let is_complete = want_full && measured_all;
+        if let Some((_, m)) = meter
+            && let Some(rec) = m.measure(is_complete)
+        {
+            self.loudness.put(&key.id, rec, is_complete);
+        }
+        let mut s = self.state.lock().unwrap();
+        if s.epoch == epoch
+            && let Some(e) = s.touch(key)
+        {
+            e.analyzed = true;
+            if is_complete {
+                e.analyzed_full = true;
+            }
+        }
     }
 
     pub fn list(&self, key: &Key) -> Option<Arc<HlsPlaylist>> {
@@ -556,6 +744,8 @@ impl Cache {
             e.blocks.clear();
             e.bytes = 0;
             e.complete = false;
+            e.analyzed = false;
+            e.analyzed_full = false;
             e.list = Some(list);
             true
         })
@@ -609,6 +799,29 @@ impl Ticket {
             Self::Ahead(epoch) => s.epoch == epoch,
             Self::Playing(generation) => s.generation == generation,
         }
+    }
+}
+
+/// Чтение уже скачанных MP3-блоков из ОЗУ без удержания блокировки кеша.
+struct BlocksReader {
+    blocks: Vec<Arc<[u8]>>,
+    idx: usize,
+    pos: usize,
+}
+
+impl Read for BlocksReader {
+    fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+        while self.idx < self.blocks.len() {
+            let cur = &self.blocks[self.idx];
+            if self.pos < cur.len() {
+                let n = (&cur[self.pos..]).read(dst)?;
+                self.pos += n;
+                return Ok(n);
+            }
+            self.idx += 1;
+            self.pos = 0;
+        }
+        Ok(0)
     }
 }
 

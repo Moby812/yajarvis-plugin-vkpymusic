@@ -11,11 +11,12 @@ use std::collections::VecDeque;
 use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStderr, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::bridge::{HostBridge, RoomOutput};
+use crate::loudness::{LoudnessStore, NormMode, TrackNormalizer};
 use crate::pcm_diag::{self, Trace};
 use crate::vk::Track;
 use crate::preload::{Cache, Key, Ticket};
@@ -171,6 +172,10 @@ pub struct Player {
     refill: Mutex<Option<Arc<Mutex<Refill>>>>,
     /// Мост обратных вызовов ядра (`music.pcm`, `music.state`, `music.play`).
     bridge: Option<HostBridge>,
+    /// Режим выравнивания громкости (EBU R128), разделяется с потоком предзагрузки.
+    norm_mode: Arc<AtomicU8>,
+    /// Кеш измеренной громкости треков (в памяти + `data/vk_loudness.json`).
+    loudness: Arc<LoudnessStore>,
 }
 
 pub(crate) const RECENT_MAX: usize = 50;
@@ -212,6 +217,9 @@ impl Player {
     }
 
     pub fn with_bridge(bridge: Option<HostBridge>) -> Arc<Player> {
+        let norm_mode = Arc::new(AtomicU8::new(NormMode::Off as u8));
+        let loudness = Arc::new(LoudnessStore::new());
+        let cache = Cache::with_loudness(Arc::clone(&loudness), Arc::clone(&norm_mode));
         Arc::new(Player {
             now: Mutex::new(Now::default()),
             current: Mutex::new(None),
@@ -224,13 +232,27 @@ impl Player {
             paused: AtomicBool::new(false),
             paused_pos: Mutex::new(0.0),
             generation: AtomicU32::new(0),
-            cache: Cache::new(),
+            cache,
             queue: Mutex::new(VecDeque::new()),
             recent: Mutex::new(VecDeque::new()),
             removed: Mutex::new(None),
             refill: Mutex::new(None),
             bridge,
+            norm_mode,
+            loudness,
         })
+    }
+
+    pub(crate) fn set_loudness_dir(&self, dir: &Path) {
+        self.loudness.bind_dir(dir);
+    }
+
+    pub(crate) fn set_norm_mode(&self, mode: NormMode) {
+        self.norm_mode.store(mode as u8, Ordering::Relaxed);
+    }
+
+    pub(crate) fn norm_mode(&self) -> NormMode {
+        NormMode::from_u8(self.norm_mode.load(Ordering::Relaxed))
     }
 
     pub(crate) fn remote_state(&self) -> Value {
@@ -1010,7 +1032,10 @@ impl Player {
                 if skip < duration {
                     if output.is_none() {
                         trace.phase("aplay-open", None);
-                        output = AplaySink::open(&self, gen_id, spawn_aplay);
+                        output = AplaySink::open(&self, gen_id, &track.id, offset_secs, spawn_aplay);
+                        if let Some(sink) = output.as_mut() {
+                            sink.normalizer.seed_pcm(&pcm, rate, self.norm_mode());
+                        }
                     }
                     let Some(sink) = output.as_mut() else { return Ok(false) };
                     write_pcm(sink, &pcm, rate, skip, &current, trace)
@@ -1025,6 +1050,9 @@ impl Player {
             if let Some(sink) = output.as_mut() {
                 sink.finish(trace, &current)
                     .map_err(|e| format!("запись в aplay: {e}"))?;
+                if !current() {
+                    sink.normalizer.finalize(true);
+                }
             }
             trace.phase("eof", None);
             drop(output);
@@ -1079,17 +1107,14 @@ impl Player {
         let load = |seg, stopped: &AtomicBool| {
             let cancelled = || current() || stopped.load(Ordering::Acquire);
             if cancelled() { return Ok(None); }
-            let decode = |kind, bytes: &[u8]| {
-                if kind == crate::hls::STREAM_AAC { decode_aac(bytes) } else { decode_mp3(bytes) }
-            };
             if let Some((kind, data)) = self.cache.audio(&key, seg)
-                && let Ok(pcm) = decode(kind, &data)
+                && let Ok(pcm) = decode_audio(kind, &data)
             {
                 return Ok(Some(pcm));
             }
             let _priority = self.cache.demand();
             pl.load_audio(seg, &cancelled, |kind, audio| {
-                let pcm = decode(kind, &audio)?;
+                let pcm = decode_audio(kind, &audio)?;
                 self.cache.save_audio(&key, ticket, seg, kind, audio);
                 Ok(pcm)
             })
@@ -1108,7 +1133,10 @@ impl Player {
             })?;
             if output.is_none() {
                 trace.phase("aplay-open", None);
-                output = AplaySink::open(&self, gen_id, spawn_aplay);
+                output = AplaySink::open(&self, gen_id, &track.id, offset, spawn_aplay);
+                if let Some(sink) = output.as_mut() {
+                    sink.normalizer.seed_pcm(&pcm, sample_rate, self.norm_mode());
+                }
             }
             let Some(sink) = output.as_mut() else { return Ok(()) };
             let start_secs = if seg == start_seg { skip_in_first } else { 0.0 };
@@ -1124,6 +1152,9 @@ impl Player {
         if let Some(sink) = output.as_mut() {
             sink.finish(trace, &current)
                 .map_err(|e| format!("запись в aplay: {e}"))?;
+            if !current() {
+                sink.normalizer.finalize(true);
+            }
         }
         trace.phase("eof", None);
         drop(output);
@@ -1292,10 +1323,17 @@ struct AplaySink<'a> {
     start: AplayStart,
     ready: bool,
     gain: f32,
+    normalizer: TrackNormalizer,
 }
 
 impl<'a> AplaySink<'a> {
-    fn open(player: &'a Player, generation: u32, start: AplayStart) -> Option<Self> {
+    fn open(
+        player: &'a Player,
+        generation: u32,
+        track_id: &str,
+        offset_secs: f64,
+        start: AplayStart,
+    ) -> Option<Self> {
         let _gate = player.aplay_gate.lock().unwrap();
         if player.generation.load(Ordering::SeqCst) != generation {
             return None;
@@ -1309,6 +1347,12 @@ impl<'a> AplaySink<'a> {
             start,
             ready: false,
             gain: player.target_gain(),
+            normalizer: TrackNormalizer::new(
+                track_id.to_owned(),
+                Arc::clone(&player.loudness),
+                offset_secs,
+                player.norm_mode(),
+            ),
         })
     }
 
@@ -1328,6 +1372,12 @@ impl<'a> AplaySink<'a> {
             start,
             ready: false,
             gain: player.target_gain(),
+            normalizer: TrackNormalizer::new(
+                String::new(),
+                Arc::clone(&player.loudness),
+                0.0,
+                player.norm_mode(),
+            ),
         }))
     }
 
@@ -1427,6 +1477,16 @@ impl<'a> AplaySink<'a> {
     }
 
     fn finish(&mut self, trace: &Trace, cancel: &dyn Fn() -> bool) -> io::Result<()> {
+        if !cancel() {
+            let mut norm_tail = Vec::new();
+            self.normalizer.flush(|l, r| {
+                norm_tail.extend_from_slice(&l.to_le_bytes());
+                norm_tail.extend_from_slice(&r.to_le_bytes());
+            });
+            if !norm_tail.is_empty() {
+                self.write_pcm_chunk(&norm_tail, trace, cancel)?;
+            }
+        }
         while self.room.active() && !cancel() {
             let Some(tail) = self.room.route(&[]) else {
                 break;
@@ -1554,6 +1614,7 @@ impl AplaySink<'_> {
 
 impl Drop for AplaySink<'_> {
     fn drop(&mut self) {
+        self.normalizer.finalize(false);
         let Some((mut child, stdin)) = self.child.take() else { return };
         drop(stdin);
         let pid = child.id();
@@ -1680,15 +1741,24 @@ fn write_pcm(
     let mut i = start_out;
     let mut out_buf = Vec::with_capacity(WRITE_CHUNK_BYTES);
     let mut target = sink.player.target_gain();
+    let mut mode = sink.player.norm_mode();
+    sink.normalizer.sync_mode(mode);
     while i < out_total {
         let (l, r) = resample_stereo_linear(acc, i, sample_rate);
-        let (l, r) = if target == 1.0 && sink.gain == 1.0 {
-            (l, r)
+        let frame = if sink.normalizer.is_bypass(mode) {
+            Some(if target == 1.0 && sink.gain == 1.0 {
+                (l, r)
+            } else {
+                scale_stereo_frame(l, r, &mut sink.gain, target)
+            })
         } else {
-            scale_stereo_frame(l, r, &mut sink.gain, target)
+            let duck = step_gain(&mut sink.gain, target);
+            sink.normalizer.process(l, r, mode, duck)
         };
-        out_buf.extend_from_slice(&l.to_le_bytes());
-        out_buf.extend_from_slice(&r.to_le_bytes());
+        if let Some((ol, or)) = frame {
+            out_buf.extend_from_slice(&ol.to_le_bytes());
+            out_buf.extend_from_slice(&or.to_le_bytes());
+        }
         i += 1;
         if out_buf.len() >= WRITE_CHUNK_BYTES {
             if cancel() {
@@ -1697,6 +1767,8 @@ fn write_pcm(
             sink.write_pcm_chunk(&out_buf, trace, cancel)?;
             out_buf.clear();
             target = sink.player.target_gain();
+            mode = sink.player.norm_mode();
+            sink.normalizer.sync_mode(mode);
         }
     }
     if !out_buf.is_empty() && !cancel() {
@@ -1932,6 +2004,15 @@ fn append_stereo(frame: &Mp3Frame, acc: &mut Vec<i16>) {
             }
         }
         _ => {}
+    }
+}
+
+/// Декодировать HLS-сегмент (AAC или MP3) в стерео PCM s16.
+pub(crate) fn decode_audio(kind: u8, bytes: &[u8]) -> Result<(Vec<i16>, usize), String> {
+    if kind == crate::hls::STREAM_AAC {
+        decode_aac(bytes)
+    } else {
+        decode_mp3(bytes)
     }
 }
 
@@ -2921,5 +3002,99 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert!(!pid_alive(pid), "процесс должен быть убит");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_pcm_normalizes_loud_and_quiet_tracks_and_bypasses_when_off() {
+        use crate::loudness::measure_pcm;
+        let gen_sine = |amp: f64| -> Vec<i16> {
+            let frames = OUT_RATE * 2;
+            let mut out = Vec::with_capacity(frames * 2);
+            for i in 0..frames {
+                let s = ((2.0 * std::f64::consts::PI * 997.0 * i as f64 / OUT_RATE as f64).sin()
+                    * amp
+                    * 32767.0)
+                    .round()
+                    .clamp(-32768.0, 32767.0) as i16;
+                out.push(s);
+                out.push(s);
+            }
+            out
+        };
+
+        let capture = |mode: NormMode, track_id: &str, input: &[i16]| -> Vec<i16> {
+            let player = Player::new();
+            player.set_norm_mode(mode);
+            let generation = player.generation.load(Ordering::SeqCst);
+            let out_path = std::env::temp_dir().join(format!(
+                "vk-norm-pcm-{}-{track_id}-{}.raw",
+                std::process::id(),
+                mode as u8
+            ));
+            let path_for_sh = out_path.to_string_lossy().into_owned();
+            // Записываем stdin дочернего cat во временный файл.
+            static PATH: Mutex<String> = Mutex::new(String::new());
+            *PATH.lock().unwrap() = path_for_sh;
+            fn spawn_capture(_: Option<&str>) -> Result<(Child, ChildStdin), String> {
+                let p = PATH.lock().unwrap().clone();
+                let mut child = Command::new("sh")
+                    .args(["-c", &format!("exec cat > '{p}'")])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .map_err(|e| e.to_string())?;
+                let stdin = child.stdin.take().unwrap();
+                Ok((child, stdin))
+            }
+            let trace = Trace::new(0.0, false);
+            {
+                let mut sink = AplaySink::open(&player, generation, track_id, 0.0, spawn_capture).unwrap();
+                sink.normalizer.seed_pcm(input, OUT_RATE, mode);
+                write_pcm(&mut sink, input, OUT_RATE, 0.0, &|| false, &trace).unwrap();
+                sink.finish(&trace, &|| false).unwrap();
+                sink.normalizer.finalize(true);
+            }
+            let raw = std::fs::read(&out_path).unwrap_or_default();
+            let _ = std::fs::remove_file(&out_path);
+            raw.chunks_exact(2)
+                .map(|c| i16::from_le_bytes([c[0], c[1]]))
+                .collect()
+        };
+
+        // 1. В режиме Выкл звук проходит бит-в-бит без изменений.
+        let loud = gen_sine(0.5); // ~−6 LUFS
+        let off_out = capture(NormMode::Off, "t_off", &loud);
+        assert_eq!(off_out, loud);
+
+        // 2. В режиме Стандарт (−14 LUFS) громкий (−6 LUFS) ослабляется примерно до −14 LUFS.
+        let std_loud = capture(NormMode::Standard, "t_loud", &loud);
+        assert_eq!(std_loud.len(), loud.len());
+        let rec_loud = measure_pcm(&std_loud, OUT_RATE, true).unwrap();
+        assert!(
+            (rec_loud.lufs - (-14.0)).abs() < 1.0,
+            "loud track should be ~-14 LUFS, got {}",
+            rec_loud.lufs
+        );
+
+        // 3. Тихий трек (~−20 LUFS) при включённой нормализации поднимается выше исходного уровня.
+        let quiet = gen_sine(0.1); // ~−20 LUFS
+        let std_quiet = capture(NormMode::Standard, "t_quiet", &quiet);
+        let rec_quiet = measure_pcm(&std_quiet, OUT_RATE, true).unwrap();
+        assert!(
+            rec_quiet.lufs > -17.5 && rec_quiet.lufs < -13.0,
+            "quiet track should be boosted toward -14 LUFS, got {}",
+            rec_quiet.lufs
+        );
+
+        // 4. В режиме Погромче (−11 LUFS) громкий трек играет примерно на 3 дБ громче стандарта.
+        let loud_mode = capture(NormMode::Loud, "t_loud_mode", &loud);
+        let rec_loud_mode = measure_pcm(&loud_mode, OUT_RATE, true).unwrap();
+        assert!(
+            (rec_loud_mode.lufs - (-11.0)).abs() < 1.0,
+            "loud mode should be ~-11 LUFS, got {}",
+            rec_loud_mode.lufs
+        );
     }
 }
