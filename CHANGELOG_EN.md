@@ -2,6 +2,17 @@
 
 [Back to the guide](README_EN.md) · [Русский](CHANGELOG.md)
 
+## Version 2.4.0
+
+- Full compatibility with the **YaJarvis 0.11.9+ Bluetooth mixer** (#262):
+  - Fixed playback progress, pause position, and next-track preload readiness when core plays directly to a Bluetooth speaker (`music.pcm` returns `paced: true, pcm: ""`), and ensured any open local `aplay` process is cleanly closed when switching to core-mixed Bluetooth output.
+  - Added `"mixed": true` reporting in `remote_state` / `music.state` when streaming through the Bluetooth mixer in Duck or Unchanged modes so Jarvis speaks over smoothly ducked VK music instead of hard-pausing (while Pause mode continues to pause as configured).
+- Added **dynamic plugin card state (`provides: ["panel_state"]`, YaJarvis 0.11.9+)**: shows only **«Войти в VK»** and **«Токен VK»** before sign-in, and displays the account status (with cached profile name) alongside **«Проверить статус VK»** and **«Выйти из VK»** once signed in.
+- Added a **“VK Музыка” Home screen widget (`widgets`, YaJarvis 0.11.9+)** with current status, one-click launchers for My Mix, Liked tracks, and track radio, pause/resume, queue summary, and a live loudness-normalization toggle.
+- Added **`"types": ["music", "widget"]`** in `plugin.json` for YaJarvis 0.11.9+ catalog filtering.
+- Added VK **`Album`** metadata (`album.title`) to track payloads so YaJarvis 0.11.8+ can report the album name when asked what is playing.
+- Minimum YaJarvis version remains **0.11.2**, and permissions remain minimal (`["music.pcm"]`).
+
 ## Version 2.3.0
 
 - Improved `music.pcm` output resilience (YaJarvis 0.11.3+ / 3+ speaker multiroom in 0.11.7+):

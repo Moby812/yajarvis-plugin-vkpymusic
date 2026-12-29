@@ -1025,6 +1025,7 @@ mod tests {
             url: format!("https://cdn.invalid/{id}.mp3"),
             title: id.into(),
             artist: String::new(),
+            album: String::new(),
             cover: String::new(),
             ring_cover: String::new(),
             owner_id: 0,

@@ -13,6 +13,8 @@ pub struct Track {
     pub id: String,
     pub title: String,
     pub artist: String,
+    /// Название альбома (VK `album.title`, пустая строка если нет).
+    pub album: String,
     pub url: String,
     pub duration: u64,
     /// URL обложки трека (пустая строка, если недоступна).
@@ -544,10 +546,12 @@ fn track_from(v: &Value) -> Option<Track> {
     // Если числового id нет, генерируем стабильный ключ из title+artist.
     let id = track_id(owner_id, audio_id, &artist, &title);
     let (cover, ring_cover) = track_covers(v);
+    let album = track_album(v);
     Some(Track {
         id,
         title,
         artist,
+        album,
         url,
         duration: v.get("duration").and_then(Value::as_u64).unwrap_or(0),
         cover,
@@ -759,6 +763,15 @@ fn photo_size(field_size: u64, url: &str) -> u64 {
         .and_then(|(w, h)| Some(w.parse::<u64>().ok()?.max(h.parse::<u64>().ok()?)))
         .filter(|&size| size > 0)
         .unwrap_or(field_size)
+}
+
+pub(crate) fn track_album(v: &Value) -> String {
+    v.get("album")
+        .and_then(|a| a.get("title"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned()
 }
 
 pub(crate) fn track_covers(v: &Value) -> (String, String) {

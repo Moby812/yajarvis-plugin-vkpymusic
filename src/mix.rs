@@ -706,10 +706,12 @@ fn track_from(v: &Value) -> Option<Track> {
     let audio_id = v.get("id").and_then(Value::as_i64).unwrap_or(0);
     let id = crate::vk::track_id(owner_id, audio_id, &artist, &title);
     let (cover, ring_cover) = crate::vk::track_covers(v);
+    let album = crate::vk::track_album(v);
     Some(Track {
         id,
         title,
         artist,
+        album,
         url,
         duration: v.get("duration").and_then(Value::as_u64).unwrap_or(0),
         cover,
@@ -1263,6 +1265,7 @@ mod tests {
             id: id.to_string(),
             title: id.to_string(),
             artist: "A".into(),
+            album: String::new(),
             url: format!("https://cdn/{id}.m3u8"),
             duration: 10,
             cover: String::new(),

@@ -270,6 +270,10 @@ pub struct VkPlugin {
     token: Arc<Mutex<String>>,
     creds: Arc<Mutex<Creds>>,
     pending_login: Arc<Mutex<PendingLogin>>,
+    /// Кешированное имя профиля VK (заполняется после проверки токена, очищается при выходе).
+    profile_name: Arc<Mutex<Option<String>>>,
+    /// Последний активный режим нормализации (для тумблера виджета на главной).
+    last_active_norm: Arc<Mutex<NormMode>>,
     autoplay: Mutex<String>,
     dialog_pause: Arc<Mutex<DialogPause>>,
     library: Arc<Mutex<LibraryCache>>,
@@ -311,17 +315,21 @@ impl VkPlugin {
         } else {
             (String::new(), Creds::default())
         };
+        let norm = norm_mode_from(settings);
         let player = Player::with_bridge(bridge);
         player.set_loudness_dir(&data_dir);
         player.set_preload(preload_from(settings));
         player.set_talk_mode(talk_mode_from(settings));
-        player.set_norm_mode(norm_mode_from(settings));
+        player.set_norm_mode(norm);
+        let last_active_norm = if norm == NormMode::Off { NormMode::Standard } else { norm };
         VkPlugin {
             player,
             data_dir,
             token: Arc::new(Mutex::new(token)),
             creds: Arc::new(Mutex::new(creds)),
             pending_login: Arc::new(Mutex::new(PendingLogin::default())),
+            profile_name: Arc::new(Mutex::new(None)),
+            last_active_norm: Arc::new(Mutex::new(last_active_norm)),
             library: Arc::new(Mutex::new(LibraryCache::default())),
             dialog_pause: Arc::new(Mutex::new(DialogPause::default())),
             autoplay: Mutex::new(autoplay_from(settings)),
@@ -330,10 +338,14 @@ impl VkPlugin {
     }
 
     fn settings_changed(&self, settings: &Map<String, Value>) {
-        // Авторизация управляется кнопками карточки (vk-login / vk-token / vk-logout),
+        // Авторизация управляется кнопками карточки (vk-login / vk-token / vk-status / vk-logout),
         // поэтому сохранение настроек плеера не сбрасывает вход и не трогает сеанс.
         self.player.set_talk_mode(talk_mode_from(settings));
-        self.player.set_norm_mode(norm_mode_from(settings));
+        let norm = norm_mode_from(settings);
+        self.player.set_norm_mode(norm);
+        if norm != NormMode::Off {
+            *self.last_active_norm.lock().unwrap() = norm;
+        }
         *self.autoplay.lock().unwrap() = autoplay_from(settings);
         self.player.set_preload(preload_from(settings));
         self.mix_queue.store(mix_queue_from(settings), Ordering::SeqCst);
@@ -500,6 +512,7 @@ struct PanelCtx<'a> {
     token: &'a Arc<Mutex<String>>,
     creds: &'a Arc<Mutex<Creds>>,
     pending: &'a Arc<Mutex<PendingLogin>>,
+    profile_name: &'a Arc<Mutex<Option<String>>>,
     library: &'a Arc<Mutex<LibraryCache>>,
     dialog_pause: &'a Arc<Mutex<DialogPause>>,
     data_dir: &'a Path,
@@ -513,10 +526,18 @@ impl PanelCtx<'_> {
         self.player.set_dialog_active(false);
     }
 
+    fn remember_profile(&self, name: &str) {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            *self.profile_name.lock().unwrap() = Some(trimmed.to_owned());
+        }
+    }
+
     fn apply_token(&self, login: &str, new_token: String) {
         let prev = current_token(self.token);
         if !prev.is_empty() && prev != new_token {
             self.reset_session();
+            *self.profile_name.lock().unwrap() = None;
         }
         *self.token.lock().unwrap() = new_token.clone();
         *self.creds.lock().unwrap() = Creds::default();
@@ -529,6 +550,7 @@ impl PanelCtx<'_> {
         self.token.lock().unwrap().clear();
         *self.creds.lock().unwrap() = Creds::default();
         self.pending.lock().unwrap().clear();
+        *self.profile_name.lock().unwrap() = None;
         auth::forget_token(self.data_dir);
         auth::mark_logged_out(self.data_dir);
     }
@@ -541,8 +563,230 @@ impl PanelCtx<'_> {
         self.token.lock().unwrap().clear();
         *self.creds.lock().unwrap() = Creds::default();
         self.pending.lock().unwrap().clear();
+        *self.profile_name.lock().unwrap() = None;
         auth::forget_token(self.data_dir);
     }
+}
+
+/// Динамическое состояние карточки плагина (`provides: ["panel_state"]`, YaJarvis 0.11.9+).
+/// Работает мгновенно из памяти без сетевых вызовов (таймаут ядра 2 с).
+fn handle_panel_state(token: &Arc<Mutex<String>>, profile_name: &Arc<Mutex<Option<String>>>) -> Value {
+    if current_token(token).is_empty() {
+        json!({
+            "message": "Вход в VK не выполнен. Войдите по логину и паролю или вставьте готовый токен.",
+            "visible": ["vk-login", "vk-token"],
+        })
+    } else {
+        let message = match profile_name.lock().unwrap().as_deref() {
+            Some(name) if !name.is_empty() => format!("Вход в VK выполнен ({name})."),
+            _ => "Вход в VK выполнен.".to_owned(),
+        };
+        json!({
+            "message": clip_message(&message),
+            "visible": ["vk-status", "vk-logout"],
+        })
+    }
+}
+
+const WIDGET_ID: &str = "vk-music";
+
+fn norm_mode_short(mode: NormMode) -> &'static str {
+    match mode {
+        NormMode::Off => "Выкл",
+        NormMode::Standard => "−14 LUFS",
+        NormMode::Loud => "−11 LUFS",
+    }
+}
+
+fn norm_mode_hint(mode: NormMode) -> &'static str {
+    match mode {
+        NormMode::Off => "Выключено",
+        NormMode::Standard => "Стандарт (−14 LUFS)",
+        NormMode::Loud => "Погромче (−11 LUFS)",
+    }
+}
+
+/// Отрисовка виджета «VK Музыка» для главной страницы YaJarvis 0.11.9+ (`panel.widget.render`).
+/// Только данные из памяти без сетевых запросов.
+fn render_vk_widget(
+    player: &Player,
+    token: &Arc<Mutex<String>>,
+    profile_name: &Arc<Mutex<Option<String>>>,
+) -> Value {
+    if current_token(token).is_empty() {
+        return json!({
+            "title": "VK Музыка",
+            "badge": "Нет входа",
+            "accent": "warn",
+            "blocks": [
+                {
+                    "type": "text",
+                    "text": "Откройте карточку VKpyMusic в «Подключениях» и нажмите «Войти в VK» или «Токен VK».",
+                    "muted": true
+                }
+            ]
+        });
+    }
+
+    let now = player.status();
+    let (badge, accent) = if now.playing && !now.paused {
+        ("Играет", "ok")
+    } else if now.playing && now.paused {
+        ("Пауза", "warn")
+    } else {
+        ("Готово", "acc")
+    };
+    let subtitle = if now.playing {
+        if now.artist.is_empty() {
+            now.title.clone()
+        } else {
+            format!("{} — {}", now.artist, now.title)
+        }
+    } else {
+        profile_name
+            .lock()
+            .unwrap()
+            .as_deref()
+            .map(|name| format!("Профиль: {name}"))
+            .unwrap_or_default()
+    };
+
+    let mut actions = vec![
+        json!({"label": "Мой микс", "action": "play-mix", "primary": true}),
+        json!({"label": "Мне нравится", "action": "play-liked"}),
+    ];
+    if now.playing {
+        actions.push(json!({"label": "Похожие", "action": "play-radio"}));
+        actions.push(json!({
+            "label": if now.paused { "Продолжить" } else { "Пауза" },
+            "action": "toggle-pause"
+        }));
+    }
+
+    let norm = player.norm_mode();
+    let queue_len = player.queue_len();
+    let queue_val = if player.has_refill() {
+        format!("{queue_len}+ (поток)")
+    } else {
+        queue_len.to_string()
+    };
+    let mut list_items = vec![
+        json!({"label": "В очереди", "value": queue_val}),
+        json!({"label": "Громкость", "value": norm_mode_short(norm)}),
+    ];
+    if now.playing && !now.album.is_empty() {
+        list_items.push(json!({"label": "Альбом", "value": now.album}));
+    }
+
+    json!({
+        "title": "VK Музыка",
+        "subtitle": subtitle,
+        "badge": badge,
+        "accent": accent,
+        "blocks": [
+            {"type": "actions", "items": actions},
+            {
+                "type": "toggle",
+                "label": "Выравнивание громкости",
+                "hint": norm_mode_hint(norm),
+                "action": "toggle-norm",
+                "checked": norm != NormMode::Off
+            },
+            {"type": "list", "items": list_items}
+        ]
+    })
+}
+
+fn handle_widget_action(
+    params: &Value,
+    player: &Arc<Player>,
+    token: &Arc<Mutex<String>>,
+    creds: &Arc<Mutex<Creds>>,
+    profile_name: &Arc<Mutex<Option<String>>>,
+    last_active_norm: &Arc<Mutex<NormMode>>,
+    data_dir: &Path,
+    mix_queue: usize,
+    library: &Mutex<LibraryCache>,
+) -> Result<Value, String> {
+    let widget_id = params["id"].as_str().unwrap_or(WIDGET_ID);
+    if !widget_id.is_empty() && widget_id != WIDGET_ID {
+        return Err(format!("Неизвестный виджет «{widget_id}»."));
+    }
+    let action = params["action"].as_str().unwrap_or("");
+    let message = match action {
+        "play-mix" => {
+            handle_music(
+                "play",
+                &json!({"query": "Мой микс"}),
+                player,
+                token,
+                creds,
+                data_dir,
+                mix_queue,
+                library,
+            )?;
+            "Включил «Мой микс».".to_owned()
+        }
+        "play-liked" => {
+            handle_music(
+                "play_liked",
+                &json!({"shuffle": false}),
+                player,
+                token,
+                creds,
+                data_dir,
+                mix_queue,
+                library,
+            )?;
+            "Включил «Мне нравится».".to_owned()
+        }
+        "play-radio" => {
+            handle_music(
+                "related",
+                &json!({"play": true}),
+                player,
+                token,
+                creds,
+                data_dir,
+                mix_queue,
+                library,
+            )?;
+            "Включил похожие треки.".to_owned()
+        }
+        "toggle-pause" => {
+            let now = player.status();
+            if now.playing && now.paused {
+                if player.resume() { "Продолжил воспроизведение.".to_owned() } else { "Не удалось продолжить.".to_owned() }
+            } else if now.playing {
+                if player.pause() { "Поставил на паузу.".to_owned() } else { "Сейчас ничего не играет.".to_owned() }
+            } else {
+                "Сейчас ничего не играет.".to_owned()
+            }
+        }
+        "toggle-norm" => {
+            let enable = params
+                .get("payload")
+                .and_then(|p| p.get("checked"))
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| player.norm_mode() == NormMode::Off);
+            let next = if enable {
+                let saved = *last_active_norm.lock().unwrap();
+                if saved == NormMode::Off { NormMode::Standard } else { saved }
+            } else {
+                let cur = player.norm_mode();
+                if cur != NormMode::Off {
+                    *last_active_norm.lock().unwrap() = cur;
+                }
+                NormMode::Off
+            };
+            player.set_norm_mode(next);
+            format!("Выравнивание громкости: {}.", norm_mode_hint(next))
+        }
+        _ => return Err(format!("Неизвестное действие виджета «{action}».")),
+    };
+    let mut view = render_vk_widget(player, token, profile_name);
+    view["message"] = json!(clip_message(&message));
+    Ok(view)
 }
 
 fn handle_panel_action(params: &Value, ctx: &PanelCtx<'_>) -> Value {
@@ -575,6 +819,7 @@ fn handle_panel_action_with(
                 if !existing.is_empty() {
                     return match verify_token(&existing) {
                         Ok(name) => {
+                            ctx.remember_profile(&name);
                             panel_reply(&format!("Вход выполнен. Профиль: {name}."), None)
                         }
                         Err(e) => panel_reply(
@@ -672,6 +917,7 @@ fn handle_panel_action_with(
                 }
                 match verify_token(&existing) {
                     Ok(name) => {
+                        ctx.remember_profile(&name);
                         panel_reply(&format!("Токен действителен. Профиль: {name}."), None)
                     }
                     Err(e) => panel_reply(
@@ -687,6 +933,7 @@ fn handle_panel_action_with(
                 match verify_token(value) {
                     Ok(name) => {
                         ctx.apply_token("", value.to_owned());
+                        ctx.remember_profile(&name);
                         panel_reply(
                             &format!("Токен проверен и сохранён. Профиль: {name}."),
                             None,
@@ -699,6 +946,48 @@ fn handle_panel_action_with(
                 }
             }
             _ => panel_reply("Неизвестный шаг проверки токена.", None),
+        },
+        "vk-status" => match step {
+            "" => {
+                ctx.pending.lock().unwrap().clear();
+                let existing = current_token(ctx.token);
+                if existing.is_empty() {
+                    return panel_reply(
+                        "Вход в VK не выполнен. Нажмите «Войти в VK» или «Токен VK».",
+                        None,
+                    );
+                }
+                match verify_token(&existing) {
+                    Ok(name) => {
+                        ctx.remember_profile(&name);
+                        panel_reply(&format!("Токен действителен. Профиль: {name}."), None)
+                    }
+                    Err(e) => panel_reply(
+                        &format!("{e} Вставьте новый токен VK или выйдите из аккаунта."),
+                        Some(token_prompt()),
+                    ),
+                }
+            }
+            "token" => {
+                if value.is_empty() {
+                    return panel_reply("Вставьте готовый токен VK.", Some(token_prompt()));
+                }
+                match verify_token(value) {
+                    Ok(name) => {
+                        ctx.apply_token("", value.to_owned());
+                        ctx.remember_profile(&name);
+                        panel_reply(
+                            &format!("Токен проверен и сохранён. Профиль: {name}."),
+                            None,
+                        )
+                    }
+                    Err(e) => panel_reply(
+                        &format!("Токен не подошёл: {e}"),
+                        Some(token_prompt()),
+                    ),
+                }
+            }
+            _ => panel_reply("Неизвестный шаг проверки статуса.", None),
         },
         "vk-logout" => match step {
             "" => {
@@ -762,12 +1051,31 @@ impl Plugin for VkPlugin {
                 Ok(Value::Null)
             });
         }
+        if method == "panel.state" {
+            let token = Arc::clone(&self.token);
+            let profile_name = Arc::clone(&self.profile_name);
+            return Box::pin(async move { Ok(handle_panel_state(&token, &profile_name)) });
+        }
+        if method == "panel.widget.render" {
+            let player = Arc::clone(&self.player);
+            let token = Arc::clone(&self.token);
+            let profile_name = Arc::clone(&self.profile_name);
+            return Box::pin(async move {
+                let widget_id = params["id"].as_str().unwrap_or(WIDGET_ID);
+                if !widget_id.is_empty() && widget_id != WIDGET_ID {
+                    return Err(format!("Неизвестный виджет «{widget_id}»."));
+                }
+                Ok(render_vk_widget(&player, &token, &profile_name))
+            });
+        }
         let autoplay = self.autoplay.lock().unwrap().clone();
         let method = method.to_owned();
         let player = Arc::clone(&self.player);
         let token = Arc::clone(&self.token);
         let creds = Arc::clone(&self.creds);
         let pending_login = Arc::clone(&self.pending_login);
+        let profile_name = Arc::clone(&self.profile_name);
+        let last_active_norm = Arc::clone(&self.last_active_norm);
         let dialog_pause = Arc::clone(&self.dialog_pause);
         let data_dir = self.data_dir.clone();
         let library = Arc::clone(&self.library);
@@ -788,11 +1096,26 @@ impl Plugin for VkPlugin {
                         token: &token,
                         creds: &creds,
                         pending: &pending_login,
+                        profile_name: &profile_name,
                         library: &library,
                         dialog_pause: &dialog_pause,
                         data_dir: &data_dir,
                     };
                     Ok(handle_panel_action(&params, &ctx))
+                }
+                "panel.widget.action" => {
+                    let mix_queue = mix_queue.load(Ordering::SeqCst);
+                    handle_widget_action(
+                        &params,
+                        &player,
+                        &token,
+                        &creds,
+                        &profile_name,
+                        &last_active_norm,
+                        &data_dir,
+                        mix_queue,
+                        &library,
+                    )
                 }
                 "tool" => {
                     let name = params["name"].as_str().unwrap_or("");
@@ -848,7 +1171,12 @@ impl Plugin for VkPlugin {
                             } else {
                                 let t = current_token(&token);
                                 match vk::check_token(&t) {
-                                    Ok(name) => format!("Токен действителен. Профиль: {name}"),
+                                    Ok(name) => {
+                                        if !name.trim().is_empty() {
+                                            *profile_name.lock().unwrap() = Some(name.trim().to_owned());
+                                        }
+                                        format!("Токен действителен. Профиль: {name}")
+                                    }
                                     Err(e) => e.to_string(),
                                 }
                             }
@@ -877,6 +1205,7 @@ impl Plugin for VkPlugin {
                         token: &token,
                         creds: &creds,
                         pending: &pending_login,
+                        profile_name: &profile_name,
                         library: &library,
                         dialog_pause: &dialog_pause,
                         data_dir: &data_dir,
@@ -909,11 +1238,15 @@ fn remote_state(n: &Now, pos: f64) -> Value {
 fn snapshot_track(n: &Now) -> Value {
     // Ядро берёт track.art до верхнего cover для палитры.
     // Веб-плеер нормализует Thumb до Art раньше, чем проверяет track.art.
-    json!({
+    let mut obj = json!({
         "ID": n.id, "Title": n.title, "Author": n.artist,
         "Thumb": n.cover,
         "art": (!n.ring_cover.is_empty()).then_some(n.ring_cover.as_str()),
-    })
+    });
+    if !n.album.is_empty() {
+        obj["Album"] = json!(n.album);
+    }
+    obj
 }
 
 /// Снапшот для веб-панели (op "snapshot").
@@ -997,7 +1330,11 @@ fn playlist_json(p: &vk::Playlist) -> Value {
 
 fn playlist_track_json(t: &Track) -> Value {
     // Только метаданные: URL потока остаётся внутри плагина.
-    json!({"ID":t.id,"Title":t.title,"Author":t.artist,"Art":t.cover,"Duration":t.duration,"Liked":t.liked})
+    let mut obj = json!({"ID":t.id,"Title":t.title,"Author":t.artist,"Art":t.cover,"Duration":t.duration,"Liked":t.liked});
+    if !t.album.is_empty() {
+        obj["Album"] = json!(t.album);
+    }
+    obj
 }
 
 fn search_player(
@@ -1637,14 +1974,18 @@ fn handle_music(
 
 /// Track в формате контракта ядра.
 fn track_to_json(t: &Track) -> Value {
-    json!({
+    let mut obj = json!({
         "ID": t.id,
         "Title": t.title,
         "Author": t.artist,
         "cover": t.cover,
         "Art": t.cover,
         "art": t.cover,
-    })
+    });
+    if !t.album.is_empty() {
+        obj["Album"] = json!(t.album);
+    }
+    obj
 }
 
 fn is_mix_playlist(name: &str) -> bool {
@@ -1820,7 +2161,7 @@ mod tests {
     fn sample_track(owner: i64) -> Track {
         Track {
             id: vk::track_id(owner, 42, "A", "B"), owner_id: owner, audio_id: 42,
-            artist: "A".into(), title: "B".into(), duration: 10, genre: 0, liked: false,
+            artist: "A".into(), title: "B".into(), album: String::new(), duration: 10, genre: 0, liked: false,
             cover: String::new(), ring_cover: String::new(),
             url: "https://cdn.invalid/track.m3u8?key=private".into(),
         }
@@ -1893,6 +2234,7 @@ mod tests {
             token: &p.token,
             creds: &p.creds,
             pending: &p.pending_login,
+            profile_name: &p.profile_name,
             library: &p.library,
             dialog_pause: &p.dialog_pause,
             data_dir: &p.data_dir,
@@ -2062,7 +2404,7 @@ mod tests {
         let cache = Mutex::new(LibraryCache::default());
         let call = |op, args| handle_music(op, &args, &player, &token, &creds, std::path::Path::new(""), 25, &cache);
         player.enqueue_tracks(["a", "b", "c"].map(|id| Track {
-            id: id.into(), title: id.into(), artist: "A".into(), duration: 10,
+            id: id.into(), title: id.into(), artist: "A".into(), album: String::new(), duration: 10,
             url: String::new(), cover: String::new(), ring_cover: String::new(),
             owner_id: 1, audio_id: 3, genre: 0, liked: false,
         }));
@@ -2212,7 +2554,7 @@ mod tests {
     #[test]
     fn playlist_track_for_ui_does_not_contain_stream_url() {
         let t = Track {
-            id: "vktrack:-1:3".into(), title: "Трек".into(), artist: "Артист".into(),
+            id: "vktrack:-1:3".into(), title: "Трек".into(), artist: "Артист".into(), album: "Альбом".into(),
             url: "https://cdn.example.com/audio?key=private".into(), duration: 10,
             cover: "https://cdn.example.com/art.jpg".into(), ring_cover: String::new(), owner_id: -1, audio_id: 3,
             genre: 0, liked: false,
@@ -2220,6 +2562,7 @@ mod tests {
         let row = playlist_track_json(&t);
         assert_eq!(row["ID"], t.id);
         assert_eq!(row["Art"], t.cover);
+        assert_eq!(row["Album"], "Альбом");
         assert!(row.get("Url").is_none());
         assert!(!row.to_string().contains("private"));
     }
@@ -2233,7 +2576,7 @@ mod tests {
             "owner_id":-2,"id":18,"title":"Saved","count":1,"access_key":"keep-private"
         })).unwrap();
         let track = Track {
-            id: "vktrack:-1:3".into(), title: "Трек".into(), artist: "Артист".into(),
+            id: "vktrack:-1:3".into(), title: "Трек".into(), artist: "Артист".into(), album: String::new(),
             url: "https://cdn.example.com/audio?key=private".into(), duration: 10,
             cover: String::new(), ring_cover: String::new(), owner_id: -1, audio_id: 3, genre: 0, liked: false,
         };
@@ -2270,7 +2613,7 @@ mod tests {
         let creds = Arc::new(Mutex::new(Creds::from_settings(&Map::new())));
         let player = Player::new();
         let track = Track {
-            id: "vktrack:-1:42".into(), title: "Трек".into(), artist: "VK".into(),
+            id: "vktrack:-1:42".into(), title: "Трек".into(), artist: "VK".into(), album: String::new(),
             url: "https://cdn.example.com/audio?key=private".into(), duration: 10,
             cover: String::new(), ring_cover: String::new(), owner_id: -1,
             audio_id: 42, genre: 0, liked: true,
@@ -2299,7 +2642,7 @@ mod tests {
         let creds = Arc::new(Mutex::new(Creds::from_settings(&Map::new())));
         let player = Player::new();
         let track = Track {
-            id: "1_42".into(), title: "Трек микса".into(), artist: "VK".into(),
+            id: "1_42".into(), title: "Трек микса".into(), artist: "VK".into(), album: String::new(),
             url: "https://cdn.example.com/audio?key=private".into(), duration: 10,
             cover: String::new(), ring_cover: String::new(), owner_id: 1,
             audio_id: 42, genre: 0, liked: false,
@@ -2337,7 +2680,7 @@ mod tests {
         let creds = Arc::new(Mutex::new(Creds::from_settings(&Map::new())));
         let cache = Mutex::new(LibraryCache::default());
         let track = |owner_id| Track {
-            id: "3".into(), title: "Трек".into(), artist: "Артист".into(),
+            id: "3".into(), title: "Трек".into(), artist: "Артист".into(), album: String::new(),
             url: "https://cdn.example.com/audio?key=private".into(), duration: 10,
             cover: "https://cdn.example.com/art.jpg".into(), ring_cover: String::new(), owner_id, audio_id: 3,
             genre: 0, liked: false,
@@ -2435,15 +2778,25 @@ mod tests {
     #[test]
     fn manifest_declares_api_2_min_core_permissions_and_panel_actions() {
         let manifest: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
-        assert_eq!(manifest["version"], "2.3.0");
+        assert_eq!(manifest["version"], "2.4.0");
         assert_eq!(manifest["api"], 2);
         assert_eq!(manifest["min_core"], "0.11.2");
+        assert_eq!(manifest["types"], json!(["music", "widget"]));
+        assert_eq!(
+            manifest["provides"],
+            json!(["tools", "commands", "music", "events", "panel_state"])
+        );
         assert_eq!(manifest["permissions"], json!(["music.pcm"]));
         let actions = manifest["actions"].as_array().unwrap();
-        assert_eq!(actions.len(), 3);
+        assert_eq!(actions.len(), 4);
         assert_eq!(actions[0]["id"], "vk-login");
         assert_eq!(actions[1]["id"], "vk-token");
-        assert_eq!(actions[2]["id"], "vk-logout");
+        assert_eq!(actions[2]["id"], "vk-status");
+        assert_eq!(actions[3]["id"], "vk-logout");
+        let widgets = manifest["widgets"].as_array().unwrap();
+        assert_eq!(widgets.len(), 1);
+        assert_eq!(widgets[0]["id"], WIDGET_ID);
+        assert_eq!(widgets[0]["default_size"], "sm");
         let settings = manifest["settings"].as_array().unwrap();
         let find = |k: &str| settings.iter().find(|s| s["key"] == k);
         // Поля авторизации вынесены в интерактивные действия карточки.
@@ -2498,6 +2851,7 @@ mod tests {
         let token = Arc::new(Mutex::new(String::new()));
         let creds = Arc::new(Mutex::new(Creds::default()));
         let pending = Arc::new(Mutex::new(PendingLogin::default()));
+        let profile_name = Arc::new(Mutex::new(None));
         let library = Arc::new(Mutex::new(LibraryCache::default()));
         let dialog_pause = Arc::new(Mutex::new(DialogPause::default()));
         let ctx = PanelCtx {
@@ -2505,6 +2859,7 @@ mod tests {
             token: &token,
             creds: &creds,
             pending: &pending,
+            profile_name: &profile_name,
             library: &library,
             dialog_pause: &dialog_pause,
             data_dir: &dir,
@@ -2749,5 +3104,184 @@ mod tests {
                 assert!(!(letters > 0 && after == Some(&b'=')), "event handler attribute in SVG");
             }
         }
+    }
+
+    #[test]
+    fn album_metadata_propagates_to_remote_state_snapshot_and_track_json() {
+        let mut t = sample_track(1);
+        t.artist = "Кино".into();
+        t.title = "Кукушка".into();
+        t.album = "Чёрный альбом".into();
+        assert_eq!(track_to_json(&t)["Album"], "Чёрный альбом");
+
+        let now = Now {
+            id: t.id.clone(),
+            artist: t.artist.clone(),
+            title: t.title.clone(),
+            album: t.album.clone(),
+            duration: 400,
+            playing: true,
+            ..Now::default()
+        };
+        assert_eq!(remote_state(&now, 15.0)["cur"]["Album"], "Чёрный альбом");
+        assert_eq!(snapshot_track(&now)["Album"], "Чёрный альбом");
+
+        let no_album = Now { album: String::new(), ..now };
+        assert!(remote_state(&no_album, 15.0)["cur"].get("Album").is_none());
+        assert!(snapshot_track(&no_album).get("Album").is_none());
+    }
+
+    #[tokio::test]
+    async fn panel_state_and_vk_status_switch_visible_actions_and_cache_profile() {
+        let dir = std::env::temp_dir().join(format!(
+            "vk-panel-state-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let plugin = VkPlugin::with_data_dir(&Map::new(), dir.clone());
+
+        // До входа показаны только «Войти в VK» и «Токен VK».
+        let s0 = plugin.request("panel.state", Value::Null).await.unwrap();
+        assert_eq!(s0["visible"], json!(["vk-login", "vk-token"]));
+        assert!(s0["message"].as_str().unwrap().contains("не выполнен"));
+
+        // После сохранения токена и проверки через vk-status кешируется имя профиля,
+        // а видимыми становятся «Проверить статус VK» и «Выйти из VK».
+        let ctx = PanelCtx {
+            player: &plugin.player,
+            token: &plugin.token,
+            creds: &plugin.creds,
+            pending: &plugin.pending_login,
+            profile_name: &plugin.profile_name,
+            library: &plugin.library,
+            dialog_pause: &plugin.dialog_pause,
+            data_dir: &plugin.data_dir,
+        };
+        ctx.apply_token("", "tok-1".into());
+        let s1 = plugin.request("panel.state", Value::Null).await.unwrap();
+        assert_eq!(s1["visible"], json!(["vk-status", "vk-logout"]));
+        assert!(s1["message"].as_str().unwrap().contains("выполнен"));
+
+        let check = handle_panel_action_with(
+            &json!({"action": "vk-status", "step": "", "value": ""}),
+            &ctx,
+            |_| panic!(),
+            |_, _| panic!(),
+            |tok| {
+                assert_eq!(tok, "tok-1");
+                Ok("Мария Смирнова".into())
+            },
+        );
+        assert!(check["prompt"].is_null());
+        let s2 = plugin.request("panel.state", Value::Null).await.unwrap();
+        assert!(s2["message"].as_str().unwrap().contains("Мария Смирнова"));
+
+        // Истёкший токен в vk-status сразу открывает ввод нового токена.
+        let expired = handle_panel_action_with(
+            &json!({"action": "vk-status", "step": "", "value": ""}),
+            &ctx,
+            |_| panic!(),
+            |_, _| panic!(),
+            |_| Err(vk::VkError("VK ошибка 5".into())),
+        );
+        assert_eq!(expired["prompt"]["step"], "token");
+
+        // Выход сбрасывает кеш профиля и возвращает кнопки входа.
+        ctx.logout();
+        let s3 = plugin.request("panel.state", Value::Null).await.unwrap();
+        assert_eq!(s3["visible"], json!(["vk-login", "vk-token"]));
+        assert!(!s3["message"].as_str().unwrap().contains("Мария"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn vk_music_widget_renders_states_and_handles_toggle_and_pause() {
+        let dir = std::env::temp_dir().join(format!(
+            "vk-widget-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let plugin = VkPlugin::with_data_dir(&settings(json!({"normalize": "Погромче (−11 LUFS)"})), dir.clone());
+
+        // Без токена — подсказка про вход.
+        let unauth = plugin
+            .request("panel.widget.render", json!({"id": WIDGET_ID}))
+            .await
+            .unwrap();
+        assert_eq!(unauth["badge"], "Нет входа");
+        assert_eq!(unauth["blocks"][0]["type"], "text");
+
+        // Неизвестный виджет отклоняется.
+        assert!(plugin.request("panel.widget.render", json!({"id": "other"})).await.is_err());
+
+        // После входа виджет показывает кнопки запуска, тумблер нормализации, очередь и альбом.
+        *plugin.token.lock().unwrap() = "tok".into();
+        let mut t = sample_track(1);
+        t.artist = "Кино".into();
+        t.title = "Группа крови".into();
+        t.album = "Группа крови".into();
+        plugin.player.play_queue(t, vec![sample_track(2)]);
+        // Ставим на паузу, чтобы отменить фоновый поток загрузки в тестовом окружении без curl-impersonate.
+        assert!(plugin.player.pause());
+
+        let paused_view = plugin
+            .request("panel.widget.render", json!({"id": WIDGET_ID}))
+            .await
+            .unwrap();
+        assert_eq!(paused_view["badge"], "Пауза");
+        assert_eq!(paused_view["subtitle"], "Кино — Группа крови");
+        assert_eq!(paused_view["blocks"][0]["type"], "actions");
+        assert_eq!(paused_view["blocks"][0]["items"][3]["label"], "Продолжить");
+        assert_eq!(paused_view["blocks"][1]["type"], "toggle");
+        assert_eq!(paused_view["blocks"][1]["checked"], true);
+        assert_eq!(paused_view["blocks"][2]["items"][2]["label"], "Альбом");
+        assert_eq!(paused_view["blocks"][2]["items"][2]["value"], "Группа крови");
+
+        // Выключаем и снова включаем нормализацию через тумблер — запоминает режим Loud (−11 LUFS).
+        let norm_off = plugin
+            .request(
+                "panel.widget.action",
+                json!({"id": WIDGET_ID, "action": "toggle-norm", "payload": {"checked": false}}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(plugin.player.norm_mode(), NormMode::Off);
+        assert_eq!(norm_off["blocks"][1]["checked"], false);
+
+        let norm_on = plugin
+            .request(
+                "panel.widget.action",
+                json!({"id": WIDGET_ID, "action": "toggle-norm", "payload": {"checked": true}}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(plugin.player.norm_mode(), NormMode::Loud);
+        assert_eq!(norm_on["blocks"][1]["checked"], true);
+
+        // Кнопка продолжения из виджета снимает паузу, а после полной остановки виджет показывает «Готово».
+        let resumed = plugin
+            .request("panel.widget.action", json!({"id": WIDGET_ID, "action": "toggle-pause"}))
+            .await
+            .unwrap();
+        assert_eq!(resumed["message"], "Продолжил воспроизведение.");
+
+        plugin.player.stop_and_clear();
+        let idle = plugin
+            .request("panel.widget.render", json!({"id": WIDGET_ID}))
+            .await
+            .unwrap();
+        assert_eq!(idle["badge"], "Готово");
+        assert_eq!(idle["blocks"][0]["items"].as_array().unwrap().len(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
