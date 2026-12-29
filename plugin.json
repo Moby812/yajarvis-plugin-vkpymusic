@@ -1,16 +1,17 @@
 {
   "id": "vkpymusic",
   "name": "VKpyMusic",
-  "version": "2.3.0",
-  "description": "Проигрывание музыки ВКонтакте прямо на колонке: поиск треков, «Мой микс», стерео, выравнивание громкости, мультирум/EQ/Bluetooth, запуск, пауза, стоп, громкость. Требуется VK-токен для аудио.",
+  "version": "2.4.0",
+  "description": "Проигрывание музыки ВКонтакте прямо на колонке: поиск треков, «Мой микс», стерео, выравнивание громкости, мультирум/EQ/Bluetooth, виджет на главной, запуск, пауза, стоп, громкость. Требуется VK-токен для аудио.",
   "author": "Moby812",
   "homepage": "https://github.com/Moby812/yajarvis-plugin-vkpymusic",
   "kind": "rust",
   "arch": "arm64",
   "api": 2,
   "category": "media",
+  "types": ["music", "widget"],
   "icon": "icon.svg",
-  "provides": ["tools", "commands", "music", "events"],
+  "provides": ["tools", "commands", "music", "events", "panel_state"],
   "permissions": ["music.pcm"],
   "min_core": "0.11.2",
   "reboot_on_update": false,
@@ -25,8 +26,21 @@
       "label": "Токен VK"
     },
     {
+      "id": "vk-status",
+      "label": "Проверить статус VK"
+    },
+    {
       "id": "vk-logout",
       "label": "Выйти из VK"
+    }
+  ],
+  "widgets": [
+    {
+      "id": "vk-music",
+      "title": "VK Музыка",
+      "description": "Быстрый запуск «Моего микса», «Мне нравится», радио и переключение выравнивания громкости",
+      "default_size": "sm",
+      "refresh_s": 15
     }
   ],
   "settings": [
@@ -77,7 +91,7 @@
       "type": "select",
       "options": ["Пауза", "Приглушение", "Без изменений"],
       "section": "Очередь и воспроизведение",
-      "hint": "Режим управляет действиями плагина. При вызове Джарвиса 0.11.2+ ядро само ставит VK на паузу во всех трёх режимах."
+      "hint": "Режим управляет действиями плагина. На YaJarvis 0.11.2+ при локальном выводе ядро ставит VK на паузу, а на Bluetooth-микшере 0.11.9+ в режиме «Приглушение» музыка плавно приглушается поверх голоса."
     }
   ]
 }

@@ -45,6 +45,13 @@ const WRITE_CHUNK_BYTES: usize = 8192;
 #[cfg(unix)]
 const APLAY_NICE: libc::c_int = -5;
 
+/// Порог непрерывного вывода в `music.pcm` с пустым локальным `pcm` (0,5 с),
+/// выше которого понятно, что звук играет микшер ядра (Bluetooth `0.11.9+`),
+/// а не идёт начальная буферизация мультирума (~260 мс).
+const CORE_MIXED_THRESHOLD_BYTES: usize = OUT_BYTES_PER_SEC / 2;
+/// Верхняя граница пустых итераций `finish()` при ожидании доигрывания Bluetooth-микшера (~10 с).
+const MAX_EMPTY_FINISH_STEPS: usize = 500;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum TalkMode {
     #[default]
@@ -59,6 +66,7 @@ pub struct Now {
     pub id: String,
     pub artist: String,
     pub title: String,
+    pub album: String,
     pub duration: u64,
     pub cover: String,
     pub ring_cover: String,
@@ -172,6 +180,8 @@ pub struct Player {
     refill: Mutex<Option<Arc<Mutex<Refill>>>>,
     /// Мост обратных вызовов ядра (`music.pcm`, `music.state`, `music.play`).
     bridge: Option<HostBridge>,
+    /// Активен микшер ядра (Bluetooth `0.11.9+`), локальный `aplay` не держится.
+    core_mixed: AtomicBool,
     /// Режим выравнивания громкости (EBU R128), разделяется с потоком предзагрузки.
     norm_mode: Arc<AtomicU8>,
     /// Кеш измеренной громкости треков (в памяти + `data/vk_loudness.json`).
@@ -192,17 +202,21 @@ pub(crate) fn format_status(n: &Now) -> String {
 
 pub(crate) fn remote_state_for(n: &Now, pos: f64) -> Value {
     let cover = if n.ring_cover.is_empty() { &n.cover } else { &n.ring_cover };
+    let mut cur = json!({
+        "art": (!cover.is_empty()).then_some(cover.as_str()),
+        "ID": n.id,
+        "Title": n.title,
+        "Author": n.artist,
+    });
+    if !n.album.is_empty() {
+        cur["Album"] = json!(n.album);
+    }
     json!({
         // Кнопка YaJarvis проверяет playing раньше paused.
         "playing": n.playing && !n.paused,
         "active": n.playing,
         "paused": n.paused,
-        "cur": {
-            "art": (!cover.is_empty()).then_some(cover.as_str()),
-            "ID": n.id,
-            "Title": n.title,
-            "Author": n.artist,
-        },
+        "cur": cur,
         "dur": n.duration as f64,
         "pos": pos,
         // Основной статус нужен YaJarvis для палитры; отдельный snapshot не обязателен.
@@ -238,6 +252,7 @@ impl Player {
             removed: Mutex::new(None),
             refill: Mutex::new(None),
             bridge,
+            core_mixed: AtomicBool::new(false),
             norm_mode,
             loudness,
         })
@@ -268,7 +283,30 @@ impl Player {
         state["repeat"] = json!(repeat == Repeat::One);
         state["repeat_mode"] = json!(repeat.mode());
         state["pcm_released"] = json!(self.pcm_released_locked(gate));
+        // В YaJarvis 0.11.9+ Bluetooth-микшер играет музыку вместе с голосом:
+        // при `"mixed": true` ядро приглушает VK по `volume`, а не ставит на паузу.
+        if n.playing
+            && !n.paused
+            && self.core_mixed.load(Ordering::Acquire)
+            && self.talk_mode() != TalkMode::Pause
+        {
+            state["mixed"] = json!(true);
+        }
         state
+    }
+
+    fn set_core_mixed(&self, generation: u32, mixed: bool) {
+        if self.generation.load(Ordering::SeqCst) != generation {
+            return;
+        }
+        if self.core_mixed.swap(mixed, Ordering::SeqCst) != mixed {
+            let mut gate = self.aplay_gate.lock().unwrap();
+            if self.generation.load(Ordering::SeqCst) == generation {
+                self.emit_state_locked(&mut gate);
+            } else {
+                self.core_mixed.store(false, Ordering::SeqCst);
+            }
+        }
     }
 
     fn emit_state_locked(&self, gate: &mut AplayControl) {
@@ -326,6 +364,7 @@ impl Player {
             id: track.id.clone(),
             artist: track.artist.clone(),
             title: track.title.clone(),
+            album: track.album.clone(),
             duration: track.duration,
             cover: track.cover.clone(),
             ring_cover: track.ring_cover.clone(),
@@ -404,7 +443,16 @@ impl Player {
     }
 
     pub(crate) fn set_talk_mode(&self, mode: TalkMode) {
-        *self.talk_mode.lock().unwrap() = mode;
+        let changed = {
+            let mut cur = self.talk_mode.lock().unwrap();
+            let diff = *cur != mode;
+            *cur = mode;
+            diff
+        };
+        if changed && self.core_mixed.load(Ordering::Acquire) {
+            let mut gate = self.aplay_gate.lock().unwrap();
+            self.emit_state_locked(&mut gate);
+        }
     }
 
     pub(crate) fn talk_mode(&self) -> TalkMode {
@@ -854,6 +902,7 @@ impl Player {
     fn cancel_audio_locked(&self, gate: &mut AplayControl) -> (u32, u32) {
         self.cache.cancel(false);
         self.pcm_trace.lock().unwrap().take();
+        self.core_mixed.store(false, Ordering::SeqCst);
         let generation = self.generation.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
         let pid = self.aplay_pid.swap(0, Ordering::SeqCst);
         gate.mark_expected_stop(pid);
@@ -1324,6 +1373,11 @@ struct AplaySink<'a> {
     ready: bool,
     gain: f32,
     normalizer: TrackNormalizer,
+    /// Сколько байт уже учтено в `Trace` при пустых ответах `music.pcm`
+    /// (буферизация мультирума или Bluetooth-микшер 0.11.9+), чтобы не считать дважды в `finish()`.
+    core_credited: usize,
+    /// Сколько байт подряд `music.pcm` принял с `active=true, paced=true, pcm="", device=None`.
+    core_empty_streak: usize,
 }
 
 impl<'a> AplaySink<'a> {
@@ -1353,6 +1407,8 @@ impl<'a> AplaySink<'a> {
                 offset_secs,
                 player.norm_mode(),
             ),
+            core_credited: 0,
+            core_empty_streak: 0,
         })
     }
 
@@ -1378,6 +1434,8 @@ impl<'a> AplaySink<'a> {
                 0.0,
                 player.norm_mode(),
             ),
+            core_credited: 0,
+            core_empty_streak: 0,
         }))
     }
 
@@ -1436,6 +1494,21 @@ impl<'a> AplaySink<'a> {
         Ok(true)
     }
 
+    fn close_child(&mut self) {
+        let Some((mut old_child, old_stdin)) = self.child.take() else {
+            return;
+        };
+        drop(old_stdin);
+        self.device = None;
+        let pid = old_child.id();
+        {
+            let mut gate = self.player.aplay_gate.lock().unwrap();
+            gate.mark_expected_stop(pid);
+            self.clear_owned_pid_for(pid, &mut gate);
+        }
+        kill_child(&mut old_child);
+    }
+
     fn write_pcm_chunk(
         &mut self,
         stereo_pcm: &[u8],
@@ -1463,21 +1536,41 @@ impl<'a> AplaySink<'a> {
                     }
                     std::thread::sleep(rem.min(Duration::from_millis(20)));
                 }
-                if !cancel() {
-                    trace.write_start();
-                    trace.write_end(Some(stereo_pcm.len()));
-                    self.mark_ready();
+            }
+            if !cancel() {
+                // Учитываем прогресс и готовность предзагрузки сразу: на Bluetooth-микшере
+                // YaJarvis 0.11.9+ ядро играет звук само и всегда возвращает `pcm: ""`
+                // с `paced: true`. Для мультирума эти байты вычтутся при доигрывании хвоста.
+                trace.write_start();
+                trace.write_end(Some(stereo_pcm.len()));
+                self.core_credited = self.core_credited.saturating_add(stereo_pcm.len());
+                self.mark_ready();
+                if self.room.active() && self.room.paced() && self.room.device().is_none() {
+                    self.core_empty_streak = self.core_empty_streak.saturating_add(stereo_pcm.len());
+                    if self.core_empty_streak >= CORE_MIXED_THRESHOLD_BYTES {
+                        self.close_child();
+                        self.player.set_core_mixed(self.generation, true);
+                    }
                 }
             }
             return Ok(());
         }
+        self.core_empty_streak = 0;
+        self.player.set_core_mixed(self.generation, false);
         let device = self.room.device().map(str::to_owned);
         if !self.ensure_child(device.as_deref())? {
             return Ok(());
         }
         trace.write_start();
         let result = self.write_all(bytes);
-        trace.write_end((result.is_ok() && !cancel()).then_some(bytes.len()));
+        let credit = if result.is_ok() && !cancel() {
+            let excess = bytes.len().saturating_sub(stereo_pcm.len()).min(self.core_credited);
+            self.core_credited -= excess;
+            Some(bytes.len() - excess)
+        } else {
+            None
+        };
+        trace.write_end(credit);
         result
     }
 
@@ -1492,6 +1585,7 @@ impl<'a> AplaySink<'a> {
                 self.write_pcm_chunk(&norm_tail, trace, cancel)?;
             }
         }
+        let mut empty_steps = 0usize;
         while self.room.active() && !cancel() {
             let Some(tail) = self.room.route(&[]) else {
                 break;
@@ -1500,14 +1594,27 @@ impl<'a> AplaySink<'a> {
                 break;
             }
             if !tail.is_empty() {
+                empty_steps = 0;
                 let device = self.room.device().map(str::to_owned);
                 if !self.ensure_child(device.as_deref())? {
                     break;
                 }
                 trace.write_start();
                 let result = self.write_all(&tail);
-                trace.write_end((result.is_ok() && !cancel()).then_some(tail.len()));
+                let credit = if result.is_ok() && !cancel() {
+                    let excess = tail.len().min(self.core_credited);
+                    self.core_credited -= excess;
+                    Some(tail.len() - excess)
+                } else {
+                    None
+                };
+                trace.write_end(credit);
                 result?;
+            } else {
+                empty_steps += 1;
+                if empty_steps >= MAX_EMPTY_FINISH_STEPS {
+                    break;
+                }
             }
         }
         Ok(())
@@ -1642,6 +1749,9 @@ impl AplaySink<'_> {
 impl Drop for AplaySink<'_> {
     fn drop(&mut self) {
         self.normalizer.finalize(false);
+        if !self.is_cancelled() {
+            self.player.core_mixed.store(false, Ordering::SeqCst);
+        }
         let Some((mut child, stdin)) = self.child.take() else { return };
         drop(stdin);
         let pid = child.id();
@@ -2193,6 +2303,7 @@ mod tests {
             id: id.to_string(),
             title: format!("T{id}"),
             artist: "A".into(),
+            album: String::new(),
             url: format!("https://cdn/{id}.m3u8"),
             duration: 10,
             cover: String::new(),
@@ -3082,6 +3193,11 @@ mod tests {
                 write_pcm(&mut sink, input, OUT_RATE, 0.0, &|| false, &trace).unwrap();
                 sink.finish(&trace, &|| false).unwrap();
                 sink.normalizer.finalize(true);
+                // Дожидаемся штатного завершения cat по EOF, чтобы Drop не оборвал буфер по SIGTERM.
+                if let Some((mut child, stdin)) = sink.child.take() {
+                    drop(stdin);
+                    let _ = child.wait();
+                }
             }
             let raw = std::fs::read(&out_path).unwrap_or_default();
             let _ = std::fs::remove_file(&out_path);
@@ -3175,32 +3291,118 @@ mod tests {
         assert_eq!(BT_ATTEMPTS.load(Ordering::SeqCst), 2);
     }
 
+    #[cfg(unix)]
     #[test]
-    fn unpaced_empty_pcm_advances_trace_while_paced_buffering_does_not_double_count() {
-        // 1. paced: true + пустой pcm (начальная буферизация мультирума) не дублирует trace.
-        let paced_bridge = HostBridge::from_handlers(
-            |_, _| Ok(json!({"active": true, "paced": true, "pcm": ""})),
-            |_, _| {},
-        );
-        let p1 = Player::with_bridge(Some(paced_bridge));
-        let g1 = p1.generation.load(Ordering::SeqCst);
-        let mut s1 = AplaySink::open(&p1, g1, "p1", 10.0, |_| panic!("should not spawn aplay")).unwrap();
-        let t1 = Trace::new(10.0, false);
-        s1.write_pcm_chunk(&vec![0u8; 1920], &t1, &|| false).unwrap();
-        assert_eq!(t1.position().0, 10.0);
-        assert!(!s1.ready);
+    fn bluetooth_mixer_advances_progress_sets_mixed_and_multiroom_does_not_double_count() {
+        use std::sync::atomic::AtomicUsize;
 
-        // 2. paced: false + пустой pcm сам темпирует и продвигает trace/ready.
-        let unpaced_bridge = HostBridge::from_handlers(
-            |_, _| Ok(json!({"active": true, "paced": false, "pcm": ""})),
+        // 1. Bluetooth-микшер YaJarvis 0.11.9+: `active: true, paced: true, pcm: ""` без `device`.
+        let finish_drains = Arc::new(AtomicUsize::new(0));
+        let drains_ref = Arc::clone(&finish_drains);
+        let pushed_states = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let states_ref = Arc::clone(&pushed_states);
+        let bt_bridge = HostBridge::from_handlers(
+            move |_, req| {
+                let pcm = req["pcm"].as_str().unwrap_or("");
+                if pcm.is_empty() {
+                    let step = drains_ref.fetch_add(1, Ordering::SeqCst);
+                    Ok(json!({"active": step < 2, "paced": true, "pcm": ""}))
+                } else {
+                    Ok(json!({"active": true, "paced": true, "pcm": ""}))
+                }
+            },
+            move |method, payload| {
+                if method == "music.state" {
+                    states_ref.lock().unwrap().push(payload);
+                }
+            },
+        );
+        let p_bt = Player::with_bridge(Some(bt_bridge));
+        p_bt.set_talk_mode(TalkMode::Duck);
+        p_bt.now.lock().unwrap().playing = true;
+        let g_bt = p_bt.generation.load(Ordering::SeqCst);
+        let mut s_bt = AplaySink::open(&p_bt, g_bt, "bt-mix", 10.0, |_| {
+            let mut child = Command::new("sh")
+                .args(["-c", "exec cat >/dev/null"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| e.to_string())?;
+            let stdin = child.stdin.take().unwrap();
+            Ok((child, stdin))
+        })
+        .unwrap();
+        // Имитируем открытый ранее локальный aplay до переключения на Bluetooth-микшер.
+        assert!(s_bt.ensure_child(None).unwrap());
+        assert!(s_bt.child.is_some());
+
+        let t_bt = Trace::new(10.0, false);
+        let chunk = vec![0u8; WRITE_CHUNK_BYTES];
+        // Отправляем > 0.5 с (13 чанков ≈ 0.55 с), чтобы преодолеть порог CORE_MIXED_THRESHOLD_BYTES.
+        for _ in 0..13 {
+            s_bt.write_pcm_chunk(&chunk, &t_bt, &|| false).unwrap();
+        }
+        assert!(s_bt.ready);
+        assert!(s_bt.child.is_none(), "local aplay must be closed on core BT mixer");
+        assert!(t_bt.summary(g_bt, 0).contains(&format!("bytes={}", 13 * WRITE_CHUNK_BYTES)));
+        assert_eq!(p_bt.remote_state()["mixed"], true);
+        assert!(pushed_states.lock().unwrap().iter().any(|s| s["mixed"] == true));
+
+        // В режиме Pause не просим ядро приглушать вместо паузы.
+        p_bt.set_talk_mode(TalkMode::Pause);
+        assert!(p_bt.remote_state().get("mixed").is_none());
+
+        s_bt.finish(&t_bt, &|| false).unwrap();
+        assert_eq!(finish_drains.load(Ordering::SeqCst), 3);
+
+        // 2. Начальная буферизация мультирума (2 пустых чанка + 2 обычных + 2 хвоста в finish)
+        // даёт ровно 4 * 1920 байт в Trace без двойного подсчёта и не включает mixed.
+        let step = Arc::new(AtomicUsize::new(0));
+        let step_ref = Arc::clone(&step);
+        let mr_chunk = vec![1u8; 1920];
+        let mr_b64 = crate::bridge::b64_encode(&mr_chunk);
+        let mr_bridge = HostBridge::from_handlers(
+            move |_, req| {
+                let n = step_ref.fetch_add(1, Ordering::SeqCst);
+                let empty_in = req["pcm"].as_str().unwrap_or("").is_empty();
+                if empty_in {
+                    // finish: выдаём 2 задержанных чанка, на втором active=false
+                    Ok(json!({"active": n < 5, "paced": true, "pcm": mr_b64}))
+                } else if n < 2 {
+                    Ok(json!({"active": true, "paced": true, "pcm": ""}))
+                } else {
+                    Ok(json!({"active": true, "paced": true, "pcm": mr_b64}))
+                }
+            },
             |_, _| {},
         );
-        let p2 = Player::with_bridge(Some(unpaced_bridge));
-        let g2 = p2.generation.load(Ordering::SeqCst);
-        let mut s2 = AplaySink::open(&p2, g2, "p2", 10.0, |_| panic!("should not spawn aplay")).unwrap();
-        let t2 = Trace::new(10.0, false);
-        s2.write_pcm_chunk(&vec![0u8; 1920], &t2, &|| false).unwrap(); // 10 мс стерео PCM
-        assert!(t2.position().0 > 10.0);
-        assert!(s2.ready);
+        let p_mr = Player::with_bridge(Some(mr_bridge));
+        p_mr.set_talk_mode(TalkMode::Duck);
+        p_mr.now.lock().unwrap().playing = true;
+        let g_mr = p_mr.generation.load(Ordering::SeqCst);
+        let mut s_mr = AplaySink::open(&p_mr, g_mr, "mr", 0.0, |_| {
+            let mut child = Command::new("sh")
+                .args(["-c", "exec cat >/dev/null"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| e.to_string())?;
+            let stdin = child.stdin.take().unwrap();
+            Ok((child, stdin))
+        })
+        .unwrap();
+        let t_mr = Trace::new(0.0, false);
+        for _ in 0..4 {
+            s_mr.write_pcm_chunk(&mr_chunk, &t_mr, &|| false).unwrap();
+        }
+        s_mr.finish(&t_mr, &|| false).unwrap();
+        assert!(
+            t_mr.summary(g_mr, 0).contains(&format!("bytes={}", 4 * 1920)),
+            "expected exact 4 chunks without double counting, got: {}",
+            t_mr.summary(g_mr, 0)
+        );
+        assert!(p_mr.remote_state().get("mixed").is_none());
     }
 }

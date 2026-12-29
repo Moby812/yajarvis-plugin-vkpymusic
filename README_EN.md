@@ -1,6 +1,6 @@
 # VKpyMusic for YaJarvis
 
-**Version 2.3.0** · [Changelog](CHANGELOG_EN.md) · [Русский](README_RU.md)
+**Version 2.4.0** · [Changelog](CHANGELOG_EN.md) · [Русский](README_RU.md)
 
 [![Downloads across all releases](https://img.shields.io/github/downloads/Moby812/yajarvis-plugin-vkpymusic/total.svg)](https://github.com/Moby812/yajarvis-plugin-vkpymusic/releases)
 
@@ -20,6 +20,7 @@ Sign-in is handled interactively through the plugin card action buttons (passwor
 
 - **«Войти в VK»** — prompts step-by-step for your login and password, and asks for a 2FA code (call, SMS, or authenticator app) only if VK requests it. If you are already signed in, it verifies and displays your profile name.
 - **«Токен VK»** — when no token is saved (or the current one has expired), prompts to paste a ready token with `audio.*` access, verifies it, and saves it (useful if VK requires solving a captcha on a computer). When a token is already saved, it checks and displays the profile.
+- **«Проверить статус VK»** — verifies the saved token and displays your profile name (in YaJarvis 0.11.9+, the card dynamically shows only sign-in buttons before login, and status/logout buttons once signed in).
 - **«Выйти из VK»** — asks for confirmation, then deletes the saved token, stops playback, and clears the queue, history, and cache.
 
 Upgrading from `<= 2.1.0` migrates your existing token automatically without forcing re-login. You can also say “Проверь ВК токен” to verify the token by voice.
@@ -75,7 +76,9 @@ Choose repeat one or repeat all in the panel. Repeat all loops the current song 
 | `normalize` | Выкл | Inter-track EBU R128 loudness normalization: Off («Выкл»), Standard («Стандарт (−14 LUFS)»), or Louder («Погромче (−11 LUFS)») |
 | `talk_mode` | Пауза | Choose «Пауза» to pause, «Приглушение» to lower the volume gradually or «Без изменений» to leave playback unchanged |
 
-**When you wake YaJarvis 0.11.2+**, the core sends VK the same pause command as the player button before the conversation starts. The plugin honors that command in every mode. Ducking works while the core allows playback to continue.
+**When you wake YaJarvis 0.11.2+** on local speaker output, the core sends VK a pause command before the conversation starts in every mode. On **YaJarvis 0.11.9+** with the Bluetooth mixer in Duck mode, the plugin reports `"mixed": true` so VK music smoothly ducks under the assistant's voice instead of pausing.
+
+**YaJarvis 0.11.9+** also unlocks the **“VK Музыка”** Home screen widget (enable in **Settings → Themes → Home widgets**) with one-click My Mix, Liked tracks, and radio launchers, pause/resume, queue info, and a live loudness-normalization toggle.
 
 After upgrading, select your preferred mode and save the settings. Until the first save, the plugin honors your previous settings even though the panel initially displays «Пауза».
 
