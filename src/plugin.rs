@@ -70,6 +70,40 @@ impl LibraryCache {
             .map(|(_, t)| t.clone())
     }
 
+    // У старой панели в play_id нет индекса. Восстанавливаем порядок, только
+    // если трек однозначно относится к одному свежему списку.
+    fn library_tail(&self, id: &str) -> Vec<Track> {
+        let lists = self.opened.iter().map(|(_, at, page)| (at, page))
+            .chain(self.liked.iter().map(|(at, page)| (at, page)));
+        let mut matches = lists.filter(|(at, _)| at.elapsed() < LIBRARY_CACHE_TTL)
+            .flat_map(|(_, page)| page.entries.iter().enumerate()
+                .filter(move |(_, t)| t.matches_id(id))
+                .map(move |(i, _)| &page.entries[i+1..]));
+        match (matches.next(), matches.next()) {
+            (Some(tail), None) => tail.to_vec(),
+            _ => Vec::new(),
+        }
+    }
+
+    // Resolve only the IDs from this click. Searches from other tabs may have
+    // updated cache order, and audio URLs must never come from the panel.
+    fn search_selection(&self, id: &str, next: &Value) -> Result<(Track, Vec<Track>), String> {
+        let ids = next.as_array().filter(|v| v.len() <= 50)
+            .ok_or("Неверный список треков.")?;
+        let find = |key: &str| self.search_track(key)
+            .filter(|t| t.id == key)
+            .ok_or_else(|| "Результаты поиска устарели. Повторите поиск.".to_owned());
+        let first = find(id)?;
+        let mut rest = Vec::with_capacity(ids.len());
+        for raw in ids {
+            let key = raw.as_str().ok_or("Неверный ID трека.")?;
+            if key != id && !rest.iter().any(|t: &Track| t.id == key) {
+                rest.push(find(key)?);
+            }
+        }
+        Ok((first, rest))
+    }
+
     fn bind_account(&mut self, user: i64, dir: &Path) {
         self.account = Some(user);
         if dir.as_os_str().is_empty() { return; }
@@ -1536,6 +1570,22 @@ fn resolve_track_id(player: &Player, library: &Mutex<LibraryCache>, raw: &Value)
     Ok(ids.pop().unwrap_or(id))
 }
 
+fn radio_source(mut radio: mix::TrackRadio, token: String, append: u32) -> crate::player::Refill {
+    crate::player::Refill {
+        append,
+        load: Box::new(move |offset| {
+            radio.page(&token, offset).map(|(tracks, next)| (tracks, Some(next)))
+        }),
+    }
+}
+
+fn play_list(player: &Arc<Player>, first: Track, rest: Vec<Track>, token: &str) {
+    let token = token.to_owned();
+    player.play_selection(first, rest, Some(Box::new(move |last| {
+        mix::TrackRadio::new(last).ok().map(|radio| radio_source(radio, token.clone(), 0))
+    })));
+}
+
 /// Обработать RPC-запрос "music" от ядра (контракт provides: ["music"]).
 fn handle_music(
     op: &str,
@@ -1658,12 +1708,7 @@ fn handle_music(
             let (page, offset) = radio.page(&tk, 0)?;
             let mut tracks = page.into_iter();
             let first = tracks.next().ok_or("VK не нашёл похожих треков.")?;
-            let source = crate::player::Refill {
-                append: offset,
-                load: Box::new(move |offset| {
-                    radio.page(&tk, offset).map(|(tracks, next)| (tracks, Some(next)))
-                }),
-            };
+            let source = radio_source(radio, tk, offset);
             if !player.start_radio(&seed.id, first.clone(), tracks.collect(), source) {
                 return Err("Трек уже сменился. Запустите подборку ещё раз.".into());
             }
@@ -1869,12 +1914,23 @@ fn handle_music(
             let msg = ensure_token(creds, token, data_dir);
             if !msg.is_empty() { return Err(msg); }
             let t = current_token(token);
-            let track = if let Some(track) = player.play_known(&id) {
+            let track = if let Some(ids) = args.get("next_ids") {
+                let (track, rest) = {
+                    let mut cache = library.lock().unwrap();
+                    cache.for_token(&t);
+                    cache.search_selection(&id, ids)?
+                };
+                play_list(player, track.clone(), rest, &t);
+                track
+            } else if player.can_next() && let Some(track) = player.play_known(&id) {
                 track
             } else {
-                let track = known_catalog_track(library, &t, &id)?
-                    .ok_or("Трек не найден.")?;
-                player.play(track.clone());
+                let track = match player.take_removed(&id).or_else(|| cached_playback_track(player, &id)) {
+                    Some(track) => track,
+                    None => known_catalog_track(library, &t, &id)?.ok_or("Трек не найден.")?,
+                };
+                let rest = library.lock().unwrap().library_tail(&id);
+                play_list(player, track.clone(), rest, &t);
                 track
             };
             sync_liked(player, &t, library);
@@ -1924,6 +1980,9 @@ fn handle_music(
             if let Some(index) = args["index"].as_u64() {
                 let i = usize::try_from(index).map_err(|_| "Неверная позиция в плейлисте.")?;
                 if i >= tracks.len() { return Err("Неверная позиция в плейлисте.".into()); }
+                if args["expected"].as_str().is_some_and(|id| tracks[i].id != id) {
+                    return Err("Плейлист изменился. Обновите список треков.".into());
+                }
                 tracks.drain(..i);
             } else if args["shuffle"] == true {
                 shuffle_tracks(&mut tracks);
@@ -1933,7 +1992,7 @@ fn handle_music(
             if queued {
                 player.enqueue_tracks(tracks);
             } else {
-                player.play_queue(tracks.remove(0), tracks);
+                play_list(player, tracks.remove(0), tracks, &t);
                 if key != LIKED_SECTION { sync_liked(player, &t, library); }
             }
             Ok(json!({
@@ -2337,6 +2396,43 @@ mod tests {
     }
 
     #[test]
+    fn saved_playlist_and_legacy_id_expose_the_same_tail_in_snapshot() {
+        let player = Player::new();
+        let token = Arc::new(Mutex::new("mock".into()));
+        let creds = Arc::new(Mutex::new(Creds::default()));
+        let playlist = vk::playlist_from(&json!({"owner_id":-2,"id":18,"title":"Saved","count":3})).unwrap();
+        let key = playlist.key();
+        let entries = (1..=3).map(|id| Track { audio_id: 0, ..sample_track(id) }).collect();
+        let page = vk::LibraryPage { entries, partial: false };
+        let cache = Mutex::new(LibraryCache {
+            token: "mock".into(),
+            listing: Some((Instant::now(), vk::LibraryPage { entries: vec![playlist], partial: false })),
+            opened: VecDeque::from([(key.clone(), Instant::now(), page.clone())]),
+            ..LibraryCache::default()
+        });
+        let call = |op, args| handle_music(op, &args, &player, &token, &creds, Path::new(""), 20, &cache);
+        for (op, args) in [
+            ("play_id", json!({"id":"vktrack:2:42"})),
+            ("play_playlist", json!({"id":key,"index":1,"expected":"vktrack:2:42"})),
+        ] {
+            call(op, args).unwrap();
+            let snapshot = call("snapshot", Value::Null).unwrap();
+            assert_eq!(snapshot["value"]["queue"], 1);
+            assert_eq!(snapshot["value"]["can_next"], true);
+            assert_eq!(snapshot["value"]["next"][0]["ID"], "vktrack:3:42");
+            player.stop_and_clear();
+        }
+        call("play_id", json!({"id":"vktrack:2:42"})).unwrap();
+        assert_eq!(player.queue_preview(1)[0].id, "vktrack:3:42");
+        player.stop_and_clear();
+        let mut cache = cache.lock().unwrap();
+        cache.liked = Some((Instant::now(), page));
+        assert!(cache.library_tail("vktrack:2:42").is_empty());
+        cache.opened.clear();
+        assert_eq!(cache.library_tail("vktrack:2:42")[0].id, "vktrack:3:42");
+    }
+
+    #[test]
     fn liked_uses_displayed_order_and_queues_without_replacing_playback() {
         let player = Player::new();
         let token = Arc::new(Mutex::new("mock".into()));
@@ -2348,7 +2444,9 @@ mod tests {
             ..LibraryCache::default()
         });
         let call = |args| handle_music("play_liked", &args, &player, &token, &creds, std::path::Path::new(""), 20, &cache);
-        let result = call(json!({"index":202,"shuffle":true})).unwrap();
+        assert!(call(json!({"index":202,"expected":"vktrack:1:42"})).is_err());
+        assert!(!player.status().playing);
+        let result = call(json!({"index":202,"expected":"vktrack:203:42","shuffle":true})).unwrap();
         assert_eq!(result["value"]["ID"], "vktrack:203:42");
         assert!(player.status().liked);
         assert_eq!(player.queue_len(), 2);
@@ -2711,6 +2809,34 @@ mod tests {
         assert_eq!(player.queue_preview(1)[0].owner_id, -2);
         assert_eq!(known_catalog_track(&cache, "mock-token", "vktrack:-1:3").unwrap().unwrap().owner_id, -1);
         assert!(known_catalog_track(&cache, "another-token", "vktrack:-1:3").unwrap().is_none());
+    }
+
+    #[test]
+    fn search_click_replaces_queue_in_visible_order_even_for_known_tracks() {
+        let player = Player::new();
+        let token = Arc::new(Mutex::new("mock".into()));
+        let creds = Arc::new(Mutex::new(Creds::default()));
+        let cache = Mutex::new(LibraryCache::default());
+        let search = |ids: &[i64]| search_player(&cache, "mock", &json!({"query":"test"}), |_, _| {
+            Ok(ids.iter().map(|&id| Track { audio_id: 0, owner_id: 0,
+                title: id.to_string(), ..sample_track(id) }).collect())
+        }).unwrap();
+        let results = search(&[1, 2, 3, 4]);
+        let id = |i: usize| results["value"]["items"][i]["ID"].as_str().unwrap();
+        search(&[3, 8, 2]); // a second panel has changed the cache order
+        let play = |i, next| handle_music("play_id", &json!({"id":id(i),"next_ids":next}),
+            &player, &token, &creds, Path::new(""), 20, &cache);
+        play(1, json!([id(2),id(3),id(1),id(3)])).unwrap();
+        assert_eq!(player.status().id, id(1));
+        assert_eq!(player.queue_preview(5).iter().map(|t| t.id.clone()).collect::<Vec<_>>(), [id(2),id(3)]);
+        assert!(play(0, json!(["missing"])).is_err());
+        assert!(play(0, json!(vec![id(1);51])).is_err());
+        assert_eq!(player.status().id, id(1));
+        assert_eq!(player.queue_len(), 2);
+        play(3, json!([])).unwrap();
+        assert_eq!(player.status().id, id(3));
+        assert_eq!(player.queue_len(), 0);
+        player.stop_and_clear();
     }
 
     #[test]
