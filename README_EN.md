@@ -8,7 +8,9 @@ VKpyMusic searches for and plays VK music on a speaker running [YaJarvis](https:
 
 ## Installation
 
-You need an **ARM64** speaker with YaJarvis **0.11.2 or newer** (**0.11.3+** for multiroom, stereo pair, Room EQ, Bluetooth A2DP, and instant state push), `aplay` and a VK account with music access.
+You need an **ARM64** speaker with YaJarvis **0.11.2 or newer** (**0.11.3+** for multiroom, stereo pair, Room EQ, Bluetooth A2DP, and instant state push) and a VK account with music access.
+
+Linux uses `aplay` for local audio. On Android the plugin automatically uses the player included with the YaJarvis station package. Station Max uses `aaudio-sink` (stereo) and Station 1 uses `mini1-pcm` (mono). If the player is missing, update the station package with JarvisSetup. Audio output startup was tested on Station Max with [the max.32 test build](https://github.com/newfpv/YaJarvis/tree/0bb189f5ec75c10f4991facf0283cf25d8dc46d0/android).
 
 1. In the web panel, open **Connections → Plugins → Unofficial (community)** and install `vkpymusic`. For manual installation, download `jarvis-plugin-arm64.zip` from [Releases](https://github.com/Moby812/yajarvis-plugin-vkpymusic/releases) and upload the ZIP intact.
 2. Choose one sign-in method below.
@@ -112,7 +114,7 @@ The script fetches the `curl-impersonate` bundle through `scripts/fetch_curl.sh`
 <summary>Plugin internals and catalog publishing</summary>
 
 - The plugin runs as a standalone Rust process using API 2 (concurrent RPC with non-blocking request handling). YaJarvis routes `play_music` to the VK source via the `music` RPC. Card actions `vk-login`, `vk-token` and `vk-logout` use `panel.action`, while `vk_search`, `vk_login`, `vk_submit_code` and `vk_check_token` tools serve the voice assistant.
-- The player supports direct MP3 and HLS. For HLS, it parses M3U8 playlists, decrypts AES-128-CBC segments when needed and extracts MP3 or AAC from MPEG-TS. The plugin uses `minimp3` and `symphonia` with linear-interpolation resampling (plus optional EBU R128 loudness normalization with a 5 ms lookahead peak limiter and `data/vk_loudness.json` cache) to output 48 kHz stereo audio via `music.pcm` / `aplay`.
+- The player supports direct MP3 and HLS. For HLS, it parses M3U8 playlists, decrypts AES-128-CBC segments when needed and extracts MP3 or AAC from MPEG-TS. The plugin uses `minimp3` and `symphonia` with linear-interpolation resampling (plus optional EBU R128 loudness normalization with a 5 ms lookahead peak limiter and `data/vk_loudness.json` cache) to route 48 kHz stereo through `music.pcm`. If the core returns audio for local playback, the plugin sends it to the speaker’s player.
 - Preloading uses whole HLS segments or 64 KiB MP3 blocks, so a preview can slightly exceed 30 seconds. Downloads resume at the next segment or byte. If the server ignores HTTP Range, the player skips the cached prefix in the full response.
 - The archive includes `curl-impersonate` and a `cacert.pem` root CA bundle. TLS certificate verification is enabled via `--cacert`, and URLs and POST bodies (including passwords, tokens and signed CDN links) are passed via stdin (`--config -`) rather than process arguments.
 - Pushing a `v*` tag triggers the [GitHub Actions workflow](.github/workflows/release.yml) to build and publish the archive. The catalog requires a public repository with the `yajarvis-plugin` and `yajarvis-media` topics and a regular release with the `jarvis-plugin-arm64.zip` asset.

@@ -1,9 +1,9 @@
 //! Локальный плеер VK-треков: скачивание mp3/HLS, декодирование (minimp3 / symphonia),
 //! ресемплинг в 48 кГц стерео, маршрутизация через `music.pcm` (мультирум, стереопара,
-//! Room EQ, Bluetooth A2DP) и вывод в ALSA через `aplay`.
+//! Room EQ, Bluetooth A2DP) и вывод через AAudio, OpenSL ES или ALSA.
 //!
 //! Трек играет в фоновом потоке, чтобы вызов инструмента вернулся быстро.
-//! Пауза закрывает aplay, возобновление запускает его с сохранённой позиции.
+//! Пауза закрывает проигрыватель, возобновление запускает его с сохранённой позиции.
 
 use minimp3::{Decoder, Frame as Mp3Frame};
 use serde_json::{Value, json};
@@ -1088,7 +1088,7 @@ impl Player {
                     }
                     let Some(sink) = output.as_mut() else { return Ok(false) };
                     write_pcm(sink, &pcm, rate, skip, &current, trace)
-                        .map_err(|e| format!("запись в aplay: {e}"))?;
+                        .map_err(|e| format!("запись звука: {e}"))?;
                     played += duration - skip;
                 }
                 skip = (skip - duration).max(0.0);
@@ -1098,7 +1098,7 @@ impl Player {
             if output.is_none() { return Err("нет данных MP3 для воспроизведения".into()); }
             if let Some(sink) = output.as_mut() {
                 sink.finish(trace, &current)
-                    .map_err(|e| format!("запись в aplay: {e}"))?;
+                    .map_err(|e| format!("запись звука: {e}"))?;
                 if !current() {
                     sink.normalizer.finalize(true);
                 }
@@ -1190,7 +1190,7 @@ impl Player {
             let Some(sink) = output.as_mut() else { return Ok(()) };
             let start_secs = if seg == start_seg { skip_in_first } else { 0.0 };
             write_pcm(sink, &pcm, sample_rate, start_secs, &current, trace)
-                .map_err(|e| format!("запись в aplay: {e}"))?;
+                .map_err(|e| format!("запись звука: {e}"))?;
             if seg + 1 < total {
                 *retry_at = Some(pl.segment_start(seg + 1));
                 trace.phase("hls-prepare", Some(seg + 2));
@@ -1200,7 +1200,7 @@ impl Player {
         if current() { return Ok(()); }
         if let Some(sink) = output.as_mut() {
             sink.finish(trace, &current)
-                .map_err(|e| format!("запись в aplay: {e}"))?;
+                .map_err(|e| format!("запись звука: {e}"))?;
             if !current() {
                 sink.normalizer.finalize(true);
             }
@@ -1636,6 +1636,8 @@ impl<'a> AplaySink<'a> {
         let Some((_, w)) = self.child.as_mut() else {
             return Ok(());
         };
+        let local = local_pcm(local_output(), bytes)?;
+        let bytes = local.as_ref();
         let mut result = w.write_all(bytes);
         if result.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::BrokenPipe) {
             match self.restart() {
@@ -1729,7 +1731,7 @@ impl<'a> AplaySink<'a> {
         }
         let (child, stdin) =
             Self::start_child(player, &mut gate, self.start, self.device.as_deref()).map_err(|e| {
-                io::Error::new(io::ErrorKind::BrokenPipe, format!("не удалось перезапустить aplay: {e}"))
+                io::Error::new(io::ErrorKind::BrokenPipe, format!("не удалось перезапустить проигрыватель: {e}"))
             })?;
         self.child = Some((child, stdin));
         Ok(true)
@@ -1974,6 +1976,63 @@ fn pid_alive(_pid: u32) -> bool {
     false
 }
 
+#[derive(Debug, PartialEq)]
+enum LocalOutput {
+    Alsa,
+    AAudio(std::path::PathBuf),
+    OpenSl(std::path::PathBuf),
+    Missing,
+}
+
+fn select_output(android: bool, data: &Path) -> LocalOutput {
+    if !android { return LocalOutput::Alsa; }
+    // Установщик кладёт программы вывода в каталог данных ядра.
+    // Ядро запускает плагин в <данные ядра>/plugins/vkpymusic/data.
+    if !data.is_absolute() || !data.ends_with("plugins/vkpymusic/data") {
+        return LocalOutput::Missing;
+    }
+    let Some(core) = data.ancestors().nth(3) else { return LocalOutput::Missing };
+    for name in ["aaudio-sink", "mini1-pcm"] {
+        let path = core.join(name);
+        let Ok(meta) = path.symlink_metadata() else { continue };
+        if !meta.is_file() { continue; }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o111 == 0 { continue; }
+        }
+        if name == "aaudio-sink" { return LocalOutput::AAudio(path); }
+        return LocalOutput::OpenSl(path);
+    }
+    LocalOutput::Missing
+}
+
+fn local_output() -> &'static LocalOutput {
+    static OUTPUT: std::sync::OnceLock<LocalOutput> = std::sync::OnceLock::new();
+    OUTPUT.get_or_init(|| select_output(
+        Path::new("/system/bin/linker64").is_file() && Path::new("/system/bin/getprop").is_file(),
+        &std::env::current_dir().unwrap_or_default(),
+    ))
+}
+
+// После music.pcm учитываем позицию и буферы в стерео. Только конечный
+// вывод на Станции 1 принимает 16-битный моносигнал на той же частоте.
+fn local_pcm<'a>(output: &LocalOutput, bytes: &'a [u8]) -> io::Result<std::borrow::Cow<'a, [u8]>> {
+    if !matches!(output, LocalOutput::OpenSl(_)) {
+        return Ok(std::borrow::Cow::Borrowed(bytes));
+    }
+    if bytes.len() % 4 != 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "неполный стереокадр"));
+    }
+    let mut mono = Vec::with_capacity(bytes.len() / 2);
+    for f in bytes.chunks_exact(4) {
+        let l = i16::from_le_bytes([f[0], f[1]]) as i32;
+        let r = i16::from_le_bytes([f[2], f[3]]) as i32;
+        mono.extend_from_slice(&(((l + r) / 2) as i16).to_le_bytes());
+    }
+    Ok(std::borrow::Cow::Owned(mono))
+}
+
 fn aplay_path() -> &'static str {
     for candidate in ["/usr/bin/aplay", "/bin/aplay", "/usr/local/bin/aplay"] {
         if Path::new(candidate).exists() {
@@ -2001,17 +2060,41 @@ fn aplay_args(device: Option<&str>) -> [String; 10] {
     ]
 }
 
+fn output_command(output: &LocalOutput, device: Option<&str>) -> Result<Command, String> {
+    let mut cmd = match output {
+        LocalOutput::AAudio(path) => {
+            let mut cmd = Command::new(path);
+            cmd.args(["--rate", &OUT_RATE.to_string(), "--channels", "2", "--chunk", "512", "--buffer-bursts", "2"]);
+            if let Some(id) = device.and_then(|s| s.parse::<i32>().ok()).filter(|id| *id > 0) {
+                cmd.args(["--device", &id.to_string()]);
+            }
+            cmd
+        }
+        LocalOutput::OpenSl(path) => {
+            let mut cmd = Command::new(path);
+            cmd.arg(OUT_RATE.to_string());
+            cmd
+        }
+        LocalOutput::Missing => return Err("нет проигрывателя Android. Обновите пакет станции через JarvisSetup".into()),
+        LocalOutput::Alsa => {
+            let exe = aplay_path();
+            let mut cmd = Command::new(exe);
+            if exe == "aplay" && std::env::var_os("PATH").is_none() {
+                cmd.env("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+            }
+            cmd.args(aplay_args(device));
+            return Ok(cmd);
+        }
+    };
+    cmd.env("ANDROID_ROOT", "/system").env("ANDROID_DATA", "/data").env("PATH", "/system/bin:/vendor/bin");
+    Ok(cmd)
+}
+
 fn spawn_aplay(device: Option<&str>) -> Result<(Child, ChildStdin), String> {
-    let exe = aplay_path();
-    let mut cmd = Command::new(exe);
-    if exe == "aplay" && std::env::var_os("PATH").is_none() {
-        // Ядро запускает Rust-плагин с env_clear(); без PATH поиск "aplay" всегда падает.
-        cmd.env("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
-    }
-    cmd.args(aplay_args(device))
-    .stdin(Stdio::piped())
-    .stdout(Stdio::null())
-    .stderr(Stdio::piped());
+    let mut cmd = output_command(local_output(), device)?;
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
     #[cfg(unix)]
     unsafe {
         use std::os::unix::process::CommandExt;
@@ -2029,8 +2112,8 @@ fn spawn_aplay(device: Option<&str>) -> Result<(Child, ChildStdin), String> {
     }
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("не удалось запустить aplay: {e}"))?;
-    let stdin = child.stdin.take().ok_or("нет потока ввода aplay")?;
+        .map_err(|e| format!("не удалось запустить {}: {e}", cmd.get_program().to_string_lossy()))?;
+    let stdin = child.stdin.take().ok_or("нет потока ввода проигрывателя")?;
     Ok((child, stdin))
 }
 
@@ -2389,6 +2472,78 @@ mod tests {
         );
         assert!(res.is_ok());
         assert!(stop_flag.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn android_uses_the_installed_helper_and_never_alsa() {
+        let root = std::env::temp_dir().join(format!("vk-sound-{}", std::process::id()));
+        let data = root.join("plugins/vkpymusic/data");
+        std::fs::create_dir_all(&data).unwrap();
+        assert_eq!(select_output(false, &data), LocalOutput::Alsa);
+        assert!(output_command(&select_output(true, &data), None).is_err());
+        assert_eq!(select_output(true, Path::new("plugins/vkpymusic/data")), LocalOutput::Missing);
+        let helper = |name| {
+            let path = root.join(name);
+            std::fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            path
+        };
+        let open_sl = helper("mini1-pcm");
+        let mono = select_output(true, &data);
+        assert_eq!(mono, LocalOutput::OpenSl(open_sl));
+        let input = [32767_i16, 32767, -32768, -32768, 100, -100].map(i16::to_le_bytes).concat();
+        assert_eq!(local_pcm(&mono, &input).unwrap().as_ref(), [32767_i16, -32768, 0].map(i16::to_le_bytes).concat());
+        assert!(local_pcm(&mono, &input[..3]).is_err());
+        #[cfg(unix)]
+        {
+            let link = root.join("aaudio-sink");
+            std::os::unix::fs::symlink("/bin/sh", &link).unwrap();
+            assert_eq!(select_output(true, &data), mono);
+            std::fs::remove_file(link).unwrap();
+        }
+        let out = helper("aaudio-sink");
+        let stereo = select_output(true, &data);
+        assert_eq!(stereo, LocalOutput::AAudio(out));
+        assert_eq!(local_pcm(&stereo, &input).unwrap().as_ref(), input);
+        let cmd = output_command(&stereo, None).unwrap();
+        let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
+        assert_eq!(args, ["--rate", "48000", "--channels", "2", "--chunk", "512", "--buffer-bursts", "2"]);
+        let aux = output_command(&stereo, Some("31")).unwrap();
+        assert_eq!(aux.get_args().last().unwrap(), "31");
+        let bt = output_command(&stereo, Some("bluealsa:DEV=11:22")).unwrap();
+        assert_eq!(bt.get_args().count(), args.len());
+        let voice = output_command(&mono, None).unwrap();
+        assert_eq!(voice.get_args().next().unwrap(), "48000");
+        assert_eq!(select_output(true, &root), LocalOutput::Missing);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn linux_preserves_alsa_device_and_stereo() {
+        let cmd = output_command(&LocalOutput::Alsa, Some("hw:1,0")).unwrap();
+        assert_eq!(cmd.get_program(), aplay_path());
+        assert_eq!(cmd.get_args().map(|arg| arg.to_str().unwrap()).collect::<Vec<_>>(), aplay_args(Some("hw:1,0")));
+        let bytes = [1, 2, 3, 4];
+        assert!(matches!(local_pcm(&LocalOutput::Alsa, &bytes).unwrap(), std::borrow::Cow::Borrowed(_)));
+    }
+
+    // На колонке проверяем только два коротких потока тишины.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    #[ignore = "requires an Android staging directory with an installed sink"]
+    fn android_silence() {
+        assert!(matches!(local_output(), LocalOutput::AAudio(_) | LocalOutput::OpenSl(_)));
+        for _ in 0..2 {
+            let (mut child, mut input) = spawn_aplay(None).unwrap();
+            let stereo = vec![0u8; 4800 * 4];
+            input.write_all(&local_pcm(local_output(), &stereo).unwrap()).unwrap();
+            drop(input);
+            assert!(child.wait().unwrap().success());
+        }
     }
 
     #[test]
